@@ -17,11 +17,21 @@
 
 ---
 
-## 🎯 Overview
+## 🎯 What is this? (چیه و چی کار می‌کنه؟)
 
-PeDitX RVC Studio is a **native Windows desktop application** built with **Tauri 2 + React + FastAPI** that provides a professional interface for the official **Retrieval-based Voice Conversion (RVC)** engine.
+**PeDitX RVC Studio** یه **اپلیکیشن دسکتاپ بومی ویندوز**ه که بهت اجازه میده **صوت یک نفر رو به صوت نفر دیگه تبدیل کنی** (Voice Conversion / تغییر صدا).
 
-The React UI communicates with a local, token-authenticated **FastAPI adapter** — it does **not** embed Gradio.
+### 🔧 در عمل چه کاربردی داره؟
+- **دوبل‌های صدا**: صداهای بازی/انیمه/فیلم رو با صداهای بازیگران دیگه تولید کن
+- **موسیقی/آوازی**: آوازخوانی رو با صدای خواننده‌های معروف شبیه‌سازی کن
+- **دوبل‌سازی محتوا**: ویدیوهای یوتیوب/آموزشی رو با صداهای مختلف بساز
+- **دسترسی آفلاین**: همه روی سیستم خودت اجرا میشه، دیتا خارج نمیره
+
+### ⚙️ تکنولوژی پشت صحنه
+- **موتور اصلی**: [RVC (Retrieval-based Voice Conversion)](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) — 업ستریم رسمی
+- **فرانت‌اند**: Tauri 2 + React (رابط بومی، سریع، کم‌حجم)
+- **بک‌اند**: FastAPI + Python 3.12 (توکن‌محور، امن، RESTful)
+- **بدون Gradio** — همه در اپ بومی، سبک و سریع
 
 ![PeDitX RVC Studio](docs/screenshot.png)
 
