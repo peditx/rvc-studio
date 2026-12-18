@@ -65,13 +65,23 @@ try {
     }
 
     # Index directives in the source file are replaced only in this temporary copy.
-    # Also filter out torchaudio, torchvision, onnxruntime (not needed by FastAPI adapter; ONNX is 501).
+    # Also filter out packages only used by upstream Gradio UI / Realtime, not by FastAPI adapter:
+    # torchaudio, torchvision, onnxruntime (ONNX is 501), transformers, opencv, scikit-learn,
+    # matplotlib, tensorboard, altair, FreeSimpleGUI, gradio.
     $RequirementsFile = Join-Path $WorkDir "requirements.txt"
     Get-Content -LiteralPath $RequirementsSource |
         Where-Object { $_ -notmatch '^\s*(-i|--index-url|--extra-index-url|-f|--find-links)(\s|=)' } |
         Where-Object { $_ -notmatch '^\s*torchaudio' } |
         Where-Object { $_ -notmatch '^\s*torchvision' } |
         Where-Object { $_ -notmatch '^\s*onnxruntime' } |
+        Where-Object { $_ -notmatch '^\s*transformers' } |
+        Where-Object { $_ -notmatch '^\s*opencv' } |
+        Where-Object { $_ -notmatch '^\s*scikit-learn' } |
+        Where-Object { $_ -notmatch '^\s*matplotlib' } |
+        Where-Object { $_ -notmatch '^\s*tensorboard' } |
+        Where-Object { $_ -notmatch '^\s*altair' } |
+        Where-Object { $_ -notmatch '^\s*FreeSimpleGUI' } |
+        Where-Object { $_ -notmatch '^\s*gradio' } |
         Set-Content -LiteralPath $RequirementsFile -Encoding utf8
 
     $PipArgs = @(
