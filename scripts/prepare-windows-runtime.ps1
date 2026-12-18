@@ -103,9 +103,7 @@ try {
         "pyparsing>=3.0.9,<3.1",
         "filelock>=4.6.0,<5",
         "typing-extensions>=4.16.0",
-        "sympy>=1.14.0,<2",
-        "numba>=0.51.0,<1",
-        "triton>=3.0.0,<4"
+        "sympy>=1.14.0,<2"
     )
 
     $RequirementsFile = Join-Path $WorkDir "requirements.txt"
