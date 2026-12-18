@@ -30,18 +30,20 @@
     "active": true,
     "icon": ["icons/icon.ico"],
     "windows": {
-      "bundleVCRuntime": true
+      "bundleVCRuntime": true,
+      "nsis": {
+        "compression": "lzma"
+      }
     },
-    "resources": {
-      "../backend/server.py": "backend/server.py",
-      "../backend/rvc/infer": "backend/rvc/infer",
-      "../backend/rvc/train": "backend/rvc/train",
-      "../backend/rvc/configs": "backend/rvc/configs",
-      "../backend/rvc/tools": "backend/rvc/tools",
-      "../backend/rvc/i18n": "backend/rvc/i18n",
-      "../backend/rvc/docs": "backend/rvc/docs",
-      "../backend/rvc/requirments_cpu_py312.txt": "backend/rvc/requirments_cpu_py312.txt",
-      "../backend/runtime": "backend/runtime"
-    }
+    "resources": [
+      "../backend/server.py",
+      "../backend/rvc/infer",
+      "../backend/rvc/train",
+      "../backend/rvc/configs",
+      "../backend/rvc/tools",
+      "../backend/rvc/i18n",
+      "../backend/rvc/requirments_cpu_py312.txt",
+      "../backend/runtime"
+    ]
   }
 }
