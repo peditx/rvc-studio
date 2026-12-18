@@ -67,8 +67,6 @@ try {
     # Minimal explicit requirements for FastAPI adapter only (no Gradio, no Realtime).
     # This avoids transitive deps like torchaudio (torchfcpe), torchvision (torch), scikit-learn (librosa).
     $MinimalRequirements = @(
-        "--index-url", "https://pypi.org/simple",
-        "--extra-index-url", "https://download.pytorch.org/whl/cpu",
         "torch==2.4.1+cpu",
         "torch-directml==0.2.5.dev240914",
         "faiss-cpu>=1.13.0,<2",
