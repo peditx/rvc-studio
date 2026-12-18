@@ -104,7 +104,7 @@ npm run build
 # تست‌های بک‌اند (۱۴ تست)
 cd backend && python3 -m unittest discover -s tests -v
 
-# فرمت팅 Rust
+# قالب‌بندی Rust
 rustfmt --edition 2021 --check src-tauri/src/*.rs
 ```
 
