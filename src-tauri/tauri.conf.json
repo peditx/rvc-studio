@@ -32,7 +32,7 @@
     "windows": {
       "bundleVCRuntime": true,
       "nsis": {
-        "compression": "lzma"
+        "compression": "zlib"
       }
     },
     "resources": [
