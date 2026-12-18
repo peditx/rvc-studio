@@ -269,7 +269,7 @@ fn terminate_process_tree(child: &mut Child) -> Result<(), String> {
 }
 
 fn main() {
-    let mut app = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(BackendState::default()))
         .setup(|app| {
@@ -287,7 +287,7 @@ fn main() {
             let state = app_handle.state::<Mutex<BackendState>>();
             if let Ok(mut state) = state.lock() {
                 let _ = stop_backend(&mut state);
-            }
+            };
         }
     });
 }
