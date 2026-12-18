@@ -21,9 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Prepare bundled Python runtime
-        shell: pwsh
-        run: ./scripts/prepare-windows-runtime.ps1
+
       - name: Install frontend dependencies
         run: npm ci
       - name: Build installer
