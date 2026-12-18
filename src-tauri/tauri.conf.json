@@ -42,8 +42,7 @@
       "../backend/rvc/configs",
       "../backend/rvc/tools",
       "../backend/rvc/i18n",
-      "../backend/rvc/requirments_cpu_py312.txt",
-      "../backend/runtime"
+      "../backend/rvc/requirments_cpu_py312.txt"
     ]
   }
 }
