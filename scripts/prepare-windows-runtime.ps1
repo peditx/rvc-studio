@@ -65,9 +65,13 @@ try {
     }
 
     # Index directives in the source file are replaced only in this temporary copy.
+    # Also filter out torchaudio, torchvision, onnxruntime (not needed by FastAPI adapter; ONNX is 501).
     $RequirementsFile = Join-Path $WorkDir "requirements.txt"
     Get-Content -LiteralPath $RequirementsSource |
         Where-Object { $_ -notmatch '^\s*(-i|--index-url|--extra-index-url|-f|--find-links)(\s|=)' } |
+        Where-Object { $_ -notmatch '^\s*torchaudio' } |
+        Where-Object { $_ -notmatch '^\s*torchvision' } |
+        Where-Object { $_ -notmatch '^\s*onnxruntime' } |
         Set-Content -LiteralPath $RequirementsFile -Encoding utf8
 
     $PipArgs = @(
