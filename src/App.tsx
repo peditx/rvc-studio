@@ -1,0 +1,194 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  DEPENDENCY_CATALOG,
+  SYSTEM_PREVIEW_PROFILES,
+  evaluateDependencyForProfile,
+} from './data/dependencyCatalog';
+import {BridgeDispatchResult, rvcBackendBridge} from './bridges/rvcBackendBridge';
+import {SystemProfile, WorkspaceSectionId} from './types/rvc';
+import {WorkstationShell} from './components/layout/WorkstationShell';
+import {VoiceConversionView} from './components/sections/VoiceConversionView';
+import {RealtimeView} from './components/sections/RealtimeView';
+import {AudioSeparationView} from './components/sections/AudioSeparationView';
+import {TrainingPipelineView} from './components/sections/TrainingPipelineView';
+import {ModelWorkshopView} from './components/sections/ModelWorkshopView';
+import {SystemDependenciesView} from './components/sections/SystemDependenciesView';
+import {GlobalSettingsView} from './components/sections/GlobalSettingsView';
+import {OrbOperationMode} from './components/shared/AcousticParticleOrb';
+import {AppLocale, LanguageProvider, setGlobalLocaleSnapshot} from './i18n/translations';
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<WorkspaceSectionId>('voice-conversion');
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('rvc-studio-theme');
+      if (saved === 'light' || saved === 'dark') return saved;
+    }
+    return 'dark';
+  });
+  const [locale, setLocale] = useState<AppLocale>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('rvc-studio-locale');
+      if (saved === 'fa' || saved === 'en') return saved;
+    }
+    return 'en';
+  });
+  const [profileId, setProfileId] = useState<string>('unprobed');
+  const [probedProfile, setProbedProfile] = useState<SystemProfile | null>(null);
+  const [latestReceipt, setLatestReceipt] = useState<BridgeDispatchResult | null>(null);
+  const [orbMode, setOrbMode] = useState<OrbOperationMode>('standby');
+  const pulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    window.localStorage.setItem('rvc-studio-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dir = locale === 'fa' ? 'rtl' : 'ltr';
+    root.lang = locale;
+    document.title =
+      locale === 'fa'
+        ? 'PeDitX RVC Studio — استودیوی تبدیل صدا و مدیریت وابستگی‌ها'
+        : 'PeDitX RVC Studio — Voice Conversion Workstation & Dependency Center';
+    setGlobalLocaleSnapshot(locale);
+    window.localStorage.setItem('rvc-studio-locale', locale);
+  }, [locale]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleBridgeReceipt = (receipt: BridgeDispatchResult) => {
+    setLatestReceipt(receipt);
+    if (receipt.actionId === 'system.probe' && receipt.accepted) {
+      setProbedProfile(receipt.payloadPreview as SystemProfile);
+    }
+    if (!receipt.accepted) {
+      setOrbMode('standby');
+      return;
+    }
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+
+    if (receipt.actionId === 'realtime.start') {
+      setOrbMode('realtime');
+      return;
+    }
+    if (receipt.actionId === 'realtime.stop') {
+      setOrbMode('standby');
+      return;
+    }
+
+    // Pulse the 3D spatial particle field during studio operation dispatches
+    setOrbMode('processing');
+    pulseTimerRef.current = window.setTimeout(() => {
+      setOrbMode('standby');
+      pulseTimerRef.current = null;
+    }, 4200);
+  };
+
+  const activeProfile = useMemo(
+    () =>
+      probedProfile ??
+      SYSTEM_PREVIEW_PROFILES.find((p) => p.id === profileId) ??
+      SYSTEM_PREVIEW_PROFILES[0],
+    [profileId, probedProfile]
+  );
+
+  const missingDependencyCount = useMemo(() => {
+    return DEPENDENCY_CATALOG.map((item) =>
+      evaluateDependencyForProfile(item, activeProfile)
+    ).filter(
+      (d) =>
+        d.statusIndicator === 'Missing' ||
+        d.statusIndicator === 'Incompatible' ||
+        d.statusIndicator === 'Update Available'
+    ).length;
+  }, [activeProfile]);
+
+  const handleTriggerSystemProbe = async () => {
+    const receipt = await rvcBackendBridge.probeSystemEnvironment();
+    handleBridgeReceipt(receipt);
+    setActiveSection('system-dependencies');
+  };
+
+  return (
+    <LanguageProvider locale={locale} setLocale={setLocale}>
+      <WorkstationShell
+        activeSection={activeSection}
+        onSelectSection={(sec) => {
+          setActiveSection(sec);
+        }}
+        activeProfile={activeProfile}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onTriggerSystemProbe={handleTriggerSystemProbe}
+        latestReceipt={latestReceipt}
+        onDismissReceipt={() => setLatestReceipt(null)}
+        dependencyMissingCount={missingDependencyCount}
+        orbMode={orbMode}
+      >
+        {activeSection === 'voice-conversion' && (
+          <VoiceConversionView
+            onBridgeReceipt={handleBridgeReceipt}
+            orbMode={orbMode}
+            onOrbModeChange={setOrbMode}
+            theme={theme}
+          />
+        )}
+        {activeSection === 'realtime' && (
+          <RealtimeView
+            onBridgeReceipt={handleBridgeReceipt}
+            orbMode={orbMode}
+            onOrbModeChange={setOrbMode}
+            theme={theme}
+          />
+        )}
+        {activeSection === 'audio-separation' && (
+          <AudioSeparationView onBridgeReceipt={handleBridgeReceipt} />
+        )}
+        {activeSection === 'training-pipeline' && (
+          <TrainingPipelineView onBridgeReceipt={handleBridgeReceipt} />
+        )}
+        {activeSection === 'model-workshop' && (
+          <ModelWorkshopView onBridgeReceipt={handleBridgeReceipt} />
+        )}
+        {activeSection === 'system-dependencies' && (
+          <SystemDependenciesView
+            activeProfile={activeProfile}
+            onSelectProfile={(id) => {
+              setProbedProfile(null);
+              setProfileId(id);
+            }}
+            onBridgeReceipt={handleBridgeReceipt}
+          />
+        )}
+        {activeSection === 'global-settings' && (
+          <GlobalSettingsView
+            theme={theme}
+            onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onBridgeReceipt={handleBridgeReceipt}
+          />
+        )}
+      </WorkstationShell>
+    </LanguageProvider>
+  );
+}

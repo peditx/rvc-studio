@@ -1,0 +1,1604 @@
+#!/usr/bin/env python3
+"""Local, authenticated FastAPI adapter for the bundled RVC engine."""
+
+import copy
+import hashlib
+import importlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+
+
+BASE_DIR = Path(__file__).resolve().parent
+UPSTREAM_DIR = BASE_DIR / "rvc"
+PRODUCTION = bool(os.getenv("RVC_DATA_DIR"))
+DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser().resolve()
+ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
+CONFIG_PATH = DATA_DIR / "config.json"
+API_TOKEN = os.getenv("RVC_API_TOKEN", "")
+AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma"}
+OUTPUT_FORMATS = {"wav", "flac", "mp3", "m4a"}
+SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
+
+
+def _copy_newer(source, destination):
+    destination = Path(destination)
+    source_stat = source.stat()
+    if not destination.exists() or source_stat.st_mtime_ns > destination.stat().st_mtime_ns or source_stat.st_size != destination.stat().st_size:
+        shutil.copy2(source, destination)
+    return destination
+
+
+if PRODUCTION and os.getenv("RVC_WORKER") != "1":
+    if ENGINE_DIR == UPSTREAM_DIR or UPSTREAM_DIR in ENGINE_DIR.parents:
+        raise RuntimeError("RVC_DATA_DIR/engine must not be inside backend/rvc")
+    ENGINE_DIR.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        UPSTREAM_DIR,
+        ENGINE_DIR,
+        dirs_exist_ok=True,
+        copy_function=_copy_newer,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".model-downloads"),
+    )
+
+if not ENGINE_DIR.is_dir():
+    raise RuntimeError(f"RVC engine not found: {ENGINE_DIR}")
+if str(ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(ENGINE_DIR))
+os.chdir(ENGINE_DIR)
+
+
+def ensure_dirs():
+    for path in (DATA_DIR / "outputs", DATA_DIR / "logs", DATA_DIR / "tasks", DATA_DIR / "downloads"):
+        path.mkdir(parents=True, exist_ok=True)
+    for path in ("assets/weights", "assets/indices", "assets/rmvpe", "assets/hubert_base", "assets/pretrained_v2", "logs"):
+        (ENGINE_DIR / path).mkdir(parents=True, exist_ok=True)
+
+
+def default_config():
+    return {
+        "device": "auto", "isHalf": True, "xPad": 3, "xQuery": 10, "xCenter": 60, "xMax": 65,
+        "weightRoot": str(ENGINE_DIR / "assets/weights"),
+        "weightUvr5Root": str(ENGINE_DIR / "assets/pymss_weights"),
+        "indexRoot": str(ENGINE_DIR / "logs"),
+        "rmvpeRoot": str(ENGINE_DIR / "assets/rmvpe"),
+        "hubertPath": str(ENGINE_DIR / "assets/hubert_base"),
+        "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
+    }
+
+
+CONFIG_SCHEMA = {
+    "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
+    "weightRoot": str, "weightUvr5Root": str, "indexRoot": str, "rmvpeRoot": str,
+    "hubertPath": str, "ffmpegBinaryPath": str, "language": str,
+}
+
+
+def parse_body(schema, value):
+    if type(value) is not dict:
+        raise HTTPException(400, "JSON body must be an object")
+    missing = sorted(set(schema) - set(value))
+    unknown = sorted(set(value) - set(schema))
+    if missing or unknown:
+        raise HTTPException(400, f"Invalid body fields; missing={missing}, unknown={unknown}")
+    for key, expected in schema.items():
+        expected_types = expected if isinstance(expected, tuple) else (expected,)
+        if type(value[key]) not in expected_types:
+            raise HTTPException(400, f"{key} has the wrong JSON type")
+    return value
+
+
+def load_config(path=None):
+    result = default_config()
+    config_path = Path(path or CONFIG_PATH)
+    if config_path.is_file():
+        with config_path.open(encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if type(saved) is not dict or set(saved) - set(CONFIG_SCHEMA):
+            raise ValueError("Config contains unknown fields or is not an object")
+        parse_body({key: CONFIG_SCHEMA[key] for key in saved}, saved)
+        result.update(saved)
+    return result
+
+
+def apply_config(value):
+    os.environ["weight_root"] = value["weightRoot"]
+    os.environ["weight_pymss_root"] = value["weightUvr5Root"]
+    os.environ["index_root"] = value["indexRoot"]
+    os.environ["outside_index_root"] = str(ENGINE_DIR / "assets/indices")
+    os.environ["rmvpe_root"] = value["rmvpeRoot"]
+    binary = Path(value["ffmpegBinaryPath"]).expanduser()
+    extra_paths = [str(DATA_DIR / "bin")]
+    if binary.parent != Path("."):
+        extra_paths.append(str(binary.parent))
+    os.environ["PATH"] = os.pathsep.join(extra_paths + [BASE_PATH])
+
+
+BASE_PATH = os.environ.get("PATH", "")
+CONFIG = load_config()
+apply_config(CONFIG)
+
+
+def save_config(value, path=None):
+    parse_body(CONFIG_SCHEMA, value)
+    if value["device"] not in {"auto", "cuda:0", "cuda:1", "mps", "dml", "xpu", "cpu"}:
+        raise HTTPException(400, "Unsupported device")
+    if value["language"] not in {"en_US", "fa_IR"}:
+        raise HTTPException(400, "Unsupported language")
+    for key in ("xPad", "xQuery", "xCenter", "xMax"):
+        if value[key] < 0:
+            raise HTTPException(400, f"{key} must be non-negative")
+    config_path = Path(path or CONFIG_PATH)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = config_path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(temporary, config_path)
+    global CONFIG
+    CONFIG = copy.deepcopy(value)
+    apply_config(CONFIG)
+    return copy.deepcopy(value)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def envelope(action_id, summary, payload=None):
+    return {
+        "accepted": True, "actionId": action_id, "summary": summary,
+        "payload": payload if payload is not None else {}, "timestampIso": utc_now(),
+    }
+
+
+def valid_name(value, label="name"):
+    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value) or value in {".", ".."}:
+        raise HTTPException(400, f"Invalid {label}; use 1-64 ASCII letters, digits, dot, underscore or dash")
+    return value
+
+
+def existing_file(value, suffix=None, base=None):
+    if not value:
+        raise HTTPException(400, "A file path is required")
+    path = Path(value).expanduser()
+    candidates = [path] if path.is_absolute() else [ENGINE_DIR / path]
+    if base and not path.is_absolute():
+        candidates.append(Path(base).expanduser() / path)
+    for candidate in candidates:
+        candidate = candidate.resolve()
+        if candidate.is_file() and (not suffix or candidate.suffix.lower() == suffix):
+            return candidate
+    raise HTTPException(404, f"File not found or wrong extension: {value}")
+
+
+def existing_dir(value, base=ENGINE_DIR):
+    path = Path(value).expanduser()
+    path = path if path.is_absolute() else Path(base) / path
+    path = path.resolve()
+    if not path.is_dir():
+        raise HTTPException(404, f"Directory not found: {value}")
+    return path
+
+
+def resolve_audio_path(value):
+    if not value or "\x00" in value:
+        raise HTTPException(400, "An audio path is required")
+    raw = Path(value).expanduser()
+    if not raw.is_absolute() or ".." in raw.parts:
+        raise HTTPException(403, "Only absolute audio paths without traversal are allowed")
+    path = raw.resolve()
+    if path.suffix.lower() not in AUDIO_EXTENSIONS:
+        raise HTTPException(415, "Unsupported audio extension")
+    if not path.is_file():
+        raise HTTPException(404, "Audio file not found")
+    return path
+
+
+def gpu_list(value, label="GPU indices"):
+    if value == "":
+        return []
+    if not re.fullmatch(r"\d+(?:-\d+)*", value):
+        raise HTTPException(400, f"{label} must look like 0 or 0-1")
+    result = value.split("-")
+    if len(set(result)) != len(result):
+        raise HTTPException(400, f"{label} contains duplicates")
+    return result
+
+
+def is_authorized(headers):
+    if not API_TOKEN:
+        return True
+    supplied = headers.get("x-rvc-token", "")
+    authorization = headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        supplied = authorization[7:].strip()
+    import hmac
+    return hmac.compare_digest(supplied, API_TOKEN)
+
+
+app = FastAPI(title="PeDitX RVC Local Adapter", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["Authorization", "Content-Type", "X-RVC-Token"],
+)
+
+
+@app.middleware("http")
+async def authenticate(request: Request, call_next):
+    if request.method != "OPTIONS" and not is_authorized(request.headers):
+        return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
+    return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def honest_server_error(request, error):
+    return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
+
+
+VOICE_SCHEMA = {
+    "modelPath": str, "speakerId": int, "inputAudioPath": str, "indexPath": str,
+    "autoMatchIndex": bool, "f0UpKey": int, "f0Method": str, "crepeHopLength": int,
+    "f0FilePath": str, "indexRate": (int, float), "filterRadius": int,
+    "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
+}
+BATCH_SCHEMA = {
+    "modelPath": str, "speakerId": int, "inputDir": str, "outputDir": str, "indexPath": str,
+    "f0UpKey": int, "f0Method": str, "indexRate": (int, float), "filterRadius": int,
+    "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
+}
+REALTIME_SCHEMA = {
+    "modelPath": str, "indexPath": str, "speakerId": int, "hostApi": str,
+    "inputDevice": str, "outputDevice": str, "exclusiveMode": bool, "sampleRate": int,
+    "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float), "f0Method": str,
+    "indexRate": (int, float), "rmsMixRate": (int, float), "blockTime": (int, float),
+    "crossfadeLength": (int, float), "extraTime": (int, float), "cpuThreads": int,
+    "inputNoiseReduce": bool, "outputNoiseReduce": bool, "phaseVocoder": bool,
+}
+UVR_SCHEMA = {
+    "inputDir": str, "inputFiles": list, "modelName": str, "vocalsOutputDir": str,
+    "instrumentalOutputDir": str, "aggressiveness": int, "outputFormat": str,
+}
+PREPROCESS_SCHEMA = {
+    "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
+    "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
+}
+EXTRACT_SCHEMA = {
+    "expName": str, "version": str, "ifF0": bool, "gpuIndices": str, "f0Method": str,
+    "cpuThreads": int, "rmvpeGpuMode": bool,
+}
+TRAIN_SCHEMA = {
+    "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "speakerId": int,
+    "totalEpoch": int, "saveEveryEpoch": int, "batchSize": int, "cacheDataInGpu": bool,
+    "saveOnlyLatest": bool, "saveEveryWeights": bool, "pretrainedGPath": str,
+    "pretrainedDPath": str, "gpus": str,
+}
+INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str}
+MERGE_SCHEMA = {
+    "modelAPath": str, "modelBPath": str, "alpha": (int, float), "saveName": str,
+    "sampleRate": str, "ifF0": bool, "version": str, "info": str,
+}
+EXTRACT_MODEL_SCHEMA = {
+    "checkpointPath": str, "saveName": str, "sampleRate": str, "ifF0": bool,
+    "version": str, "info": str,
+}
+ONNX_SCHEMA = {"sourceModelPath": str, "outputOnnxPath": str, "sampleRate": str, "opsetVersion": int}
+
+
+def validate_inference(params, batch=False):
+    if params["f0Method"] not in {"pm", "rmvpe", "fcpe"}:
+        raise HTTPException(400, "This upstream supports only pm, rmvpe and fcpe for inference")
+    if not batch and params.get("f0FilePath"):
+        raise HTTPException(400, "f0FilePath is not supported by this upstream VC pipeline")
+    if params["outputFormat"] not in OUTPUT_FORMATS:
+        raise HTTPException(400, "Unsupported output format")
+    for key, maximum in (("indexRate", 1), ("rmsMixRate", 1), ("protect", 0.5)):
+        if not 0 <= params[key] <= maximum:
+            raise HTTPException(400, f"{key} must be between 0 and {maximum}")
+    if params["resampleSr"] and params["resampleSr"] < 16000:
+        raise HTTPException(400, "resampleSr must be 0 or at least 16000")
+
+
+def _kill_tree(process):
+    if process is None or process.poll() is not None:
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/t", "/f", "/pid", str(process.pid)], capture_output=True, check=False)
+        else:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                return False
+            for _ in range(10):
+                if process.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if process.poll() is None:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        process.wait(timeout=5)
+        return True
+    except (OSError, ProcessLookupError, subprocess.TimeoutExpired):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        return True
+
+
+TASKS = {}
+TASKS_LOCK = threading.RLock()
+
+
+def _popen(command, log_handle, extra_env=None):
+    environment = os.environ.copy()
+    environment.update(extra_env or {})
+    kwargs = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return subprocess.Popen(
+        command, cwd=str(ENGINE_DIR), env=environment, stdin=subprocess.DEVNULL,
+        stdout=log_handle, stderr=subprocess.STDOUT, shell=False, **kwargs,
+    )
+
+
+def _run_task(key, task):
+    process = task["process"]
+    log_handle = task["log"]
+    try:
+        for index, command in enumerate(task["commands"]):
+            if index:
+                with TASKS_LOCK:
+                    if task["cancelled"]:
+                        break
+                    process = _popen(command, log_handle, task["env"])
+                    task["process"] = process
+            log_handle.write(f"\n$ {command!r}\n".encode())
+            log_handle.flush()
+            return_code = process.wait()
+            if task["cancelled"]:
+                log_handle.write(b"\nTask cancelled.\n")
+                break
+            if return_code:
+                log_handle.write(f"\nProcess failed with exit code {return_code}.\n".encode())
+                break
+    except Exception as error:
+        log_handle.write(f"\nAdapter task error: {type(error).__name__}: {error}\n".encode())
+    finally:
+        log_handle.close()
+        with TASKS_LOCK:
+            if TASKS.get(key) is task:
+                TASKS.pop(key, None)
+
+
+def launch_task(key, commands, log_path, extra_env=None):
+    if not commands or any(not isinstance(command, list) for command in commands):
+        raise ValueError("commands must be a non-empty list of argv lists")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with TASKS_LOCK:
+        if key in TASKS:
+            raise HTTPException(409, f"Task already running: {key}")
+        log_handle = log_path.open("ab")
+        try:
+            process = _popen(commands[0], log_handle, extra_env)
+        except Exception:
+            log_handle.close()
+            raise
+        task = {
+            "process": process, "commands": commands, "log": log_handle,
+            "cancelled": False, "env": extra_env,
+        }
+        TASKS[key] = task
+        thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
+        task["thread"] = thread
+        thread.start()
+    return {"taskId": key, "processId": process.pid, "status": "running", "logPath": str(log_path)}
+
+
+def stop_task(key):
+    with TASKS_LOCK:
+        task = TASKS.get(key)
+        if not task:
+            raise HTTPException(404, f"No running task: {key}")
+        task["cancelled"] = True
+        process = task["process"]
+    stopped = _kill_tree(process)
+    return {"taskId": key, "stopped": stopped, "status": "cancelling"}
+
+
+def cleanup_tasks():
+    with TASKS_LOCK:
+        items = list(TASKS.items())
+    for key, task in items:
+        task["cancelled"] = True
+        _kill_tree(task["process"])
+    module = sys.modules.get("tools.pymss_webui")
+    if module:
+        module.stop_pymss_separation()
+    with DOWNLOADS_LOCK:
+        for event in DOWNLOADS.values():
+            event.set()
+
+
+app.add_event_handler("shutdown", cleanup_tasks)
+
+
+INFERENCE_LOCK = threading.Lock()
+
+
+def _torch_load(path):
+    import torch
+    try:
+        return torch.load(str(path), map_location="cpu", weights_only=True)
+    except TypeError:
+        return torch.load(str(path), map_location="cpu")
+
+
+def _apply_runtime_config(config):
+    config.x_pad, config.x_query = CONFIG["xPad"], CONFIG["xQuery"]
+    config.x_center, config.x_max = CONFIG["xCenter"], CONFIG["xMax"]
+    if CONFIG["device"] != "auto":
+        config.device = CONFIG["device"]
+        config.is_half = CONFIG["isHalf"] and CONFIG["device"].startswith("cuda")
+        if CONFIG["device"] == "dml":
+            import torch_directml
+            config.device = torch_directml.device(torch_directml.default_device())
+    else:
+        config.is_half = bool(config.is_half and CONFIG["isHalf"])
+    return config
+
+
+def _configure_vc():
+    from infer.cli import create_config
+    config = _apply_runtime_config(create_config())
+    from infer.vc.modules import VC
+    return VC(config)
+
+
+def _prepare_vc(params):
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    from infer.cli import load_model_metadata, resolve_index, select_speaker
+    speaker_count, speakers = load_model_metadata(model_path)
+    speaker_id = select_speaker(speaker_count, speakers, params["speakerId"])
+    os.environ["weight_root"] = str(model_path.parent)
+    if "autoMatchIndex" in params and not params["autoMatchIndex"] and params["indexRate"] and not params["indexPath"]:
+        raise HTTPException(400, "indexPath is required when autoMatchIndex=false and indexRate is non-zero")
+    explicit_index = "" if params.get("autoMatchIndex") else params["indexPath"]
+    index_path = resolve_index(explicit_index, model_path.name, speaker_id, params["indexRate"])
+    vc = _configure_vc()
+    vc.get_vc(model_path.name)
+    return vc, speaker_id, index_path
+
+
+def _convert_one(vc, speaker_id, index_path, params, input_path, output_path):
+    from infer.cli import write_audio
+    status, result = vc.vc_single(
+        speaker_id, str(input_path), params["f0UpKey"], params["f0Method"], index_path,
+        params["indexRate"], params["resampleSr"], params["rmsMixRate"], params["protect"],
+    )
+    if not result or result[0] is None or result[1] is None:
+        raise RuntimeError(status or "RVC inference failed without a result")
+    write_audio(output_path, result[1], result[0], params["outputFormat"])
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError("RVC did not produce a non-empty output file")
+    return status
+
+
+def single_conversion(params):
+    validate_inference(params)
+    input_path = existing_file(params["inputAudioPath"])
+    if input_path.suffix.lower() not in AUDIO_EXTENSIONS:
+        raise HTTPException(415, "Unsupported input audio extension")
+    ensure_dirs()
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", input_path.stem)[:60] or "audio"
+    output_path = DATA_DIR / "outputs" / f"{stem}_rvc_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    with INFERENCE_LOCK:
+        vc, speaker_id, index_path = _prepare_vc(params)
+        status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+    return {"outputPath": str(output_path), "indexPath": index_path, "speakerId": speaker_id, "engineStatus": status}
+
+
+def batch_worker(request_path):
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(BATCH_SCHEMA, params)
+    validate_inference(params, batch=True)
+    input_dir = existing_dir(params["inputDir"])
+    output_dir = Path(params["outputDir"]).expanduser()
+    output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
+    if output_dir == input_dir:
+        raise ValueError("outputDir must differ from inputDir to protect source audio")
+    inputs = sorted(path for path in input_dir.iterdir() if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS)
+    if not inputs:
+        raise ValueError("No supported audio files found in inputDir")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    vc, speaker_id, index_path = _prepare_vc(params)
+    failures = []
+    outputs = []
+    for input_path in inputs:
+        output_path = output_dir / f"{input_path.stem}_rvc.{params['outputFormat']}"
+        if output_path.exists():
+            output_path = output_dir / f"{input_path.stem}_rvc_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+        try:
+            status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+            outputs.append(str(output_path))
+            print(f"OK {input_path} -> {output_path}\n{status}", flush=True)
+        except Exception as error:
+            failures.append(str(input_path))
+            print(f"FAILED {input_path}: {type(error).__name__}: {error}", flush=True)
+    print(json.dumps({"processed": len(inputs), "succeeded": len(outputs), "failed": len(failures), "outputs": outputs}), flush=True)
+    if failures:
+        raise RuntimeError(f"Batch failed for {len(failures)} file(s): {failures}")
+    return 0
+
+
+@app.post("/api/inference/convert")
+def inference_convert(body: dict):
+    params = parse_body(VOICE_SCHEMA, body)
+    return envelope("inference.single", "Voice conversion completed", single_conversion(params))
+
+
+@app.post("/api/inference/batch")
+def inference_batch(body: dict):
+    params = parse_body(BATCH_SCHEMA, body)
+    validate_inference(params, batch=True)
+    input_dir = existing_dir(params["inputDir"])
+    output_dir = Path(params["outputDir"]).expanduser()
+    output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
+    if output_dir == input_dir:
+        raise HTTPException(400, "outputDir must differ from inputDir")
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"batch-{task_suffix}.json"
+    request_path.write_text(json.dumps(params), encoding="utf-8")
+    log_path = DATA_DIR / "logs" / f"inference-batch-{task_suffix}.log"
+    payload = launch_task(
+        "inference.batch", [[sys.executable, str(Path(__file__).resolve()), "--batch-worker", str(request_path)]],
+        log_path, {"RVC_WORKER": "1"},
+    )
+    payload.update({"inputDir": str(input_dir), "outputDir": str(output_dir), "requestPath": str(request_path)})
+    return envelope("inference.batch", "Batch conversion started; completion is recorded in logPath", payload)
+
+
+@app.post("/api/inference/batch/cancel")
+def inference_batch_cancel(body: dict):
+    parse_body({}, body)
+    return envelope("inference.batch.cancel", "Batch process tree cancellation requested", stop_task("inference.batch"))
+
+
+@app.post("/api/realtime/start")
+def realtime_start(body: dict):
+    parse_body(REALTIME_SCHEMA, body)
+    raise HTTPException(501, "Realtime conversion is not implemented by this adapter; no realtime session was started")
+
+
+@app.post("/api/realtime/stop")
+def realtime_stop(body: dict):
+    parse_body({}, body)
+    raise HTTPException(501, "Realtime conversion is not implemented by this adapter; there is no adapter realtime session to stop")
+
+
+def preprocess_command(params):
+    exp_name = valid_name(params["expName"], "expName")
+    if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported sampleRate or version")
+    if params["cpuProcesses"] < 1 or not 0.5 <= params["maxSliceSeconds"] <= 30:
+        raise HTTPException(400, "cpuProcesses must be positive and maxSliceSeconds must be 0.5..30")
+    if not params["normalizeLoudness"]:
+        raise HTTPException(400, "normalizeLoudness=false is unsupported: upstream preprocess always normalizes slices")
+    trainset = existing_dir(params["trainsetDir"])
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    return [
+        sys.executable, "train/preprocess.py", str(trainset), str(SAMPLE_RATES[params["sampleRate"]]),
+        str(params["cpuProcesses"]), str(exp_dir), "False", str(params["maxSliceSeconds"]),
+    ]
+
+
+def _training_device():
+    device = CONFIG["device"]
+    if device == "dml":
+        return "privateuseone:0"
+    if device != "auto":
+        return device
+    try:
+        import torch
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"
+
+
+def feature_commands(params):
+    exp_name = valid_name(params["expName"], "expName")
+    if params["version"] not in {"v1", "v2"} or params["cpuThreads"] < 1:
+        raise HTTPException(400, "Unsupported version or cpuThreads")
+    if params["ifF0"] and params["f0Method"] not in {"pm", "rmvpe", "rmvpe_gpu"}:
+        raise HTTPException(400, "This upstream training extractor supports only pm, rmvpe and rmvpe_gpu; harvest/dio are unavailable")
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    if not (exp_dir / "1_16k_wavs").is_dir():
+        raise HTTPException(409, "Run dataset preprocessing before feature extraction")
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    gpus = gpu_list(params["gpuIndices"])
+    # ponytail: shards run sequentially for one cancellable process chain; parallelize only if multi-GPU throughput requires it.
+    device = _training_device()
+    commands = []
+    if params["ifF0"]:
+        use_gpu = params["f0Method"] == "rmvpe_gpu" or (params["f0Method"] == "rmvpe" and params["rmvpeGpuMode"])
+        if use_gpu:
+            if not gpus or not device.startswith("cuda"):
+                raise HTTPException(400, "rmvpe_gpu requires gpuIndices and a CUDA training device")
+            count = len(gpus)
+            for index, gpu in enumerate(gpus):
+                commands.append([
+                    sys.executable, "train/dataset/extract_f0.py", "cuda", str(count), str(index), gpu,
+                    str(exp_dir), str(bool(CONFIG["isHalf"])).lower(),
+                ])
+        else:
+            commands.append([
+                sys.executable, "train/dataset/extract_f0.py", "cpu", str(exp_dir),
+                str(params["cpuThreads"]), "rmvpe" if params["f0Method"] == "rmvpe_gpu" else params["f0Method"],
+            ])
+    if gpus:
+        if not device.startswith("cuda"):
+            raise HTTPException(400, "gpuIndices requires a CUDA device; leave it empty for CPU/DML")
+        count = len(gpus)
+        for index, gpu in enumerate(gpus):
+            commands.append([
+                sys.executable, "train/dataset/extract_hubert_feature.py", device, str(count), str(index), gpu,
+                str(exp_dir), params["version"], str(bool(CONFIG["isHalf"])).lower(),
+            ])
+    else:
+        hubert_device = "privateuseone:0" if device == "dml" else ("cpu" if device.startswith("cuda") else device)
+        commands.append([
+            sys.executable, "train/dataset/extract_hubert_feature.py", hubert_device, "1", "0",
+            str(exp_dir), params["version"], "false" if hubert_device in {"cpu", "privateuseone:0"} else str(bool(CONFIG["isHalf"])).lower(),
+        ])
+    return commands
+
+
+def _training_paths(exp_dir, version, if_f0):
+    gt_dir = exp_dir / "0_gt_wavs"
+    feature_dir = exp_dir / ("3_feature256" if version == "v1" else "3_feature768")
+    names = {path.name.split(".")[0] for path in gt_dir.glob("*.wav")}
+    names &= {path.stem.split(".")[0] for path in feature_dir.glob("*.npy")}
+    if if_f0:
+        names &= {path.name.split(".")[0] for path in (exp_dir / "2a_f0").glob("*.npy")}
+        names &= {path.name.split(".")[0] for path in (exp_dir / "2b-f0nsf").glob("*.npy")}
+    if not names:
+        raise HTTPException(409, "No complete preprocessed feature/F0 records are available for training")
+    lines = []
+    for name in sorted(names):
+        parts = [str(gt_dir / f"{name}.wav"), str(feature_dir / f"{name}.npy")]
+        if if_f0:
+            parts += [str(exp_dir / "2a_f0" / f"{name}.wav.npy"), str(exp_dir / "2b-f0nsf" / f"{name}.wav.npy")]
+        lines.append("|".join(parts))
+    mute = ENGINE_DIR / "logs/mute"
+    return lines, mute
+
+
+def prepare_training(params):
+    exp_name = valid_name(params["expName"], "expName")
+    if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported sampleRate or version")
+    if not 0 <= params["speakerId"] <= 109 or not 1 <= params["totalEpoch"] <= 1200:
+        raise HTTPException(400, "speakerId must be 0..109 and totalEpoch must be 1..1200")
+    if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or params["batchSize"] < 1:
+        raise HTTPException(400, "Invalid saveEveryEpoch or batchSize")
+    gpu_list(params["gpus"], "gpus")
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    lines, mute = _training_paths(exp_dir, params["version"], params["ifF0"])
+    sample_rate = params["sampleRate"]
+    mute_wav = mute / "0_gt_wavs" / f"mute{sample_rate}.wav"
+    mute_feature = mute / ("3_feature256" if params["version"] == "v1" else "3_feature768") / "mute.npy"
+    if not mute_wav.is_file() or not mute_feature.is_file():
+        raise HTTPException(409, "logs/mute is incomplete; download pretrained-v2-f0 (which also installs the upstream mute bundle)")
+    for _ in range(2):
+        parts = [str(mute_wav), str(mute_feature)]
+        if params["ifF0"]:
+            f0, f0nsf = mute / "2a_f0/mute.wav.npy", mute / "2b-f0nsf/mute.wav.npy"
+            if not f0.is_file() or not f0nsf.is_file():
+                raise HTTPException(409, "logs/mute F0 files are missing")
+            parts += [str(f0), str(f0nsf)]
+        parts.append(str(params["speakerId"]))
+        lines.append("|".join(parts))
+    (exp_dir / "filelist.txt").write_text("\n".join(lines), encoding="utf-8")
+    config_name = f"v1/{sample_rate}.json" if params["version"] == "v1" or sample_rate == "40k" else f"v2/{sample_rate}.json"
+    config_path = exp_dir / "config.json"
+    if config_path.is_file():
+        training_config = json.loads(config_path.read_text(encoding="utf-8"))
+        if training_config.get("speaker_info"):
+            raise HTTPException(400, "This adapter supports single-speaker training only; the experiment config is multi-speaker")
+    else:
+        training_config = json.loads((ENGINE_DIR / "configs" / config_name).read_text(encoding="utf-8"))
+    training_config["adapter"] = {"sampleRate": sample_rate, "version": params["version"], "ifF0": params["ifF0"]}
+    config_path.write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
+    return exp_dir
+
+
+def training_command(params):
+    prepare_training(params)
+    command = [
+        sys.executable, "train/train.py", "-e", params["expName"], "-sr", params["sampleRate"],
+        "-f0", str(int(params["ifF0"])), "-bs", str(params["batchSize"]), "-g", params["gpus"],
+        "-te", str(params["totalEpoch"]), "-se", str(params["saveEveryEpoch"]),
+        "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
+        "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
+    ]
+    for flag, key in (("-pg", "pretrainedGPath"), ("-pd", "pretrainedDPath")):
+        if params[key]:
+            command += [flag, str(existing_file(params[key], ".pth"))]
+    return command
+
+
+@app.post("/api/training/preprocess")
+def training_preprocess(body: dict):
+    params = parse_body(PREPROCESS_SCHEMA, body)
+    command = preprocess_command(params)
+    log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
+    payload = launch_task(f"train:{params['expName']}", [command], log_path)
+    return envelope("train.preprocess", "Dataset preprocessing started", payload)
+
+
+@app.post("/api/training/extract")
+def training_extract(body: dict):
+    params = parse_body(EXTRACT_SCHEMA, body)
+    commands = feature_commands(params)
+    log_path = ENGINE_DIR / "logs" / params["expName"] / "extract_f0_feature.log"
+    payload = launch_task(f"train:{params['expName']}", commands, log_path)
+    payload["commandCount"] = len(commands)
+    return envelope("train.extract", "F0/HuBERT feature extraction started", payload)
+
+
+@app.post("/api/training/start")
+def training_start(body: dict):
+    params = parse_body(TRAIN_SCHEMA, body)
+    command = training_command(params)
+    log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
+    payload = launch_task(f"train:{params['expName']}", [command], log_path, {"RVC_CUDA_GRAPH": "0"})
+    return envelope("train.start", "Model training started", payload)
+
+
+@app.post("/api/training/stop")
+def training_stop(body: dict):
+    params = parse_body({"expName": str}, body)
+    exp_name = valid_name(params["expName"], "expName")
+    return envelope("train.stop", "Training process tree cancellation requested", stop_task(f"train:{exp_name}"))
+
+
+def flat_index_worker(request_path):
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(INDEX_SCHEMA, params)
+    exp_name = valid_name(params["expName"], "expName")
+    if params["version"] not in {"v1", "v2"} or params["indexAlgorithm"] != "IndexFlatL2":
+        raise ValueError("Invalid FlatL2 worker request")
+    feature_dir = existing_dir(params["featureDir"])
+    paths = sorted(feature_dir.glob("*.npy"))
+    if not paths:
+        raise ValueError("No .npy features found")
+    import faiss
+    import numpy as np
+    features = [np.load(path, allow_pickle=False) for path in paths]
+    expected_dim = 256 if params["version"] == "v1" else 768
+    if any(array.ndim != 2 or array.shape[1] != expected_dim for array in features):
+        raise ValueError(f"All features must be frames x {expected_dim}")
+    matrix = np.ascontiguousarray(np.concatenate(features, axis=0), dtype=np.float32)
+    index = faiss.IndexFlatL2(expected_dim)
+    index.add(matrix)
+    output_path = ENGINE_DIR / "assets/indices" / f"{exp_name}_added_FlatL2_{params['version']}.index"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    faiss.write_index(index, str(output_path))
+    print(f"IndexFlatL2 vectors={index.ntotal} dimension={expected_dim} output={output_path}", flush=True)
+    return 0
+
+
+@app.post("/api/training/index")
+def training_index(body: dict):
+    params = parse_body(INDEX_SCHEMA, body)
+    exp_name = valid_name(params["expName"], "expName")
+    if params["version"] not in {"v1", "v2"} or params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
+        raise HTTPException(400, "Unsupported version or indexAlgorithm")
+    default_feature = ENGINE_DIR / "logs" / exp_name / ("3_feature256" if params["version"] == "v1" else "3_feature768")
+    feature_dir = existing_dir(params["featureDir"] or str(default_feature))
+    params = dict(params, featureDir=str(feature_dir))
+    log_path = ENGINE_DIR / "logs" / exp_name / "train_index.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if params["indexAlgorithm"] == "IndexFlatL2":
+        ensure_dirs()
+        request_path = DATA_DIR / "tasks" / f"flat-index-{uuid.uuid4().hex}.json"
+        request_path.write_text(json.dumps(params), encoding="utf-8")
+        command = [sys.executable, str(Path(__file__).resolve()), "--flat-index-worker", str(request_path)]
+        extra_env = {"RVC_WORKER": "1"}
+    else:
+        command = [
+            sys.executable, "train/train_index.py", exp_name, params["version"],
+            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1), "auto",
+        ]
+        extra_env = None
+    payload = launch_task(f"train:{exp_name}", [command], log_path, extra_env)
+    payload["featureDir"] = str(feature_dir)
+    return envelope("train.index", f"{params['indexAlgorithm']} index build started", payload)
+
+
+UVR_MODEL_MAP = {
+    "HP2_all_vocals": "vocals-bs-roformer-368",
+    "HP3_all_vocals": "vocals-bs-roformer-317",
+    "HP5_only_main_vocal": "karaoke-mel-roformer-10.1956",
+    "VR-DeEcho-Normal": "dereverb-less-aggressive-18.8050",
+    "VR-DeEcho-Aggressive": "dereverb-anvuew-19.1729",
+    "VR-DeEcho-DeReverb": "dereverb-anvuew-19.1729",
+    "onnx_dereverb_By_FoxJoy": "dereverb-anvuew-19.1729",
+}
+CURRENT_UVR_MODELS = {
+    "dereverb-less-aggressive-18.8050", "dereverb-anvuew-19.1729",
+    "vocals-bs-roformer-368", "vocals-bs-roformer-317", "karaoke-mel-roformer-10.1956",
+}
+
+
+@app.post("/api/uvr5/separate")
+def uvr5_separate(body: dict):
+    params = parse_body(UVR_SCHEMA, body)
+    if params["outputFormat"] not in OUTPUT_FORMATS or any(type(path) is not str for path in params["inputFiles"]):
+        raise HTTPException(400, "Invalid outputFormat or inputFiles")
+    if not params["inputDir"] and not params["inputFiles"]:
+        raise HTTPException(400, "inputDir or inputFiles is required")
+    model_id = UVR_MODEL_MAP.get(params["modelName"], params["modelName"])
+    if model_id not in CURRENT_UVR_MODELS:
+        raise HTTPException(400, f"Unknown current PyMSS model ID: {params['modelName']}")
+    if not 0 <= params["aggressiveness"] <= 20:
+        raise HTTPException(400, "aggressiveness must be 0..20")
+    from tools import pymss_webui
+    _apply_runtime_config(pymss_webui.config)
+    spec = pymss_webui.resolve_model(model_id)
+    events = []
+    messages = list(pymss_webui.pymss_separate(
+        model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
+        params["instrumentalOutputDir"], params["outputFormat"], events.append,
+    ))
+    done = next((event for event in reversed(events) if event.get("event") == "done"), None)
+    busy_or_failed = [event for event in events if event.get("event") in {"fatal", "busy", "cancelled"}]
+    if done is None or done.get("failed") or busy_or_failed:
+        raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
+    input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
+    outputs = []
+    for input_path in input_paths:
+        stem = Path(input_path).stem
+        outputs += [
+            str(Path(params["vocalsOutputDir"]).resolve() / f"{stem}_{spec.desired_suffix}.{params['outputFormat']}"),
+            str(Path(params["instrumentalOutputDir"]).resolve() / f"{stem}_{spec.secondary_suffix}.{params['outputFormat']}"),
+        ]
+    missing = [path for path in outputs if not Path(path).is_file() or Path(path).stat().st_size == 0]
+    if missing:
+        raise RuntimeError(f"PyMSS reported success but outputs are missing or empty: {missing}")
+    return envelope("uvr5.separate", "PyMSS separation completed", {
+        "modelId": model_id, "requestedModelName": params["modelName"], "outputs": outputs,
+        "processed": done.get("processed", 0), "aggressivenessApplied": False,
+        "detail": messages[-1] if messages else "", "inputCount": len(input_paths),
+    })
+
+
+CKPT_LOCK = threading.Lock()
+
+
+def _checkpoint_success(value):
+    from train.process_ckpt import i18n
+    if value != i18n("成功"):
+        raise RuntimeError(value)
+
+
+def _model_output_name(save_name):
+    name = valid_name(save_name, "saveName")
+    return name[:-4] if name.lower().endswith(".pth") else name
+
+
+def _move_ckpt_output(name):
+    source = ENGINE_DIR / "assets/weights" / f"{name}.pth"
+    target = Path(CONFIG["weightRoot"]).expanduser().resolve() / f"{name}.pth"
+    if target.exists():
+        raise HTTPException(409, f"Output model already exists: {target}")
+    if not source.is_file():
+        raise RuntimeError("Upstream reported success but did not create the model")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source != target:
+        os.replace(source, target)
+    return target
+
+
+@app.post("/api/models/merge")
+def model_merge(body: dict):
+    params = parse_body(MERGE_SCHEMA, body)
+    if not 0 <= params["alpha"] <= 1 or params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Invalid alpha, sampleRate or version")
+    model_a = existing_file(params["modelAPath"], ".pth", CONFIG["weightRoot"])
+    model_b = existing_file(params["modelBPath"], ".pth", CONFIG["weightRoot"])
+    name = _model_output_name(params["saveName"])
+    target = Path(CONFIG["weightRoot"]).expanduser().resolve() / f"{name}.pth"
+    upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
+    if target.exists() or upstream_target.exists():
+        raise HTTPException(409, f"Output model already exists: {target}")
+    with CKPT_LOCK:
+        from train import process_ckpt
+        # Upstream compares f0 with i18n("是"), not with a bool.
+        localized_f0 = process_ckpt.i18n("是") if params["ifF0"] else process_ckpt.i18n("否")
+        result = process_ckpt.merge(
+            str(model_a), str(model_b), params["alpha"], params["sampleRate"], localized_f0,
+            params["info"], name, params["version"],
+        )
+        _checkpoint_success(result)
+        output = _move_ckpt_output(name)
+    return envelope("ckpt.merge", "Models merged", {"outputPath": str(output), "ifF0": params["ifF0"]})
+
+
+@app.post("/api/models/extract")
+def model_extract(body: dict):
+    params = parse_body(EXTRACT_MODEL_SCHEMA, body)
+    if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported sampleRate or version")
+    checkpoint = existing_file(params["checkpointPath"], ".pth")
+    name = _model_output_name(params["saveName"])
+    target = Path(CONFIG["weightRoot"]).expanduser().resolve() / f"{name}.pth"
+    upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
+    if target.exists() or upstream_target.exists():
+        raise HTTPException(409, f"Output model already exists: {target}")
+    with CKPT_LOCK:
+        from train.process_ckpt import extract_small_model
+        result = extract_small_model(
+            str(checkpoint), name, params["sampleRate"], int(params["ifF0"]), params["info"], params["version"],
+        )
+        _checkpoint_success(result)
+        output = _move_ckpt_output(name)
+    return envelope("ckpt.extract", "Inference model extracted", {"outputPath": str(output), "ifF0": params["ifF0"]})
+
+
+@app.post("/api/models/inspect")
+def model_inspect(body: dict):
+    params = parse_body({"modelPath": str}, body)
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    from train.process_ckpt import show_info
+    info = show_info(str(model_path))
+    if "Traceback (most recent call last)" in info:
+        raise RuntimeError(info)
+    return envelope("ckpt.inspect", "Model metadata read", {"modelPath": str(model_path), "info": info})
+
+
+@app.post("/api/models/export-onnx")
+def model_export_onnx(body: dict):
+    parse_body(ONNX_SCHEMA, body)
+    raise HTTPException(501, "ONNX export is unavailable: this upstream has no ONNX exporter; no output file was created")
+
+
+def _size_label(size):
+    return f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024 else f"{size / 1024:.1f} KB"
+
+
+def _modified_label(path):
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sr_label(value):
+    text = str(value)
+    if text in SAMPLE_RATES:
+        return text
+    try:
+        return {32000: "32k", 40000: "40k", 48000: "48k"}[int(value)]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"Unknown model sample rate: {value}")
+
+
+def model_inventory():
+    models, checkpoints, indices, errors = [], [], [], []
+    weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
+    for path in sorted(weight_root.glob("*.pth")) if weight_root.is_dir() else []:
+        try:
+            checkpoint = _torch_load(path)
+            version = checkpoint.get("version", "v1")
+            if version not in {"v1", "v2"}:
+                raise ValueError(f"Unknown model version: {version}")
+            model_config = checkpoint.get("config") or [None]
+            sample_rate = _sr_label(checkpoint.get("sr") if checkpoint.get("sr") is not None else model_config[-1])
+            model = {
+                "id": hashlib.sha1(str(path).encode()).hexdigest()[:16], "name": path.stem,
+                "fileName": path.name, "filePath": str(path), "version": version, "sampleRate": sample_rate,
+                "ifF0": bool(checkpoint.get("f0", 1)), "associatedIndexPath": "",
+                "sizeLabel": _size_label(path.stat().st_size), "modifiedLabel": _modified_label(path),
+                "note": str(checkpoint.get("info", "")),
+            }
+            models.append(model)
+        except Exception as error:
+            errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+    logs_root = ENGINE_DIR / "logs"
+    for exp_dir in sorted(path for path in logs_root.iterdir() if path.is_dir()) if logs_root.is_dir() else []:
+        try:
+            config = json.loads((exp_dir / "config.json").read_text(encoding="utf-8")) if (exp_dir / "config.json").is_file() else {}
+            adapter = config.get("adapter", {})
+            version = adapter.get("version", "v2" if (exp_dir / "3_feature768").is_dir() else "v1")
+            sample_rate = adapter.get("sampleRate", _sr_label(config.get("data", {}).get("sampling_rate", 40000)))
+            for generator in sorted(exp_dir.glob("G_*.pth")):
+                step_text = generator.stem[2:]
+                if not step_text.isdigit():
+                    continue
+                data = _torch_load(generator)
+                epoch = int(data.get("iteration", 0))
+                weights = data.get("model", {})
+                if_f0 = bool(adapter["ifF0"]) if "ifF0" in adapter else any("emb_pitch" in key for key in weights)
+                step = int(step_text)
+                if step == 2333333:
+                    extracted = sorted(weight_root.glob(f"{exp_dir.name}_e{epoch}_s*.pth"))
+                    match = re.search(r"_s(\d+)\.pth$", extracted[-1].name) if extracted else None
+                    step = int(match.group(1)) if match else -1
+                discriminator = exp_dir / f"D_{step_text}.pth"
+                checkpoints.append({
+                    "id": hashlib.sha1(str(generator).encode()).hexdigest()[:16], "expName": exp_dir.name,
+                    "generatorFile": str(generator), "discriminatorFile": str(discriminator) if discriminator.is_file() else "",
+                    "epoch": epoch, "step": step, "stepAvailable": step >= 0, "sampleRate": sample_rate,
+                    "version": version, "ifF0": if_f0, "sizeLabel": _size_label(generator.stat().st_size),
+                })
+        except Exception as error:
+            errors.append({"filePath": str(exp_dir), "error": f"{type(error).__name__}: {error}"})
+    index_roots = []
+    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root):
+        root = root.resolve()
+        if root.is_dir() and root not in index_roots:
+            index_roots.append(root)
+    seen_indices = set()
+    for root in index_roots:
+        for path in sorted(root.rglob("*.index")):
+            resolved = path.resolve()
+            if resolved in seen_indices:
+                continue
+            seen_indices.add(resolved)
+            try:
+                import faiss
+                index = faiss.read_index(str(path))
+                version = {256: "v1", 768: "v2"}.get(index.d) or ("v2" if "v2" in path.name else "v1" if "v1" in path.name else None)
+                if not version:
+                    raise ValueError(f"Unknown index dimension: {index.d}")
+                vector_count = str(index.ntotal)
+                exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
+                indices.append({
+                    "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
+                    "filePath": str(resolved), "expName": exp_name, "version": version,
+                    "vectorCount": vector_count, "sizeLabel": _size_label(path.stat().st_size),
+                })
+            except Exception as error:
+                errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+    for model in models:
+        model_stem = Path(model["fileName"]).stem
+        matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
+        if matches:
+            model["associatedIndexPath"] = matches[0]["filePath"]
+    return {"models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors}
+
+
+@app.get("/api/models/inventory")
+def models_inventory():
+    return envelope("models.scan", "Model, checkpoint and index files scanned", model_inventory())
+
+
+def _command_version(binary):
+    executable = shutil.which(binary)
+    if not executable:
+        return "Missing from PATH"
+    try:
+        result = subprocess.run([executable, "-version"], capture_output=True, text=True, timeout=5, check=False)
+        first_line = (result.stdout or result.stderr).splitlines()[0]
+        return f"Available ({executable}: {first_line})" if result.returncode == 0 else f"Error (exit {result.returncode}): {first_line}"
+    except (OSError, subprocess.TimeoutExpired, IndexError) as error:
+        return f"Unavailable: {type(error).__name__}: {error}"
+
+
+def _ram_total():
+    try:
+        if hasattr(os, "sysconf"):
+            value = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        else:
+            return "Unavailable"
+        return f"{value / 1024**3:.1f} GiB"
+    except (OSError, ValueError, AttributeError):
+        return "Unavailable"
+
+
+def _cpu_info():
+    model = platform.processor() or platform.machine()
+    flags = []
+    if Path("/proc/cpuinfo").is_file():
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+        for line in text.splitlines():
+            if line.lower().startswith(("model name", "hardware")):
+                model = line.split(":", 1)[1].strip()
+                break
+        flag_line = next((line for line in text.splitlines() if line.startswith(("flags", "Features"))), "")
+        present = set(flag_line.split())
+        flags = [name for name in ("avx2", "fma", "avx512f", "neon", "asimd") if name in present]
+    return model, f"{platform.machine()} · {os.cpu_count() or 1} logical CPUs" + (" · " + "/".join(flags) if flags else "")
+
+
+def system_profile():
+    system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(platform.system(), "unprobed")
+    machine = platform.machine().lower()
+    architecture = "arm64" if machine in {"arm64", "aarch64"} else "x86_64" if machine in {"x86_64", "amd64"} else "unprobed"
+    cpu_model, cpu_capabilities = _cpu_info()
+    profile = {
+        "id": "local", "label": f"{platform.system()} {platform.release()}", "isProbed": True,
+        "os": system, "osVersion": platform.platform(), "architecture": architecture,
+        "cpuModel": cpu_model, "cpuCapabilities": cpu_capabilities, "ramTotal": _ram_total(),
+        "gpuVendor": "none", "gpuModel": "None detected", "vramTotal": "0 GiB", "gpuDriverVersion": "N/A",
+        "acceleratorBackend": "cpu", "acceleratorVersion": "CPU", "acceleratorCompatibility": "CPU inference supported",
+        "pythonVersion": platform.python_version(), "pytorchVersion": "Unavailable", "torchaudioVersion": "Unavailable",
+        "ffmpegStatus": _command_version("ffmpeg"), "ffprobeStatus": _command_version("ffprobe"),
+        "pretrainedWeightsStatus": "0 / 6 v2 F0 files present",
+    }
+    try:
+        import torch
+        profile["pytorchVersion"] = torch.__version__
+        try:
+            import torchaudio
+            profile["torchaudioVersion"] = torchaudio.__version__
+        except Exception as error:
+            profile["torchaudioVersion"] = f"Unavailable: {type(error).__name__}: {error}"
+        if torch.cuda.is_available():
+            properties = torch.cuda.get_device_properties(0)
+            profile.update({
+                "gpuVendor": "amd" if getattr(torch.version, "hip", None) else "nvidia",
+                "gpuModel": torch.cuda.get_device_name(0), "vramTotal": f"{properties.total_memory / 1024**3:.1f} GiB",
+                "acceleratorBackend": "rocm" if getattr(torch.version, "hip", None) else "cuda",
+                "acceleratorVersion": getattr(torch.version, "hip", None) or getattr(torch.version, "cuda", None) or "Unknown",
+                "acceleratorCompatibility": "Available to the installed PyTorch runtime",
+            })
+            if profile["gpuVendor"] == "nvidia" and shutil.which("nvidia-smi"):
+                result = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True, timeout=5)
+                profile["gpuDriverVersion"] = result.stdout.strip() or "Unavailable"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            profile.update({"gpuVendor": "apple", "gpuModel": platform.processor() or "Apple Silicon", "vramTotal": "Unified memory", "gpuDriverVersion": "Metal", "acceleratorBackend": "mps", "acceleratorVersion": "PyTorch MPS", "acceleratorCompatibility": "MPS available"})
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            profile.update({"gpuVendor": "intel", "gpuModel": torch.xpu.get_device_name(0), "vramTotal": "Unavailable", "acceleratorBackend": "xpu", "acceleratorVersion": "PyTorch XPU", "acceleratorCompatibility": "XPU available"})
+        elif system == "windows":
+            try:
+                import torch_directml
+                torch_directml.device(torch_directml.default_device())
+                profile.update({"gpuVendor": "unprobed", "gpuModel": "DirectML adapter", "vramTotal": "Unavailable", "acceleratorBackend": "directml", "acceleratorVersion": getattr(torch_directml, "__version__", "Unknown"), "acceleratorCompatibility": "DirectML device created successfully"})
+            except Exception:
+                pass
+    except Exception as error:
+        profile["pytorchVersion"] = f"Unavailable: {type(error).__name__}: {error}"
+        profile["acceleratorCompatibility"] = "PyTorch import failed; CPU backend unavailable until runtime is repaired"
+    pretrained = ENGINE_DIR / "assets/pretrained_v2"
+    present = sum((pretrained / f"f0{kind}{rate}.pth").is_file() for kind in ("G", "D") for rate in ("32k", "40k", "48k"))
+    profile["pretrainedWeightsStatus"] = f"{present} / 6 v2 F0 files present"
+    profile["label"] = f"{platform.system()} · {profile['gpuModel']} · {profile['acceleratorBackend'].upper()}"
+    return profile
+
+
+@app.post("/api/system/probe")
+def probe_system(body: dict):
+    parse_body({}, body)
+    return envelope("system.probe", "Local system probed", system_profile())
+
+
+DEPENDENCY_IDS = {
+    "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "rmvpe-weights", "faiss-index",
+    "pitch-extractors-pack", "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
+    "rocm-pytorch-wheel", "directml-runtime", "apple-mps-runtime", "ffmpeg-ffprobe",
+    "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack", "onnx-exporter-pack",
+}
+HF_ROOT = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main"
+SOURCE_PAGES = {
+    "hubert-base": f"{HF_ROOT}/hubert_base.pt", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
+    "pretrained-v2-f0": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained_v2",
+    "ffmpeg-ffprobe": "https://github.com/BtbN/FFmpeg-Builds/releases",
+}
+DESTINATION_LABELS = {
+    "hubert-base": "assets/hubert/hubert_base.pt", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
+    "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
+}
+FILE_DEPENDENCIES = set(SOURCE_PAGES)
+DOWNLOADS = {}
+DOWNLOADS_LOCK = threading.RLock()
+ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+
+
+def _normal_destination(value):
+    if type(value) is not str or "\\" in value or "\x00" in value:
+        raise HTTPException(400, "Invalid dependency destination")
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise HTTPException(400, "Dependency destination traversal is forbidden")
+    normalized = "/".join(part for part in path.parts if part not in {".", ""})
+    return normalized.rstrip("/")
+
+
+def validate_dependency_request(dependency_id, body):
+    params = parse_body({"sourceUrl": str, "destPath": str}, body)
+    if dependency_id not in DEPENDENCY_IDS:
+        raise HTTPException(404, f"Unknown dependency: {dependency_id}")
+    if dependency_id not in FILE_DEPENDENCIES:
+        raise HTTPException(501, f"Download of {dependency_id} is unsupported; install it in an external Python environment and restart the adapter")
+    expected_url = SOURCE_PAGES[dependency_id]
+    if params["sourceUrl"].rstrip("/") != expected_url.rstrip("/"):
+        raise HTTPException(400, f"sourceUrl must be the catalog URL: {expected_url}")
+    if _normal_destination(params["destPath"]) != DESTINATION_LABELS[dependency_id]:
+        raise HTTPException(400, f"destPath must be the fixed catalog destination: {DESTINATION_LABELS[dependency_id]}")
+    return params
+
+
+def _validate_remote_url(url):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (host in ALLOWED_DOWNLOAD_HOSTS or host.endswith(".huggingface.co") or host.endswith(".hf.co")):
+        raise RuntimeError(f"Download URL/redirect host is not allowlisted: {url}")
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        _validate_remote_url(new_url)
+        return super().redirect_request(request, file_pointer, code, message, headers, new_url)
+
+
+DOWNLOAD_OPENER = urllib.request.build_opener(SafeRedirectHandler())
+
+
+def _check_cancel(event):
+    if event.is_set():
+        raise HTTPException(409, "Dependency operation cancelled; the active partial file was removed, completed files may remain")
+
+
+def _stream_download(url, destination, event, max_bytes=2 * 1024**3):
+    _validate_remote_url(url)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".part")
+    try:
+        _check_cancel(event)
+        with DOWNLOAD_OPENER.open(url, timeout=45) as response, temporary.open("wb") as output:
+            _validate_remote_url(response.geturl())
+            length = int(response.headers.get("Content-Length", "0"))
+            if length > max_bytes:
+                raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
+            total = 0
+            while True:
+                _check_cancel(event)
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
+                output.write(chunk)
+            if total == 0:
+                raise RuntimeError(f"Downloaded an empty file: {url}")
+        os.replace(temporary, destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _download_files(files, event, force=False):
+    downloaded, skipped = [], []
+    for url, destination in files:
+        if destination.is_file() and destination.stat().st_size and not force:
+            skipped.append(str(destination))
+            continue
+        _stream_download(url, destination, event)
+        downloaded.append(str(destination))
+    return downloaded, skipped
+
+
+def _dependency_files(dependency_id):
+    if dependency_id == "hubert-base":
+        return [
+            (f"{HF_ROOT}/hubert_base/{name}", ENGINE_DIR / "assets/hubert_base" / name)
+            for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+        ]
+    if dependency_id == "rmvpe-weights":
+        return [(f"{HF_ROOT}/rmvpe.pt", ENGINE_DIR / "assets/rmvpe/rmvpe.pt")]
+    if dependency_id == "pretrained-v2-f0":
+        files = [
+            (f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
+            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
+        ]
+        files.append((f"{HF_ROOT}/mute.zip", DATA_DIR / "downloads/mute.zip"))
+        return files
+    return []
+
+
+def _safe_archive_name(name):
+    normalized = name.replace("\\", "/")
+    path = PurePosixPath(normalized)
+    if "\x00" in name or path.is_absolute() or ".." in path.parts or re.match(r"^[A-Za-z]:", normalized):
+        raise RuntimeError(f"Unsafe archive member: {name}")
+    return normalized
+
+
+def extract_ffmpeg_archive(archive, destination_dir, event=None):
+    event = event or threading.Event()
+    wanted = {}
+    with tarfile.open(archive, "r:*") as bundle:
+        members = bundle.getmembers()
+        if sum(member.size for member in members) > 1024**3 or any(member.size > 512 * 1024**2 for member in members):
+            raise RuntimeError("FFmpeg archive exceeds the extraction safety limit")
+        for member in members:
+            _safe_archive_name(member.name)
+        for member in members:
+            binary = PurePosixPath(member.name).name
+            if binary not in {"ffmpeg", "ffprobe"}:
+                continue
+            if not member.isfile():
+                raise RuntimeError(f"Archive binary is not a regular file: {member.name}")
+            wanted[binary] = member
+        if set(wanted) != {"ffmpeg", "ffprobe"}:
+            raise RuntimeError("FFmpeg archive does not contain both ffmpeg and ffprobe")
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        for binary, member in wanted.items():
+            _check_cancel(event)
+            target = destination_dir / binary
+            temporary = target.with_suffix(".part")
+            try:
+                source = bundle.extractfile(member)
+                with source, temporary.open("wb") as output:
+                    while True:
+                        _check_cancel(event)
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                temporary.chmod(0o755)
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return [str(destination_dir / name) for name in ("ffmpeg", "ffprobe")]
+
+
+def _install_mute_bundle(event):
+    archive = DATA_DIR / "downloads/mute.zip"
+    import zipfile
+    with zipfile.ZipFile(archive) as bundle:
+        if sum(member.file_size for member in bundle.infolist()) > 1024**3:
+            raise RuntimeError("Mute archive exceeds the extraction safety limit")
+        for member in bundle.infolist():
+            _safe_archive_name(member.filename)
+        for member in bundle.infolist():
+            if member.is_dir():
+                continue
+            _check_cancel(event)
+            relative = PurePosixPath(member.filename.replace("\\", "/"))
+            parts = list(relative.parts)
+            while parts and parts[0].lower() in {"logs", "mute"}:
+                parts.pop(0)
+            if not parts:
+                continue
+            base = (ENGINE_DIR / "logs/mute").resolve()
+            target = base / Path(*parts)
+            if base not in target.resolve().parents:
+                raise RuntimeError("Mute archive traversal rejected")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(member) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output, 1024 * 1024)
+
+
+def _download_ffmpeg(event, force=False):
+    if os.name == "nt":
+        files = [(f"{HF_ROOT}/{name}.exe", DATA_DIR / "bin" / f"{name}.exe") for name in ("ffmpeg", "ffprobe")]
+        return _download_files(files, event, force)
+    if platform.system() != "Linux":
+        raise HTTPException(501, "Automatic FFmpeg download currently supports Linux and Windows; install FFmpeg/FFprobe on macOS and restart")
+    archive = DATA_DIR / "downloads/ffmpeg-linux64.tar.xz"
+    url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+    if force or not archive.is_file():
+        _stream_download(url, archive, event, 512 * 1024 * 1024)
+    outputs = extract_ffmpeg_archive(archive, DATA_DIR / "bin", event)
+    apply_config(CONFIG)
+    return outputs, []
+
+
+def download_dependency(dependency_id, force=False):
+    ensure_dirs()
+    with DOWNLOADS_LOCK:
+        if dependency_id in DOWNLOADS:
+            raise HTTPException(409, f"Dependency operation already running: {dependency_id}")
+        event = threading.Event()
+        DOWNLOADS[dependency_id] = event
+    try:
+        if dependency_id == "ffmpeg-ffprobe":
+            downloaded, skipped = _download_ffmpeg(event, force)
+        else:
+            downloaded, skipped = _download_files(_dependency_files(dependency_id), event, force)
+            if dependency_id == "pretrained-v2-f0":
+                _install_mute_bundle(event)
+        return {
+            "dependencyId": dependency_id, "downloaded": downloaded, "skipped": skipped,
+            "restartRequired": False, "cancelled": False,
+        }
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Dependency download failed: {error}") from error
+    finally:
+        with DOWNLOADS_LOCK:
+            DOWNLOADS.pop(dependency_id, None)
+
+
+def _require_files(paths):
+    missing = [str(path) for path in paths if not path.is_file() or path.stat().st_size == 0]
+    if missing:
+        raise RuntimeError(f"Missing or empty files: {missing}")
+    return [str(path) for path in paths]
+
+
+def verify_dependency(dependency_id):
+    if dependency_id not in DEPENDENCY_IDS:
+        raise HTTPException(404, f"Unknown dependency: {dependency_id}")
+    checks = {}
+    if dependency_id == "hubert-base":
+        root = ENGINE_DIR / "assets/hubert_base"
+        checks["files"] = _require_files([root / name for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")])
+        for name in ("config.json", "preprocessor_config.json"):
+            json.loads((root / name).read_text(encoding="utf-8"))
+    elif dependency_id == "rmvpe-weights":
+        checks["files"] = _require_files([ENGINE_DIR / "assets/rmvpe/rmvpe.pt"])
+    elif dependency_id == "pretrained-v2-f0":
+        checks["files"] = _require_files([
+            ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
+            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
+        ])
+    elif dependency_id == "ffmpeg-ffprobe":
+        for binary in ("ffmpeg", "ffprobe"):
+            status = _command_version(binary)
+            if not status.startswith("Available"):
+                raise RuntimeError(status)
+            checks[binary] = status
+    elif dependency_id == "python-runtime":
+        checks["executable"] = sys.executable
+        checks["version"] = platform.python_version()
+    elif dependency_id == "uvr5-weights-pack":
+        root = ENGINE_DIR / "assets/pymss_weights"
+        names = [
+            "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+            "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+            "model_bs_roformer_ep_368_sdr_12.9628.ckpt", "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+            "model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+            "config_mel_band_roformer_karaoke.yaml", "dereverb_mel_band_roformer_anvuew.yaml",
+            "model_bs_roformer_ep_368_sdr_12.9628.yaml", "model_bs_roformer_ep_317_sdr_12.9755.yaml",
+        ]
+        checks["files"] = _require_files([root / name for name in names])
+    else:
+        modules = {
+            "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["fairseq", "omegaconf"],
+            "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
+            "training-toolkit": ["tensorboard", "scipy"], "cuda-pytorch-wheel": ["torch"],
+            "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
+            "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av"],
+            "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
+            "onnx-exporter-pack": ["onnx", "onnxruntime"],
+        }[dependency_id]
+        for name in modules:
+            module = importlib.import_module(name)
+            checks[name] = str(getattr(module, "__version__", "import OK"))
+        if dependency_id == "cuda-pytorch-wheel" and not importlib.import_module("torch").cuda.is_available():
+            raise RuntimeError("PyTorch imported but CUDA is not available")
+        if dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
+            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
+        if dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():
+            raise RuntimeError("PyTorch MPS is not available")
+    return {"dependencyId": dependency_id, "verified": True, "checks": checks, "restartRequired": False}
+
+
+def dependency_action(action, dependency_id, body):
+    if action == "download":
+        validate_dependency_request(dependency_id, body)
+        result = download_dependency(dependency_id, force)
+        summary = "Dependency files downloaded and installed" if not force else "Dependency files repaired"
+    else:
+        parse_body({}, body)
+        if dependency_id not in DEPENDENCY_IDS:
+            raise HTTPException(404, f"Unknown dependency: {dependency_id}")
+        if action == "verify":
+            try:
+                result = verify_dependency(dependency_id)
+            except (ImportError, RuntimeError, OSError, ValueError, json.JSONDecodeError) as error:
+                raise HTTPException(409, f"Verification failed for {dependency_id}: {error}") from error
+            summary = "Dependency verification passed"
+        elif action == "cancel":
+            with DOWNLOADS_LOCK:
+                event = DOWNLOADS.get(dependency_id)
+                if not event:
+                    raise HTTPException(409, f"No active download operation for {dependency_id}")
+                event.set()
+            result = {"dependencyId": dependency_id, "cancellationRequested": True}
+            summary = "Dependency download cancellation requested"
+        elif action == "install":
+            if dependency_id not in FILE_DEPENDENCIES:
+                raise HTTPException(501, f"Refusing to mutate the bundled Python runtime for {dependency_id}; install externally and restart the adapter")
+            try:
+                result = verify_dependency(dependency_id)
+            except Exception as error:
+                raise HTTPException(409, f"Files are not ready; download them first: {error}") from error
+            summary = "Downloaded dependency files are installed"
+        elif action == "repair":
+            if dependency_id not in FILE_DEPENDENCIES:
+                raise HTTPException(501, f"Runtime repair for {dependency_id} is unsupported; repair the external environment and restart")
+            result = download_dependency(dependency_id, True)
+            summary = "Dependency files downloaded again and repaired"
+        else:
+            raise ValueError(action)
+    return envelope(f"dependency.{action}:{dependency_id}", summary, result)
+
+
+@app.post("/api/dependencies/{dependency_id}/download")
+def dependency_download(dependency_id: str, body: dict):
+    return dependency_action("download", dependency_id, body)
+
+
+@app.post("/api/dependencies/{dependency_id}/install")
+def dependency_install(dependency_id: str, body: dict):
+    return dependency_action("install", dependency_id, body)
+
+
+@app.post("/api/dependencies/{dependency_id}/repair")
+def dependency_repair(dependency_id: str, body: dict):
+    return dependency_action("repair", dependency_id, body)
+
+
+@app.post("/api/dependencies/{dependency_id}/verify")
+def dependency_verify(dependency_id: str, body: dict):
+    return dependency_action("verify", dependency_id, body)
+
+
+@app.post("/api/dependencies/{dependency_id}/cancel")
+def dependency_cancel(dependency_id: str, body: dict):
+    return dependency_action("cancel", dependency_id, body)
+
+
+@app.get("/api/config")
+def get_global_config():
+    return envelope("config.load", "Global configuration loaded", copy.deepcopy(CONFIG))
+
+
+@app.put("/api/config")
+def put_global_config(body: dict):
+    return envelope("config.save", "Global configuration saved", save_config(body))
+
+
+@app.get("/api/audio")
+def local_audio(path: str):
+    audio_path = resolve_audio_path(path)
+    return FileResponse(audio_path)
+
+
+def _worker_main(argv):
+    if len(argv) == 3 and argv[1] == "--batch-worker":
+        return batch_worker(argv[2])
+    if len(argv) == 3 and argv[1] == "--flat-index-worker":
+        return flat_index_worker(argv[2])
+    return None
+
+
+if __name__ == "__main__":
+    worker_result = _worker_main(sys.argv)
+    if worker_result is not None:
+        raise SystemExit(worker_result)
+    import uvicorn
+    ensure_dirs()
+    port = int(os.getenv("RVC_API_PORT", "8765"))
+    if not 1 <= port <= 65535:
+        raise ValueError("RVC_API_PORT must be 1..65535")
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    finally:
+        cleanup_tasks()

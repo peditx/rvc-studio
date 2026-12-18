@@ -1,0 +1,293 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use rand::{rngs::OsRng, RngCore};
+use serde::Serialize;
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+use tauri::{AppHandle, Manager, RunEvent, State};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Clone, Serialize)]
+struct BackendInfo {
+    url: String,
+    token: String,
+    status: String,
+}
+
+#[derive(Default)]
+struct BackendState {
+    child: Option<Child>,
+    info: BackendInfo,
+}
+
+impl Default for BackendInfo {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            status: "stopped".into(),
+        }
+    }
+}
+
+#[tauri::command]
+fn backend_info(state: State<'_, Mutex<BackendState>>) -> Result<BackendInfo, String> {
+    let mut state = state
+        .lock()
+        .map_err(|_| "Backend state lock is poisoned".to_string())?;
+
+    if let Some(child) = state.child.as_mut() {
+        state.info.status = match child.try_wait() {
+            Ok(None) => "running",
+            Ok(Some(_)) => "stopped",
+            Err(_) => "error",
+        }
+        .into();
+    }
+
+    Ok(state.info.clone())
+}
+
+#[tauri::command]
+fn restart_backend(
+    app: AppHandle,
+    state: State<'_, Mutex<BackendState>>,
+) -> Result<BackendInfo, String> {
+    let mut state = state
+        .lock()
+        .map_err(|_| "Backend state lock is poisoned".to_string())?;
+    stop_backend(&mut state)?;
+    start_backend(&app, &mut state)?;
+    Ok(state.info.clone())
+}
+
+fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
+    let (backend_dir, python_candidates) = if cfg!(debug_assertions) {
+        let project_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or("Could not locate the project directory")?;
+        let backend_dir = project_dir.join("backend");
+        let candidates = development_python_candidates(project_dir);
+        (backend_dir, candidates)
+    } else {
+        let backend_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|error| format!("Could not locate app resources: {error}"))?
+            .join("backend");
+        let python = backend_dir.join("runtime/python/python.exe");
+        (backend_dir, vec![(python, vec![OsString::from("-I")])])
+    };
+
+    let server = backend_dir.join("server.py");
+    if !server.is_file() {
+        return Err(format!(
+            "Backend entry point not found: {}",
+            server.display()
+        ));
+    }
+
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data directory: {error}"))?;
+    fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
+
+    let port = free_port()?;
+    let token = api_token()?;
+    state.info = BackendInfo {
+        url: format!("http://127.0.0.1:{port}"),
+        token,
+        status: "starting".into(),
+    };
+
+    let mut errors = Vec::new();
+    for (program, args) in python_candidates {
+        let mut command = Command::new(&program);
+        command
+            .args(args)
+            .arg(&server)
+            .current_dir(&backend_dir)
+            .env("RVC_API_TOKEN", &state.info.token)
+            .env("RVC_API_PORT", port.to_string())
+            .env("RVC_DATA_DIR", &data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+
+        match command.spawn() {
+            Ok(child) => {
+                state.child = Some(child);
+                state.info.status = "running".into();
+                return Ok(());
+            }
+            Err(error) => errors.push(format!("{}: {error}", program.display())),
+        }
+    }
+
+    state.info.status = "stopped".into();
+    Err(format!(
+        "Could not start the Python backend:\n{}",
+        errors.join("\n")
+    ))
+}
+
+fn development_python_candidates(project_dir: &Path) -> Vec<(PathBuf, Vec<OsString>)> {
+    let mut candidates = Vec::new();
+
+    for relative in [
+        "backend/.venv/Scripts/python.exe",
+        "backend/.venv/bin/python",
+        "backend/rvc/.venv/Scripts/python.exe",
+        "backend/rvc/.venv/bin/python",
+    ] {
+        let python = project_dir.join(relative);
+        if python.is_file() {
+            candidates.push((python, Vec::new()));
+        }
+    }
+
+    if let Some(python) = env::var_os("RVC_PYTHON").filter(|value| !value.is_empty()) {
+        candidates.push((PathBuf::from(python), Vec::new()));
+    }
+
+    candidates.push((PathBuf::from("python3.12"), Vec::new()));
+    candidates.push((PathBuf::from("python3"), Vec::new()));
+    candidates.push((PathBuf::from("python"), Vec::new()));
+    candidates.push((PathBuf::from("py"), vec![OsString::from("-3.12")]));
+    candidates
+}
+
+fn free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| format!("Could not reserve a loopback port: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("Could not read the loopback port: {error}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn api_token() -> Result<String, String> {
+    let mut bytes = [0_u8; 32];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|error| format!("Could not generate a secure API token: {error}"))?;
+    Ok(bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(""))
+}
+
+fn stop_backend(state: &mut BackendState) -> Result<(), String> {
+    let Some(mut child) = state.child.take() else {
+        state.info.status = "stopped".into();
+        return Ok(());
+    };
+
+    let result = match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) | Err(_) => terminate_process_tree(&mut child),
+    };
+    state.info.status = if result.is_ok() { "stopped" } else { "error" }.into();
+    result
+}
+
+#[cfg(windows)]
+fn terminate_process_tree(child: &mut Child) -> Result<(), String> {
+    let mut taskkill = Command::new("taskkill");
+    taskkill
+        .arg("/PID")
+        .arg(child.id().to_string())
+        .arg("/T")
+        .arg("/F")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let kill_result = taskkill.status();
+    let _ = child.kill();
+    child
+        .wait()
+        .map_err(|error| format!("Could not wait for backend shutdown: {error}"))?;
+
+    match kill_result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("taskkill failed with {status}")),
+        Err(error) => Err(format!("Could not run taskkill: {error}")),
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(child: &mut Child) -> Result<(), String> {
+    let kill_result = Command::new("/bin/kill")
+        .arg("-KILL")
+        .arg(format!("-{}", child.id()))
+        .status();
+    let _ = child.kill();
+    child
+        .wait()
+        .map_err(|error| format!("Could not wait for backend shutdown: {error}"))?;
+
+    match kill_result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("Process-group kill failed with {status}")),
+        Err(error) => Err(format!("Could not kill the backend process group: {error}")),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_process_tree(child: &mut Child) -> Result<(), String> {
+    child
+        .kill()
+        .map_err(|error| format!("Could not stop the backend: {error}"))?;
+    child
+        .wait()
+        .map_err(|error| format!("Could not wait for backend shutdown: {error}"))?;
+    Ok(())
+}
+
+fn main() {
+    let mut app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Mutex::new(BackendState::default()))
+        .setup(|app| {
+            let state = app.state::<Mutex<BackendState>>();
+            let mut state = state.lock().map_err(|_| "Backend state lock is poisoned")?;
+            start_backend(app.handle(), &mut state)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![backend_info, restart_backend])
+        .build(tauri::generate_context!())
+        .expect("error while building PeDitX RVC Studio");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            let state = app_handle.state::<Mutex<BackendState>>();
+            if let Ok(mut state) = state.lock() {
+                let _ = stop_backend(&mut state);
+            }
+        }
+    });
+}

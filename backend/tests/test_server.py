@@ -1,0 +1,285 @@
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    fastapi = types.ModuleType("fastapi")
+
+    class HTTPException(Exception):
+        def __init__(self, status_code, detail):
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+    class FastAPI:
+        def __init__(self, **kwargs):
+            self.routes = []
+
+        def add_middleware(self, *args, **kwargs):
+            pass
+
+        def add_event_handler(self, *args):
+            pass
+
+        def _route(self, method, path):
+            def decorate(function):
+                self.routes.append((method, path, function))
+                return function
+            return decorate
+
+        def post(self, path):
+            return self._route("POST", path)
+
+        def get(self, path):
+            return self._route("GET", path)
+
+        def put(self, path):
+            return self._route("PUT", path)
+
+        def middleware(self, _kind):
+            return lambda function: function
+
+        def exception_handler(self, _error):
+            return lambda function: function
+
+    fastapi.FastAPI = FastAPI
+    fastapi.HTTPException = HTTPException
+    fastapi.Request = object
+    responses = types.ModuleType("fastapi.responses")
+    responses.JSONResponse = lambda **kwargs: kwargs
+    responses.FileResponse = lambda path: path
+    middleware = types.ModuleType("fastapi.middleware")
+    cors = types.ModuleType("fastapi.middleware.cors")
+    cors.CORSMiddleware = object
+    sys.modules.update({
+        "fastapi": fastapi, "fastapi.responses": responses,
+        "fastapi.middleware": middleware, "fastapi.middleware.cors": cors,
+    })
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.old_engine = server.ENGINE_DIR
+        self.old_config = server.CONFIG.copy()
+
+    def tearDown(self):
+        server.ENGINE_DIR = self.old_engine
+        server.CONFIG = self.old_config
+        server.apply_config(server.CONFIG)
+
+    def voice(self, **changes):
+        value = {
+            "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav", "indexPath": "",
+            "autoMatchIndex": True, "f0UpKey": 0, "f0Method": "rmvpe", "crepeHopLength": 160,
+            "f0FilePath": "", "indexRate": 0.75, "filterRadius": 3, "resampleSr": 0,
+            "rmsMixRate": 1.0, "protect": 0.33, "outputFormat": "wav",
+        }
+        value.update(changes)
+        return value
+
+    def test_response_envelope_is_camel_case(self):
+        result = server.envelope("test.action", "done", {"outputPath": "/tmp/a.wav"})
+        self.assertEqual(set(result), {"accepted", "actionId", "summary", "payload", "timestampIso"})
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["payload"]["outputPath"], "/tmp/a.wav")
+        self.assertTrue(result["timestampIso"].endswith("Z"))
+
+    def test_body_validation_rejects_unknown_missing_and_bool_numbers(self):
+        with self.assertRaises(server.HTTPException) as caught:
+            server.parse_body({"speakerId": int}, {"speakerId": True})
+        self.assertEqual(caught.exception.status_code, 400)
+        with self.assertRaises(server.HTTPException):
+            server.parse_body({"a": int}, {"a": 1, "extra": 2})
+        with self.assertRaises(server.HTTPException):
+            server.parse_body({"a": int}, {})
+
+    def test_inference_rejects_unsupported_f0_and_f0_file(self):
+        with self.assertRaises(server.HTTPException) as caught:
+            server.validate_inference(self.voice(f0Method="crepe"))
+        self.assertIn("only pm, rmvpe and fcpe", caught.exception.detail)
+        with self.assertRaises(server.HTTPException):
+            server.validate_inference(self.voice(f0FilePath="pitch.npy"))
+        for method in ("pm", "rmvpe", "fcpe"):
+            server.validate_inference(self.voice(f0Method=method))
+
+    def test_names_and_audio_paths_are_safe(self):
+        for value in ("../model", "a/b", "a\\b", ".", "..", "a b", ""):
+            with self.subTest(value=value), self.assertRaises(server.HTTPException):
+                server.valid_name(value)
+        self.assertEqual(server.valid_name("voice_v2-01"), "voice_v2-01")
+        with tempfile.TemporaryDirectory() as temporary:
+            audio = Path(temporary) / "in.wav"
+            audio.write_bytes(b"wav")
+            self.assertEqual(server.resolve_audio_path(str(audio)), audio.resolve())
+            text = Path(temporary) / "secret.txt"
+            text.write_text("secret")
+            with self.assertRaises(server.HTTPException) as caught:
+                server.resolve_audio_path(str(text))
+            self.assertEqual(caught.exception.status_code, 415)
+            with self.assertRaises(server.HTTPException):
+                server.resolve_audio_path(str(Path(temporary) / ".." / "outside.wav"))
+            with self.assertRaises(server.HTTPException):
+                server.resolve_audio_path("relative.wav")
+
+    def test_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.json"
+            value = server.default_config()
+            value.update({"device": "cpu", "isHalf": False, "xPad": 7, "language": "fa_IR"})
+            server.save_config(value, path)
+            self.assertEqual(server.load_config(path), value)
+            self.assertEqual(json.loads(path.read_text())["xPad"], 7)
+            bad = dict(value, unknown=True)
+            with self.assertRaises(server.HTTPException):
+                server.save_config(bad, path)
+
+    def test_bearer_and_x_rvc_token(self):
+        with mock.patch.object(server, "API_TOKEN", "secret"):
+            self.assertTrue(server.is_authorized({"authorization": "Bearer secret"}))
+            self.assertTrue(server.is_authorized({"x-rvc-token": "secret"}))
+            self.assertFalse(server.is_authorized({"authorization": "Bearer wrong"}))
+            self.assertFalse(server.is_authorized({}))
+
+    def test_preprocess_command_is_argv_and_maps_sample_rate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trainset = root / "dataset"
+            trainset.mkdir()
+            server.ENGINE_DIR = root / "engine"
+            params = {
+                "expName": "voice", "sampleRate": "48k", "version": "v2", "ifF0": True,
+                "trainsetDir": str(trainset), "cpuProcesses": 3, "normalizeLoudness": True, "maxSliceSeconds": 4.2,
+            }
+            command = server.preprocess_command(params)
+            self.assertIsInstance(command, list)
+            self.assertEqual(command[1], "train/preprocess.py")
+            self.assertIn("48000", command)
+            self.assertIn("4.2", command)
+            self.assertNotIn("shell=True", " ".join(command))
+            with self.assertRaises(server.HTTPException):
+                server.preprocess_command(dict(params, normalizeLoudness=False))
+
+    def test_rmvpe_gpu_maps_to_cuda_rmvpe_and_hubert(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            server.ENGINE_DIR = Path(temporary)
+            exp = server.ENGINE_DIR / "logs/voice/1_16k_wavs"
+            exp.mkdir(parents=True)
+            server.CONFIG = dict(server.CONFIG, device="cuda:0", isHalf=True)
+            params = {
+                "expName": "voice", "version": "v2", "ifF0": True, "gpuIndices": "0-1",
+                "f0Method": "rmvpe_gpu", "cpuThreads": 4, "rmvpeGpuMode": True,
+            }
+            commands = server.feature_commands(params)
+            self.assertEqual(len(commands), 4)
+            self.assertEqual(commands[0][2:4], ["cuda", "2"])
+            self.assertEqual(commands[1][4], "1")
+            self.assertNotIn("rmvpe_gpu", str(commands))
+            self.assertTrue(all(command[1].startswith("train/") for command in commands))
+            self.assertTrue(all(isinstance(command, list) for command in commands))
+
+    def test_training_command_has_no_shell_and_preserves_boolean_flags(self):
+        params = {
+            "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
+            "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
+            "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+            "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
+        }
+        with mock.patch.object(server, "prepare_training", return_value=Path("/tmp/voice")):
+            command = server.training_command(params)
+        self.assertIsInstance(command, list)
+        self.assertEqual(command[command.index("-f0") + 1], "1")
+        self.assertEqual(command[command.index("-c") + 1], "0")
+        self.assertEqual(command[command.index("-l") + 1], "1")
+        self.assertEqual(command[command.index("-g") + 1], "")
+
+    def test_popen_never_uses_shell_and_uses_engine_cwd(self):
+        process = mock.Mock()
+        with mock.patch.object(server.subprocess, "Popen", return_value=process) as popen:
+            result = server._popen(["python", "script.py", "a b"], mock.Mock())
+        self.assertIs(result, process)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ["python", "script.py", "a b"])
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(kwargs["cwd"], str(server.ENGINE_DIR))
+
+    def test_dependency_url_and_destination_allowlist(self):
+        valid = {"sourceUrl": server.SOURCE_PAGES["rmvpe-weights"], "destPath": "./assets/rmvpe/rmvpe.pt"}
+        server.validate_dependency_request("rmvpe-weights", valid)
+        for bad in (
+            dict(valid, sourceUrl="https://evil.example/rmvpe.pt"),
+            dict(valid, destPath="../../rmvpe.pt"),
+            dict(valid, destPath="/tmp/rmvpe.pt"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(server.HTTPException):
+                server.validate_dependency_request("rmvpe-weights", bad)
+
+    def test_archive_traversal_is_rejected_and_valid_binaries_extract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            malicious = root / "bad.tar"
+            with tarfile.open(malicious, "w") as bundle:
+                info = tarfile.TarInfo("../../ffmpeg")
+                info.size = 1
+                bundle.addfile(info, io.BytesIO(b"x"))
+            with self.assertRaises(RuntimeError):
+                server.extract_ffmpeg_archive(malicious, root / "out")
+            valid = root / "good.tar"
+            with tarfile.open(valid, "w") as bundle:
+                for name in ("package/bin/ffmpeg", "package/bin/ffprobe"):
+                    info = tarfile.TarInfo(name)
+                    info.size = 4
+                    bundle.addfile(info, io.BytesIO(b"real"))
+            outputs = server.extract_ffmpeg_archive(valid, root / "out")
+            self.assertEqual(len(outputs), 2)
+            self.assertEqual((root / "out/ffmpeg").read_bytes(), b"real")
+
+    def test_merge_wraps_bool_in_upstream_localized_f0(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "weights"))
+            for flag in (True, False):
+                module = types.ModuleType("train.process_ckpt")
+                module.i18n = lambda value: {"是": "Yes", "否": "No", "成功": "OK"}[value]
+                name = f"merged-{flag}"
+                def merge(*args):
+                    target = server.ENGINE_DIR / "assets/weights" / f"{name}.pth"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"model")
+                    merge.args = args
+                    return "OK"
+                module.merge = merge
+                package = types.ModuleType("train")
+                package.process_ckpt = module
+                body = {
+                    "modelAPath": "a.pth", "modelBPath": "b.pth", "alpha": 0.5, "saveName": name,
+                    "sampleRate": "40k", "ifF0": flag, "version": "v2", "info": "test",
+                }
+                with mock.patch.dict(sys.modules, {"train": package, "train.process_ckpt": module}), \
+                     mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
+                    result = server.model_merge(body)
+                self.assertEqual(merge.args[4], "Yes" if flag else "No")
+                self.assertEqual(result["payload"]["ifF0"], flag)
+                self.assertTrue(Path(result["payload"]["outputPath"]).is_file())
+
+    def test_onnx_is_explicitly_501(self):
+        body = {"sourceModelPath": "a.pth", "outputOnnxPath": "a.onnx", "sampleRate": "40k", "opsetVersion": 17}
+        with self.assertRaises(server.HTTPException) as caught:
+            server.model_export_onnx(body)
+        self.assertEqual(caught.exception.status_code, 501)
+
+
+if __name__ == "__main__":
+    unittest.main()

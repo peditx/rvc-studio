@@ -1,0 +1,176 @@
+import {invoke} from '@tauri-apps/api/core';
+import {getGlobalLocaleSnapshot} from '../i18n/translations';
+import {
+  BatchConversionParams,
+  DatasetPrepParams,
+  FeatureExtractionParams,
+  GlobalConfigParams,
+  IndexBuildParams,
+  ModelExtractParams,
+  ModelMergeParams,
+  ModelOnnxExportParams,
+  RealtimeParams,
+  SystemProfile,
+  TrainingParams,
+  Uvr5Params,
+  VoiceConversionParams,
+} from '../types/rvc';
+
+export interface BridgeDispatchResult<T = unknown> {
+  accepted: boolean;
+  implementedInPhase: 1 | 2;
+  actionId: string;
+  endpointContract: string;
+  summary: string;
+  payloadPreview?: T;
+  timestampIso: string;
+}
+
+interface BackendConnection {
+  url: string;
+  token?: string;
+}
+
+let connectionPromise: Promise<BackendConnection> | null = null;
+
+function backendConnection(): Promise<BackendConnection> {
+  if (!connectionPromise) {
+    connectionPromise =
+      '__TAURI_INTERNALS__' in window
+        ? invoke<BackendConnection>('backend_info')
+        : Promise.resolve({
+            url: import.meta.env.VITE_RVC_API_URL ?? 'http://127.0.0.1:8765',
+            token: import.meta.env.VITE_RVC_API_TOKEN,
+          });
+  }
+  return connectionPromise;
+}
+
+async function dispatch<T>(
+  actionId: string,
+  endpoint: string,
+  body?: unknown,
+  method = 'POST'
+): Promise<BridgeDispatchResult<T>> {
+  const isFa = getGlobalLocaleSnapshot() === 'fa';
+  try {
+    const connection = await backendConnection();
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 40 && !response; attempt++) {
+      try {
+        response = await fetch(`${connection.url}${endpoint}`, {
+          method,
+          headers: {
+            ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
+            ...(connection.token ? {'X-RVC-Token': connection.token} : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+      } catch (error) {
+        if (attempt === 39) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    if (!response) throw new Error('Backend did not start.');
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = data?.detail;
+      throw new Error(typeof detail === 'string' ? detail : `Backend HTTP ${response.status}`);
+    }
+    return {
+      accepted: data?.accepted ?? true,
+      implementedInPhase: 1,
+      actionId: data?.actionId ?? actionId,
+      endpointContract: `${method} ${endpoint}`,
+      summary: data?.summary ?? (isFa ? 'عملیات با موفقیت انجام شد.' : 'Operation completed.'),
+      payloadPreview: data?.payload as T,
+      timestampIso: data?.timestampIso ?? new Date().toISOString(),
+    };
+  } catch (error) {
+    return {
+      accepted: false,
+      implementedInPhase: 1,
+      actionId,
+      endpointContract: `${method} ${endpoint}`,
+      summary:
+        error instanceof Error
+          ? error.message
+          : isFa
+            ? 'اتصال به Backend برقرار نشد.'
+            : 'Could not connect to the backend.',
+      timestampIso: new Date().toISOString(),
+    };
+  }
+}
+
+export const rvcBackendBridge = {
+  probeSystemEnvironment: () =>
+    dispatch<SystemProfile>('system.probe', '/api/system/probe', {}),
+  downloadDependency: (dependencyId: string, sourceUrl: string, destPath: string) =>
+    dispatch(`dependency.download:${dependencyId}`, `/api/dependencies/${dependencyId}/download`, {
+      sourceUrl,
+      destPath,
+    }),
+  installDependency: (dependencyId: string) =>
+    dispatch(`dependency.install:${dependencyId}`, `/api/dependencies/${dependencyId}/install`, {}),
+  updateOrRepairDependency: (dependencyId: string) =>
+    dispatch(`dependency.repair:${dependencyId}`, `/api/dependencies/${dependencyId}/repair`, {}),
+  verifyDependency: (dependencyId: string) =>
+    dispatch(`dependency.verify:${dependencyId}`, `/api/dependencies/${dependencyId}/verify`, {}),
+  cancelDependencyOperation: (dependencyId: string) =>
+    dispatch(`dependency.cancel:${dependencyId}`, `/api/dependencies/${dependencyId}/cancel`, {}),
+
+  refreshModelInventory: () => dispatch('models.scan', '/api/models/inventory', undefined, 'GET'),
+  runSingleVoiceConversion: (params: VoiceConversionParams) =>
+    dispatch('inference.single', '/api/inference/convert', params),
+  runBatchVoiceConversion: (params: BatchConversionParams) =>
+    dispatch('inference.batch', '/api/inference/batch', params),
+  cancelBatchVoiceConversion: () =>
+    dispatch('inference.batch.cancel', '/api/inference/batch/cancel', {}),
+
+  startRealtimeConversion: (params: RealtimeParams) =>
+    dispatch('realtime.start', '/api/realtime/start', params),
+  stopRealtimeConversion: () => dispatch('realtime.stop', '/api/realtime/stop', {}),
+
+  runUvr5Separation: (params: Uvr5Params) =>
+    dispatch('uvr5.separate', '/api/uvr5/separate', params),
+
+  preprocessDataset: (params: DatasetPrepParams) =>
+    dispatch('train.preprocess', '/api/training/preprocess', params),
+  extractFeatures: (params: FeatureExtractionParams) =>
+    dispatch('train.extract', '/api/training/extract', params),
+  startTraining: (params: TrainingParams) =>
+    dispatch('train.start', '/api/training/start', params),
+  stopTraining: (expName: string) =>
+    dispatch('train.stop', '/api/training/stop', {expName}),
+  buildFeatureIndex: (params: IndexBuildParams) =>
+    dispatch('train.index', '/api/training/index', params),
+
+  mergeModels: (params: ModelMergeParams) =>
+    dispatch('ckpt.merge', '/api/models/merge', params),
+  extractInferenceWeights: (params: ModelExtractParams) =>
+    dispatch('ckpt.extract', '/api/models/extract', params),
+  exportOnnxModel: (params: ModelOnnxExportParams) =>
+    dispatch('ckpt.export_onnx', '/api/models/export-onnx', params),
+  inspectModelMetadata: (modelPath: string) =>
+    dispatch('ckpt.inspect', '/api/models/inspect', {modelPath}),
+
+  loadGlobalConfig: () => dispatch<GlobalConfigParams>('config.load', '/api/config', undefined, 'GET'),
+  saveGlobalConfig: (params: GlobalConfigParams) =>
+    dispatch('config.save', '/api/config', params, 'PUT'),
+};
+
+export async function audioObjectUrl(path: string): Promise<string> {
+  const connection = await backendConnection();
+  const response = await fetch(`${connection.url}/api/audio?path=${encodeURIComponent(path)}`, {
+    headers: connection.token ? {'X-RVC-Token': connection.token} : {},
+  });
+  if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
+  return URL.createObjectURL(await response.blob());
+}
+
+export function formatSystemSummaryLine(profile: SystemProfile): string {
+  const isFa = getGlobalLocaleSnapshot() === 'fa';
+  if (!profile.isProbed) return isFa ? 'سیستم هنوز بررسی نشده' : 'System not probed yet';
+  return `${profile.osVersion} · ${profile.gpuModel} · ${profile.acceleratorBackend.toUpperCase()}`;
+}

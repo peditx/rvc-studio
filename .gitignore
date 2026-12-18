@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+backend/runtime/
+backend/__pycache__/
+backend/tests/__pycache__/
+**/*.pyc
+src-tauri/target/
+.env
+.env.local
+.DS_Store
