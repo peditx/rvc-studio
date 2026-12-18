@@ -37,7 +37,6 @@
       "../backend/rvc/infer": "backend/rvc/infer",
       "../backend/rvc/train": "backend/rvc/train",
       "../backend/rvc/configs": "backend/rvc/configs",
-      "../backend/rvc/assets": "backend/rvc/assets",
       "../backend/rvc/tools": "backend/rvc/tools",
       "../backend/rvc/i18n": "backend/rvc/i18n",
       "../backend/rvc/docs": "backend/rvc/docs",
