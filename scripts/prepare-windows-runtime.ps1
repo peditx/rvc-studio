@@ -101,7 +101,6 @@ try {
     }
 
     Install-OptionalPackages -Packages @("pymss", "pymss-core")
-    Install-OptionalPackages -Packages @("onnx")
     $global:LASTEXITCODE = 0
 
     & $Python -I -c "import fastapi, uvicorn"

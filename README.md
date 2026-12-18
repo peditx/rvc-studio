@@ -2,6 +2,8 @@
 
 Native Tauri 2 desktop interface for the official Retrieval-based Voice Conversion engine. The React UI talks to a local, token-authenticated FastAPI adapter; it does not embed Gradio.
 
+![PeDitX RVC Studio](docs/screenshot.png)
+
 ## Windows installer
 
 Download the NSIS `.exe` from GitHub Releases. The installer includes CPython 3.12 and the CPU/DirectML Python runtime. Large voice-conversion and training weights are downloaded separately from **System & Dependencies**.
