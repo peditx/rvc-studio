@@ -4,6 +4,7 @@ import os
 import sys
 import tarfile
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -386,6 +387,17 @@ class AdapterTests(unittest.TestCase):
                 {"sourceUrl": "https://evil.example.com/pymss", "destPath": "assets/pymss_weights"},
             )
         self.assertNotIn("uvr5-weights-pack", server.UNSUPPORTED_DEPENDENCIES)
+        # A user-provided file of a different size is preserved: pinned sizes
+        # only integrity-check files the app downloaded itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            user_file = Path(tmp) / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+            user_file.write_bytes(b"my own 7 GB pack, smaller bytes here")
+            entries = [("https://huggingface.co/baicai1145/pymss/resolve/main/x.ckpt", user_file, 999)]
+            downloaded, skipped = server._download_pymss(entries, threading.Event())
+            self.assertEqual(downloaded, [])
+            self.assertEqual(skipped, [str(user_file)])
+            self.assertTrue(user_file.is_file())  # never deleted
+            self.assertEqual(user_file.stat().st_size, len(b"my own 7 GB pack, smaller bytes here"))
 
 
 if __name__ == "__main__":

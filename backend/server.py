@@ -1053,8 +1053,13 @@ def _pymss_entries(model_ids):
 
 def _download_pymss(entries, event, force=False):
     downloaded, skipped = _download_files([(url, dest) for url, dest, _ in entries], event, force)
+    downloaded_paths = set(downloaded)
     for url, dest, size in entries:
-        if size is not None and (not dest.is_file() or dest.stat().st_size != size):
+        # Pinned sizes are an integrity check for files THIS app downloaded.
+        # User-provided weight files of any size or origin are never touched.
+        if size is None or str(dest) not in downloaded_paths:
+            continue
+        if not dest.is_file() or dest.stat().st_size != size:
             dest.unlink(missing_ok=True)
             raise RuntimeError(f"{dest.name} failed size verification (expected {size} bytes); the corrupt file was removed")
     return downloaded, skipped
@@ -1083,7 +1088,9 @@ def uvr5_models():
     for model_id in PYMSS_MODEL_DOWNLOADS:
         missing, download_bytes = [], 0
         for url, dest, size in _pymss_entries([model_id]):
-            ready = dest.is_file() and (size is None or dest.stat().st_size == size)
+            # Readiness is existence-based on purpose: weights the user placed
+            # themselves may differ in size from the catalog originals.
+            ready = dest.is_file() and dest.stat().st_size > 0
             if not ready:
                 missing.append(dest.name)
                 download_bytes += size or 0

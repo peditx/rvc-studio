@@ -50,6 +50,7 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 - **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh; CPU, plus DirectML on Windows)
 - **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
 - **Storage location is selectable** — Settings → Storage & Data Location: move runtime, engine, models and outputs to any drive (e.g. D:), open the data folder in one click, or drop models you downloaded yourself into it
+- **Self-downloaded weights work at any size** — files you place yourself (RVC `.pth` / `.index`, PyMSS separation checkpoints — e.g. a multi-GB pack from another app) are used as-is; pinned byte sizes only integrity-check files the app downloads itself from the upstream catalog, and user files are never modified or deleted
 - **Upstream RVC pinned** to commit `81eed5e8f68b6bed1789f682fe78cdd324495afc` (submodule)
 
 ---
@@ -61,7 +62,7 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 | **Single Inference** | ✅ `pm` • `rmvpe` • `fcpe` pitch extractors |
 | **Batch Conversion** | ✅ Queue multiple files with progress |
 | **Model Merge / Extract** | ✅ Checkpoint operations |
-| **PyMSS (UVR5) Separation** | ✅ Vocal / Instrumental |
+| **PyMSS (UVR5) Separation** | ✅ Vocal / Instrumental · weights auto-download per model (or use your own) |
 | **Faiss Index Build** | ✅ Timbre retrieval |
 | **Model Inventory Scan** | ✅ Auto-detect `.pth` / `.index` files |
 | **System Probe** | ✅ CPU/GPU/DirectML detection |
@@ -107,7 +108,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (14 tests)
+# Backend tests (19 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting
