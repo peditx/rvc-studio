@@ -181,15 +181,15 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   },
   'fcpe-realtime-weights': {
     name: 'مدل گام فوق‌سریع FCPE (fcpe.pt)',
-    shortDescription: 'مدل تخمین سریع گام بر پایه کانتکست بهینه‌شده برای استریم زنده با تأخیر بسیار کم.',
-    whyRequired: 'استخراج‌گر اختیاری که تأخیر هر فریم در حالت تبدیل زنده را به زیر ۲۰ میلی‌ثانیه می‌رساند.',
-    downloadSourceLabel: 'HuggingFace · RVC-Boss/FCPE',
+    shortDescription: 'مدل تخمین سریع گام بر پایه کانتکست؛ وزن‌ها داخل بسته torchfcpe قرار دارند.',
+    whyRequired: 'استخراج‌گر اختیاری که تأخیر هر فریم در حالت تبدیل زنده را به زیر ۲۰ میلی‌ثانیه می‌رساند؛ وزن‌های fcpe همراه بسته pip ‏torchfcpe عرضه می‌شوند و دانلود جداگانه لازم ندارند.',
+    downloadSourceLabel: 'مخزن PyPI (torchfcpe)',
   },
   'uvr5-weights-pack': {
-    name: 'بسته وزن‌های جداسازی و حذف اکو UVR5',
-    shortDescription: 'مدل‌های جداسازی وکال HP2، HP3، HP5 و مدل‌های حذف اکو و ریورب VR-DeEcho.',
-    whyRequired: 'تنها هنگام استفاده از بخش جداسازی صوت (UVR5) برای ایزوله‌سازی صدای خشک خواننده لازم است.',
-    downloadSourceLabel: 'HuggingFace · uvr5_weights',
+    name: 'وزن‌های جداسازی PyMSS (بسته Roformer)',
+    shortDescription: 'پنج چک‌پوینت Roformer برای جداسازی وکال/موسیقی، کارائوکه و حذف ریورب.',
+    whyRequired: 'تنها برای بخش جداسازی صوت (UVR5) لازم است — یا هر مدل تکی (حدود ۰٫۶ تا ۰٫۹ گیگابایت) را مستقیماً از همان بخش دانلود کنید.',
+    downloadSourceLabel: 'HuggingFace · baicai1145/pymss',
   },
 };
 

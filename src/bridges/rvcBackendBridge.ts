@@ -14,6 +14,7 @@ import {
   RealtimeSessionStatus,
   SystemProfile,
   TrainingParams,
+  Uvr5ModelStatus,
   Uvr5Params,
   VoiceConversionParams,
 } from '../types/rvc';
@@ -150,6 +151,15 @@ export const rvcBackendBridge = {
 
   runUvr5Separation: (params: Uvr5Params) =>
     dispatch('uvr5.separate', '/api/uvr5/separate', params),
+  uvr5ModelStatus: () =>
+    dispatch<{models: Record<string, Uvr5ModelStatus>}>(
+      'uvr5.models',
+      '/api/uvr5/models',
+      undefined,
+      'GET',
+    ),
+  downloadUvr5Model: (modelId: string) =>
+    dispatch('uvr5.download_model', '/api/uvr5/download-model', {modelId}),
 
   preprocessDataset: (params: DatasetPrepParams) =>
     dispatch('train.preprocess', '/api/training/preprocess', params),

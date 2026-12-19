@@ -128,6 +128,12 @@ export interface Uvr5Params {
   outputFormat: AudioOutputFormat;
 }
 
+export interface Uvr5ModelStatus {
+  ready: boolean;
+  missingFiles: string[];
+  downloadBytes: number;
+}
+
 export interface DatasetPrepParams {
   expName: string;
   sampleRate: RvcSampleRate;

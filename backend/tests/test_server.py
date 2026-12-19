@@ -358,6 +358,35 @@ class AdapterTests(unittest.TestCase):
             server.dependency_action("verify", "not-a-dependency", {})
         self.assertEqual(caught.exception.status_code, 404)
 
+    def test_pymss_model_download_plumbing(self):
+        # Download table, verify check and webui flat names must all agree.
+        entries = server._pymss_entries(server.PYMSS_MODEL_DOWNLOADS)
+        self.assertEqual(sorted(dest.name for _, dest, _ in entries), server.PYMSS_REQUIRED_FILES)
+        self.assertEqual(len(entries), 9)  # five checkpoints + four unique configs
+        for url, dest, size in entries:
+            self.assertTrue(url.startswith(server.PYMSS_HF_ROOT))
+            self.assertEqual(dest.parent, server.PYMSS_WEIGHT_ROOT)
+            if dest.suffix == ".ckpt":
+                self.assertGreater(size, 100 * 1024 * 1024)
+        status = server.uvr5_models()
+        self.assertEqual(set(status["payload"]["models"]), set(server.PYMSS_MODEL_DOWNLOADS))
+        for info in status["payload"]["models"].values():
+            self.assertEqual(set(info), {"ready", "missingFiles", "downloadBytes"})
+        with self.assertRaises(server.HTTPException) as caught:
+            server.uvr5_download_model({"modelId": "nope"})
+        self.assertEqual(caught.exception.status_code, 400)
+        # The full pack passes catalog-URL/destination validation and is no longer unsupported.
+        server.validate_dependency_request(
+            "uvr5-weights-pack",
+            {"sourceUrl": "https://huggingface.co/baicai1145/pymss", "destPath": "./assets/pymss_weights/"},
+        )
+        with self.assertRaises(server.HTTPException):
+            server.validate_dependency_request(
+                "uvr5-weights-pack",
+                {"sourceUrl": "https://evil.example.com/pymss", "destPath": "assets/pymss_weights"},
+            )
+        self.assertNotIn("uvr5-weights-pack", server.UNSUPPORTED_DEPENDENCIES)
+
 
 if __name__ == "__main__":
     unittest.main()

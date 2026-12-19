@@ -995,6 +995,114 @@ CURRENT_UVR_MODELS = {
     "vocals-bs-roformer-368", "vocals-bs-roformer-317", "karaoke-mel-roformer-10.1956",
 }
 
+# PyMSS weight sources: the upstream's own catalog repository
+# (backend/rvc/tools/pymss/resources/model_catalog.json). Every checkpoint
+# size below was pinned from that catalog and verified live against the
+# HuggingFace repository; downloads are byte-checked after transfer.
+PYMSS_WEIGHT_ROOT = ENGINE_DIR / "assets/pymss_weights"
+PYMSS_HF_ROOT = "https://huggingface.co/baicai1145/pymss/resolve/main"
+# modelId -> [(catalog relpath, flat file name expected by tools/pymss_webui,
+#              pinned byte size or None for small yaml configs)]
+PYMSS_MODEL_DOWNLOADS = {
+    "dereverb-less-aggressive-18.8050": [
+        ("reverb_echo_control/dereverb/dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+         "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt", 913107578),
+        ("reverb_echo_control/dereverb/dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.yaml",
+         "dereverb_mel_band_roformer_anvuew.yaml", None),
+    ],
+    "dereverb-anvuew-19.1729": [
+        ("reverb_echo_control/dereverb/dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+         "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", 913107578),
+        ("reverb_echo_control/dereverb/dereverb_mel_band_roformer_anvuew_sdr_19.1729.yaml",
+         "dereverb_mel_band_roformer_anvuew.yaml", None),
+    ],
+    "vocals-bs-roformer-368": [
+        ("vocal/vocal_extraction/model_bs_roformer_ep_368_sdr_12.9628.ckpt",
+         "model_bs_roformer_ep_368_sdr_12.9628.ckpt", 639317465),
+        ("vocal/vocal_extraction/model_bs_roformer_ep_368_sdr_12.9628.yaml",
+         "model_bs_roformer_ep_368_sdr_12.9628.yaml", None),
+    ],
+    "vocals-bs-roformer-317": [
+        ("vocal/vocal_extraction/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+         "model_bs_roformer_ep_317_sdr_12.9755.ckpt", 639331213),
+        ("vocal/vocal_extraction/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+         "model_bs_roformer_ep_317_sdr_12.9755.yaml", None),
+    ],
+    "karaoke-mel-roformer-10.1956": [
+        ("karaoke/model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+         "model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", 913096801),
+        ("karaoke/model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.yaml",
+         "config_mel_band_roformer_karaoke.yaml", None),
+    ],
+}
+PYMSS_REQUIRED_FILES = sorted({dest for entries in PYMSS_MODEL_DOWNLOADS.values() for _, dest, _ in entries})
+
+UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
+
+
+def _pymss_entries(model_ids):
+    entries, seen = [], set()
+    for model_id in model_ids:
+        for relpath, dest_name, size in PYMSS_MODEL_DOWNLOADS[model_id]:
+            if dest_name in seen:
+                continue
+            seen.add(dest_name)
+            entries.append((f"{PYMSS_HF_ROOT}/{relpath}", PYMSS_WEIGHT_ROOT / dest_name, size))
+    return entries
+
+
+def _download_pymss(entries, event, force=False):
+    downloaded, skipped = _download_files([(url, dest) for url, dest, _ in entries], event, force)
+    for url, dest, size in entries:
+        if size is not None and (not dest.is_file() or dest.stat().st_size != size):
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(f"{dest.name} failed size verification (expected {size} bytes); the corrupt file was removed")
+    return downloaded, skipped
+
+
+def download_pymss_weights(model_ids, force=False):
+    ensure_dirs()
+    with DOWNLOADS_LOCK:
+        if "uvr5-weights-pack" in DOWNLOADS:
+            raise HTTPException(409, "A PyMSS weight download is already running")
+        event = threading.Event()
+        DOWNLOADS["uvr5-weights-pack"] = event
+    try:
+        downloaded, skipped = _download_pymss(_pymss_entries(model_ids), event, force)
+        return {"downloaded": downloaded, "skipped": skipped, "cancelled": False}
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"PyMSS download failed: {error}") from error
+    finally:
+        with DOWNLOADS_LOCK:
+            DOWNLOADS.pop("uvr5-weights-pack", None)
+
+
+@app.get("/api/uvr5/models")
+def uvr5_models():
+    models = {}
+    for model_id in PYMSS_MODEL_DOWNLOADS:
+        missing, download_bytes = [], 0
+        for url, dest, size in _pymss_entries([model_id]):
+            ready = dest.is_file() and (size is None or dest.stat().st_size == size)
+            if not ready:
+                missing.append(dest.name)
+                download_bytes += size or 0
+        models[model_id] = {"ready": not missing, "missingFiles": missing, "downloadBytes": download_bytes}
+    return envelope("uvr5.models", "PyMSS separation model readiness", {"models": models})
+
+
+@app.post("/api/uvr5/download-model")
+def uvr5_download_model(body: dict):
+    params = parse_body(UVR_MODEL_DOWNLOAD_SCHEMA, body)
+    if params["modelId"] not in PYMSS_MODEL_DOWNLOADS:
+        raise HTTPException(400, f"Unknown PyMSS model: {params['modelId']}")
+    try:
+        result = download_pymss_weights([params["modelId"]])
+    except RuntimeError as error:
+        raise HTTPException(500, str(error)) from error
+    result["modelId"] = params["modelId"]
+    return envelope("uvr5.download_model", "PyMSS separation model downloaded and byte-verified", result)
+
 
 @app.post("/api/uvr5/separate")
 def uvr5_separate(body: dict):
@@ -1464,10 +1572,12 @@ SOURCE_PAGES = {
     "hubert-base": f"{HF_ROOT}/hubert_base.pt", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
     "pretrained-v2-f0": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained_v2",
     "ffmpeg-ffprobe": "https://github.com/BtbN/FFmpeg-Builds/releases",
+    "uvr5-weights-pack": "https://huggingface.co/baicai1145/pymss",
 }
 DESTINATION_LABELS = {
     "hubert-base": "assets/hubert/hubert_base.pt", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
     "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
+    "uvr5-weights-pack": "assets/pymss_weights",
 }
 FILE_DEPENDENCIES = set(SOURCE_PAGES)
 # Pip packages for module dependencies; pins follow the proven Windows runtime
@@ -1493,7 +1603,6 @@ UNSUPPORTED_DEPENDENCIES = {
     "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this CPU runtime; install it manually from pytorch.org",
     "apple-mps-runtime": "macOS is not a build target of this release",
     "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
-    "uvr5-weights-pack": "No automatic download source for PyMSS weights in this release; place the weight files in assets/pymss_weights manually",
 }
 DOWNLOADS = {}
 DOWNLOADS_LOCK = threading.RLock()
@@ -1736,6 +1845,8 @@ def download_dependency(dependency_id, force=False):
             }
         if dependency_id == "ffmpeg-ffprobe":
             downloaded, skipped = _download_ffmpeg(event, force)
+        elif dependency_id == "uvr5-weights-pack":
+            downloaded, skipped = _download_pymss(_pymss_entries(PYMSS_MODEL_DOWNLOADS), event, force)
         else:
             downloaded, skipped = _download_files(_dependency_files(dependency_id), event, force)
             if dependency_id == "pretrained-v2-f0":
@@ -1784,16 +1895,7 @@ def verify_dependency(dependency_id):
         checks["executable"] = sys.executable
         checks["version"] = platform.python_version()
     elif dependency_id == "uvr5-weights-pack":
-        root = ENGINE_DIR / "assets/pymss_weights"
-        names = [
-            "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
-            "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
-            "model_bs_roformer_ep_368_sdr_12.9628.ckpt", "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-            "model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
-            "config_mel_band_roformer_karaoke.yaml", "dereverb_mel_band_roformer_anvuew.yaml",
-            "model_bs_roformer_ep_368_sdr_12.9628.yaml", "model_bs_roformer_ep_317_sdr_12.9755.yaml",
-        ]
-        checks["files"] = _require_files([root / name for name in names])
+        checks["files"] = _require_files([PYMSS_WEIGHT_ROOT / name for name in PYMSS_REQUIRED_FILES])
     else:
         modules = {
             "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],

@@ -1,6 +1,6 @@
-import React, {useState} from 'react';
-import {Scissors} from 'lucide-react';
-import {AudioOutputFormat, Uvr5Params} from '../../types/rvc';
+import React, {useEffect, useState} from 'react';
+import {Download, Scissors} from 'lucide-react';
+import {AudioOutputFormat, Uvr5ModelStatus, Uvr5Params} from '../../types/rvc';
 import {OUTPUT_FORMATS, UVR5_MODELS} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
@@ -29,6 +29,32 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
     aggressiveness: 10,
     outputFormat: 'wav',
   });
+  const [modelStatus, setModelStatus] = useState<Record<string, Uvr5ModelStatus> | null>(null);
+  const [downloading, setDownloading] = useState(false);
+
+  const refreshModelStatus = async () => {
+    const res = await rvcBackendBridge.uvr5ModelStatus();
+    if (!res.accepted) {
+      onBridgeReceipt(res);
+      return;
+    }
+    setModelStatus((res.payloadPreview as {models: Record<string, Uvr5ModelStatus>}).models);
+  };
+
+  useEffect(() => {
+    void refreshModelStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleDownloadModel = async () => {
+    setDownloading(true);
+    const res = await rvcBackendBridge.downloadUvr5Model(params.modelName);
+    onBridgeReceipt(res);
+    setDownloading(false);
+    if (res.accepted) void refreshModelStatus();
+  };
+
+  const selectedStatus = modelStatus?.[params.modelName];
 
   const handleSeparate = async () => {
     const res = await rvcBackendBridge.runUvr5Separation(params);
@@ -156,11 +182,49 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
               label: locale === 'fa' ? UVR5_MODELS_FA[m.value] ?? m.label : m.label,
             }))}
             hint={tr(
-              'VR-DeEcho and onnx_dereverb models are typically run as a second pass after vocal isolation.',
-              'مدل‌های VR-DeEcho و onnx_dereverb معمولاً در مرحله دوم و پس از جداسازی وکال اجرا می‌شوند.'
+              'Weights download per model from the upstream PyMSS catalog (HuggingFace · baicai1145/pymss) and are byte-verified after transfer.',
+              'وزن‌ها به‌ازای هر مدل از کاتالوگ PyMSS بالادستی (HuggingFace · baicai1145/pymss) دانلود و پس از انتقال بایت‌به‌بایت راستی‌آزمایی می‌شوند.'
             )}
             onChange={(v) => setParams((p) => ({...p, modelName: v}))}
           />
+
+          {selectedStatus ? (
+            <div className="rounded-md border border-zinc-200 dark:border-[#242429] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`text-xs font-medium ${
+                    selectedStatus.ready
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {selectedStatus.ready
+                    ? tr('Model weights ready', 'وزن‌های مدل آماده است')
+                    : tr('Model weights missing', 'وزن‌های مدل موجود نیست')}
+                </span>
+                {!selectedStatus.ready && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadModel()}
+                    disabled={downloading}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {downloading
+                        ? tr('Downloading…', 'در حال دانلود…')
+                        : `${tr('Download', 'دانلود')} · ${(selectedStatus.downloadBytes / 1024 / 1024).toFixed(0)} MB`}
+                    </span>
+                  </button>
+                )}
+              </div>
+              {!selectedStatus.ready && selectedStatus.missingFiles.length > 0 && (
+                <p dir="ltr" className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 break-all">
+                  {selectedStatus.missingFiles.join(', ')}
+                </p>
+              )}
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
             <StudioSegmentedControl
@@ -178,8 +242,8 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
 
           <Phase1ReadinessNote
             message={tr(
-              'Uses the local PyMSS engine. Download the selected model weights before running.',
-              'از موتور محلی PyMSS استفاده می‌کند؛ پیش از اجرا وزن‌های مدل انتخابی را دانلود کنید.'
+              'Runs on the local PyMSS engine. Downloads are synchronous: the window stays responsive but the receipt arrives when the transfer finishes (each model is ~0.6–0.9 GB). The full pack can also be installed from System & Dependencies.',
+              'روی موتور محلی PyMSS اجرا می‌شود؛ دانلودها همگام‌اند (پنجره واکنش‌گرا می‌ماند ولی رسید هنگام پایان انتقال می‌رسد — هر مدل حدود ۰٫۶ تا ۰٫۹ گیگابایت). بسته کامل هم از بخش «سیستم و وابستگی‌ها» قابل نصب است.'
             )}
           />
         </div>
