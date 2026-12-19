@@ -9,6 +9,8 @@
 [![Release](https://img.shields.io/github/v/release/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/releases)
 [![License](https://img.shields.io/github/license/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/blob/main/LICENSE)
 
+**License: MIT** — [LICENSE](LICENSE) · the upstream RVC engine is also MIT (© 2023 liujing04)
+
 **Native Tauri 2 Desktop App for Windows & Linux — Retrieval-based Voice Conversion (RVC)**
 
 [📥 Download (Windows & Linux)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
@@ -115,8 +117,7 @@ cd backend && python3 -m unittest discover -s tests -v
 rustfmt --edition 2021 --check src-tauri/src/*.rs
 ```
 
-> **Windows compilation & installer creation runs only on GitHub Actions.**  
-> Builder repo: [`peditxos-passwall/rvc-studio-builder`](https://github.com/peditxos-passwall/rvc-studio-builder)  
+> **Windows compilation & installer creation runs only on GitHub Actions.**
 > Releases are published to this source repository.
 
 ---
@@ -126,7 +127,7 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 | Component | Source | Commit |
 |-----------|--------|--------|
 | **RVC Engine** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | `81eed5e8f68b6bed1789f682fe78cdd324495afc` |
-| **License** | Apache-2.0 (RVC) / MIT (PeDitX wrapper) | See submodule |
+| **License** | MIT (RVC upstream + PeDitX wrapper) | Root LICENSE · submodule LICENSE |
 
 ---
 
@@ -137,7 +138,6 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 | [🌐 PeDitX Website](https://peditx.ir) | Official PeDitX project site |
 | [🐙 GitHub Source](https://github.com/peditx/rvc-studio) | Source code |
 | [📦 Releases](https://github.com/peditx/rvc-studio/releases) | Windows installer downloads |
-| [🏗 Builder CI](https://github.com/peditxos-passwall/rvc-studio-builder/actions) | Build pipeline |
 
 ---
 

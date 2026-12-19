@@ -9,6 +9,8 @@
 [![Release](https://img.shields.io/github/v/release/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/releases)
 [![License](https://img.shields.io/github/license/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/blob/main/LICENSE)
 
+**مجوز: MIT** — [LICENSE](LICENSE) · موتور RVC بالادستی نیز MIT است (© 2023 liujing04)
+
 **اپلیکیشن دسکتاپ بومی برای ویندوز و لینوکس (Tauri 2) جهت تبدیل صدا بر پایه بازیابی صدا (RVC)**
 
 [📥 دانلود (ویندوز و لینوکس)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 English Documentation](README.md) • [🐛 گزارش خطا](https://github.com/peditx/rvc-studio/issues)
@@ -115,8 +117,7 @@ cd backend && python3 -m unittest discover -s tests -v
 rustfmt --edition 2021 --check src-tauri/src/*.rs
 ```
 
-> **بیلد ویندوز و ساخت نصب‌کننده فقط روی GitHub Actions انجام می‌شود.**  
-> ریپازیتوری Builder: [`peditxos-passwall/rvc-studio-builder`](https://github.com/peditxos-passwall/rvc-studio-builder)  
+> **بیلد ویندوز و ساخت نصب‌کننده فقط روی GitHub Actions انجام می‌شود.**
 > انتشار Releaseها روی همین ریپازیتوری منبع.
 
 ---
@@ -126,7 +127,7 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 | کامپوننت | منبع | کامیت |
 |-----------|------|-------|
 | **موتور RVC** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | `81eed5e8f68b6bed1789f682fe78cdd324495afc` |
-| **License** | Apache-2.0 (RVC) / MIT (Wrapper PeDitX) | در submodule |
+| **مجوز** | MIT (آپ‌استریم RVC + پوسته PeDitX) | LICENSE ریشه · LICENSE ساب‌ماژول |
 
 ---
 
@@ -137,7 +138,6 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 | [🌐 وب‌سایت PeDitX](https://peditx.ir) | سایت رسمی پروژه PeDitX |
 | [🐙 سورس GitHub](https://github.com/peditx/rvc-studio) | کد منبع |
 | [📦 Releaseها](https://github.com/peditx/rvc-studio/releases) | دانلود نصب‌کننده ویندوز |
-| [🏗 Builder CI](https://github.com/peditxos-passwall/rvc-studio-builder/actions) | خط لوله بیلد |
 
 ---
 
