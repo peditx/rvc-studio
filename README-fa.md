@@ -7,7 +7,7 @@
 [![PeDitX](https://img.shields.io/badge/PeDitX-Project-00C48C?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0Ij48cGF0aCBmaWxsPSIjMDBDNDhDIiBkPSJNMTIgMkM2LjQ4IDIgMiA2LjQ4IDIgMTJzNC40OCAxMCAxMCAxMCAxMC00LjQ4IDEwLTEwUzE3LjUyIDIgMTIgMnptMCAxOGMtNC40MSAwLTgtMy41OS04LThzMy41OS04IDgtOCA4IDMuNTkgOCA4LTMuNTkgOC04IDh6bTAtMTZjLTQuNDEgMC04IDMuNTktOCA4czMuNTkgOCA4IDggOCAzLjU5IDgtOC0zLjU5LTgtOHoiLz48L3N2Zz4=)](https://peditx.ir)
 [![Website](https://img.shields.io/badge/وب‌سایت-peditx.ir-00C48C?style=for-the-badge)](https://peditx.ir)
 [![Release](https://img.shields.io/github/v/release/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/releases)
-[![License](https://img.shields.io/github/license/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-00C48C?style=for-the-badge)](LICENSE)
 
 **مجوز: MIT** — [LICENSE](LICENSE) · موتور RVC بالادستی نیز MIT است (© 2023 liujing04)
 
