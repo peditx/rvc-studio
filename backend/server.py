@@ -277,7 +277,7 @@ REALTIME_SCHEMA = {
     "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float), "f0Method": str,
     "indexRate": (int, float), "rmsMixRate": (int, float), "blockTime": (int, float),
     "crossfadeLength": (int, float), "extraTime": (int, float), "cpuThreads": int,
-    "inputNoiseReduce": bool, "outputNoiseReduce": bool, "phaseVocoder": bool,
+    "inputNoiseReduce": bool, "outputNoiseReduce": bool,
 }
 UVR_SCHEMA = {
     "inputDir": str, "inputFiles": list, "modelName": str, "vocalsOutputDir": str,
@@ -588,16 +588,155 @@ def inference_batch_cancel(body: dict):
     return envelope("inference.batch.cancel", "Batch process tree cancellation requested", stop_task("inference.batch"))
 
 
+REALTIME_WORKER = Path(__file__).resolve().parent / "realtime_worker.py"
+REALTIME_STATUS_PATH = DATA_DIR / "tasks" / "realtime-status.json"
+REALTIME_F0_METHODS = {"pm", "rmvpe", "fcpe"}
+
+
+def validate_realtime(params):
+    if params["f0Method"] not in REALTIME_F0_METHODS:
+        raise HTTPException(400, "The upstream real-time engine supports only pm, rmvpe and fcpe")
+    if params["speakerId"] != 0:
+        raise HTTPException(400, "The upstream real-time engine converts speaker 0 only; use a single-speaker model or speaker 0")
+    if params["sampleRate"] not in (40000, 48000):
+        raise HTTPException(400, "sampleRate must be 40000 (model native) or 48000 (device sync)")
+    if not -60 <= params["thresholdDb"] <= 0:
+        raise HTTPException(400, "thresholdDb must be between -60 and 0")
+    if not 0.05 <= params["blockTime"] <= 1.5:
+        raise HTTPException(400, "blockTime must be between 0.05 and 1.5 seconds")
+    if not 0.01 <= params["crossfadeLength"] <= 0.15:
+        raise HTTPException(400, "crossfadeLength must be between 0.01 and 0.15 seconds")
+    if not 0.05 <= params["extraTime"] <= 5.0:
+        raise HTTPException(400, "extraTime must be between 0.05 and 5 seconds")
+    if not 0 <= params["indexRate"] <= 1:
+        raise HTTPException(400, "indexRate must be between 0 and 1")
+    if not 0 <= params["rmsMixRate"] <= 1:
+        raise HTTPException(400, "rmsMixRate must be between 0 and 1")
+    if not 1 <= params["cpuThreads"] <= 64:
+        raise HTTPException(400, "cpuThreads must be between 1 and 64")
+    if not -2 <= params["formantShift"] <= 2:
+        raise HTTPException(400, "formantShift must be between -2 and 2")
+    if not -24 <= params["pitch"] <= 24:
+        raise HTTPException(400, "pitch must be between -24 and 24 semitones")
+
+
+def _realtime_audio_snapshot(host_api=""):
+    """Enumerate PortAudio devices; honest errors when audio is unavailable."""
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise HTTPException(409, "Real-time audio needs the sounddevice-portaudio dependency (System & Dependencies panel); install it and restart the backend")
+    try:
+        hostapis = sd.query_hostapis()
+        devices = sd.query_devices()
+    except Exception as error:
+        raise HTTPException(409, f"PortAudio could not enumerate audio devices: {error}")
+    for hostapi in hostapis:
+        for device_index in hostapi["devices"]:
+            devices[device_index]["hostapi_name"] = hostapi["name"]
+    host_api_names = [hostapi["name"] for hostapi in hostapis]
+    selected = host_api if host_api in host_api_names else (host_api_names[0] if host_api_names else "")
+
+    def entries(channel_key):
+        return [
+            {
+                "name": entry["name"],
+                "index": int(entry.get("index", -1)),
+                "defaultSamplerate": int(entry["default_samplerate"]),
+                "maxChannels": int(entry[channel_key]),
+            }
+            for entry in devices
+            if entry[channel_key] > 0 and entry["hostapi_name"] == selected
+        ]
+
+    def name_at(device_index):
+        if isinstance(device_index, int) and 0 <= device_index < len(devices):
+            return devices[device_index]["name"]
+        return ""
+
+    default_input, default_output = sd.default.device
+    return {
+        "hostApis": host_api_names,
+        "selectedHostApi": selected,
+        "inputDevices": entries("max_input_channels"),
+        "outputDevices": entries("max_output_channels"),
+        "defaultInput": name_at(default_input),
+        "defaultOutput": name_at(default_output),
+    }
+
+
+@app.get("/api/realtime/devices")
+def realtime_devices(hostApi: str = ""):
+    snapshot = _realtime_audio_snapshot(hostApi)
+    return envelope("realtime.devices", "Audio devices enumerated via PortAudio", snapshot)
+
+
 @app.post("/api/realtime/start")
 def realtime_start(body: dict):
-    parse_body(REALTIME_SCHEMA, body)
-    raise HTTPException(501, "Realtime conversion is not implemented by this adapter; no realtime session was started")
+    params = parse_body(REALTIME_SCHEMA, body)
+    validate_realtime(params)
+    if not REALTIME_WORKER.is_file():
+        raise HTTPException(500, f"Real-time worker not found: {REALTIME_WORKER}")
+    snapshot = _realtime_audio_snapshot(params["hostApi"])
+    if params["inputDevice"] not in {entry["name"] for entry in snapshot["inputDevices"]}:
+        raise HTTPException(400, f"Unknown input device for host API {snapshot['selectedHostApi']}: {params['inputDevice']}")
+    if params["outputDevice"] not in {entry["name"] for entry in snapshot["outputDevices"]}:
+        raise HTTPException(400, f"Unknown output device for host API {snapshot['selectedHostApi']}: {params['outputDevice']}")
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    index_path = ""
+    if params["indexPath"]:
+        index_path = str(existing_file(params["indexPath"], ".index", CONFIG["indexRoot"]))
+    request = {
+        "engineDir": str(ENGINE_DIR),
+        "dataDir": str(DATA_DIR),
+        "device": CONFIG["device"],
+        "isHalf": bool(CONFIG["isHalf"]),
+        "modelPath": str(model_path),
+        "indexPath": index_path,
+    }
+    request.update({key: value for key, value in params.items() if key not in {"modelPath", "indexPath", "speakerId"}})
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"realtime-{task_suffix}.json"
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    log_path = DATA_DIR / "logs" / f"realtime-{task_suffix}.log"
+    payload = launch_task(
+        "realtime", [[sys.executable, str(REALTIME_WORKER), str(request_path)]],
+        log_path, {"RVC_WORKER": "1"},
+    )
+    # Only drop the previous session's status once the new worker is launched,
+    # so a rejected 409 (session already running) keeps the old status intact.
+    if REALTIME_STATUS_PATH.is_file():
+        REALTIME_STATUS_PATH.unlink()
+    payload.update({"logPath": str(log_path), "hostApi": snapshot["selectedHostApi"]})
+    return envelope("realtime.start", "Real-time stream worker launched; live state and inference timing arrive from /api/realtime/status", payload)
 
 
 @app.post("/api/realtime/stop")
 def realtime_stop(body: dict):
     parse_body({}, body)
-    raise HTTPException(501, "Realtime conversion is not implemented by this adapter; there is no adapter realtime session to stop")
+    payload = stop_task("realtime")
+    return envelope("realtime.stop", "Real-time stream cancellation requested", payload)
+
+
+@app.get("/api/realtime/status")
+def realtime_status():
+    with TASKS_LOCK:
+        running = "realtime" in TASKS
+    payload = {
+        "running": running, "state": "idle", "inferenceMs": None,
+        "blocks": 0, "updatedAt": None, "error": None, "samplerate": None,
+    }
+    if REALTIME_STATUS_PATH.is_file():
+        try:
+            saved = json.loads(REALTIME_STATUS_PATH.read_text(encoding="utf-8"))
+            if type(saved) is dict:
+                for key in payload:
+                    if key != "running" and key in saved:
+                        payload[key] = saved[key]
+        except (OSError, ValueError):
+            pass
+    return envelope("realtime.status", "Real-time session status", payload)
 
 
 def preprocess_command(params):
@@ -983,10 +1122,127 @@ def model_inspect(body: dict):
     return envelope("ckpt.inspect", "Model metadata read", {"modelPath": str(model_path), "info": info})
 
 
+ONNX_OPSETS = {16, 17}
+
+
+def _export_model_onnx(model_path, output, expected_sr, opset):
+    """Export the RVC generator (net_g.infer) to ONNX with a dynamic time axis.
+
+    This upstream ships no ONNX exporter, so the graph is traced directly from
+    the checkpoint using the same model construction as infer.rtrvc.get_synthesizer.
+    """
+    import torch
+    from torch import nn
+
+    from infer.module.models import (
+        SynthesizerTrnMs256NSFsid,
+        SynthesizerTrnMs256NSFsid_nono,
+        SynthesizerTrnMs768NSFsid,
+        SynthesizerTrnMs768NSFsid_nono,
+    )
+
+    checkpoint = torch.load(str(model_path), map_location="cpu")
+    weight = checkpoint.get("weight")
+    if not isinstance(weight, dict) or "emb_g.weight" not in weight:
+        raise HTTPException(400, "Checkpoint has no weight/emb_g.weight; cannot export")
+    config = list(checkpoint["config"])
+    config[-3] = weight["emb_g.weight"].shape[0]
+    if_f0 = int(checkpoint.get("f0", 1))
+    version = checkpoint.get("version", "v1")
+    if version == "v1":
+        model_cls = SynthesizerTrnMs256NSFsid if if_f0 == 1 else SynthesizerTrnMs256NSFsid_nono
+    elif version == "v2":
+        model_cls = SynthesizerTrnMs768NSFsid if if_f0 == 1 else SynthesizerTrnMs768NSFsid_nono
+    else:
+        raise HTTPException(400, f"Unknown model version: {version}")
+    try:
+        tgt_sr = int(checkpoint["config"][-1])
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Checkpoint config does not carry a numeric sample rate")
+    if tgt_sr != expected_sr:
+        raise HTTPException(400, f"Model native sample rate is {tgt_sr} Hz but {expected_sr} Hz was requested")
+
+    net_g = model_cls(*config, is_half=False)
+    del net_g.enc_q
+    net_g.load_state_dict(weight, strict=False)
+    net_g = net_g.float().eval()
+    net_g.remove_weight_norm()
+
+    frames = 256
+    phone_dim = int(net_g.enc_p.emb_phone.in_features)
+    phone = torch.randn(1, frames, phone_dim)
+    lengths = torch.tensor([frames], dtype=torch.long)
+    sid = torch.tensor([0], dtype=torch.long)
+    if if_f0 == 1:
+
+        class ExportWrapper(nn.Module):
+            def __init__(self, net):
+                super().__init__()
+                self.net = net
+
+            def forward(self, features, features_length, pitch, pitchf, speaker_id):
+                return self.net.infer(features, features_length, pitch, pitchf, speaker_id)[0]
+
+        pitch = torch.randint(1, 256, (1, frames), dtype=torch.long)
+        pitchf = torch.rand(1, frames) * 300 + 100
+        inputs = (phone, lengths, pitch, pitchf, sid)
+        input_names = ["features", "features_length", "pitch", "pitchf", "speaker_id"]
+        dynamic_axes = {
+            "features": {1: "frames"},
+            "pitch": {1: "frames"},
+            "pitchf": {1: "frames"},
+            "audio": {2: "samples"},
+        }
+    else:
+
+        class ExportWrapperNoF0(nn.Module):
+            def __init__(self, net):
+                super().__init__()
+                self.net = net
+
+            def forward(self, features, features_length, speaker_id):
+                return self.net.infer(features, features_length, speaker_id)[0]
+
+        inputs = (phone, lengths, sid)
+        input_names = ["features", "features_length", "speaker_id"]
+        dynamic_axes = {"features": {1: "frames"}, "audio": {2: "samples"}}
+
+    wrapper = ExportWrapper(net_g) if if_f0 == 1 else ExportWrapperNoF0(net_g)
+    torch.onnx.export(
+        wrapper, inputs, str(output),
+        input_names=input_names, output_names=["audio"],
+        dynamic_axes=dynamic_axes, opset_version=opset, do_constant_folding=True,
+    )
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError("ONNX export produced no output file")
+    return {
+        "outputPath": str(output),
+        "version": version,
+        "ifF0": if_f0,
+        "sampleRate": tgt_sr,
+        "opsetVersion": opset,
+        "sizeBytes": output.stat().st_size,
+    }
+
+
 @app.post("/api/models/export-onnx")
 def model_export_onnx(body: dict):
-    parse_body(ONNX_SCHEMA, body)
-    raise HTTPException(501, "ONNX export is unavailable: this upstream has no ONNX exporter; no output file was created")
+    params = parse_body(ONNX_SCHEMA, body)
+    if params["opsetVersion"] not in ONNX_OPSETS:
+        raise HTTPException(400, "ONNX export supports opset 16 and 17; the generator samples random noise, which needs opset 15 or newer")
+    if params["sampleRate"] not in SAMPLE_RATES:
+        raise HTTPException(400, "sampleRate must be one of: 32k, 40k, 48k")
+    model_path = existing_file(params["sourceModelPath"], ".pth", CONFIG["weightRoot"])
+    output = Path(params["outputOnnxPath"]).expanduser()
+    if output.suffix.lower() != ".onnx":
+        raise HTTPException(400, "outputOnnxPath must end with .onnx")
+    output = (ENGINE_DIR / output).resolve() if not output.is_absolute() else output.resolve()
+    if output.exists():
+        raise HTTPException(409, f"Output file already exists: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with CKPT_LOCK:
+        result = _export_model_onnx(model_path, output, SAMPLE_RATES[params["sampleRate"]], int(params["opsetVersion"]))
+    return envelope("ckpt.export_onnx", "ONNX graph exported", result)
 
 
 def _size_label(size):
@@ -1201,7 +1457,7 @@ DEPENDENCY_IDS = {
     "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "rmvpe-weights", "faiss-index",
     "pitch-extractors-pack", "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
     "rocm-pytorch-wheel", "directml-runtime", "apple-mps-runtime", "ffmpeg-ffprobe",
-    "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack", "onnx-exporter-pack",
+    "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack",
 }
 HF_ROOT = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main"
 SOURCE_PAGES = {
@@ -1236,7 +1492,6 @@ UNSUPPORTED_DEPENDENCIES = {
     "cuda-pytorch-wheel": "CUDA-enabled PyTorch is not part of this CPU/DirectML runtime; install it manually from pytorch.org for your CUDA version",
     "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this CPU runtime; install it manually from pytorch.org",
     "apple-mps-runtime": "macOS is not a build target of this release",
-    "onnx-exporter-pack": "ONNX export is disabled in this release (upstream pipeline)",
     "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
     "uvr5-weights-pack": "No automatic download source for PyMSS weights in this release; place the weight files in assets/pymss_weights manually",
 }
@@ -1547,7 +1802,6 @@ def verify_dependency(dependency_id):
             "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
             "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av"],
             "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
-            "onnx-exporter-pack": ["onnx", "onnxruntime"],
         }[dependency_id]
         for name in modules:
             module = importlib.import_module(name)

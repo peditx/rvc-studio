@@ -9,7 +9,9 @@ import {
   ModelExtractParams,
   ModelMergeParams,
   ModelOnnxExportParams,
+  RealtimeDeviceList,
   RealtimeParams,
+  RealtimeSessionStatus,
   SystemProfile,
   TrainingParams,
   Uvr5Params,
@@ -131,6 +133,20 @@ export const rvcBackendBridge = {
   startRealtimeConversion: (params: RealtimeParams) =>
     dispatch('realtime.start', '/api/realtime/start', params),
   stopRealtimeConversion: () => dispatch('realtime.stop', '/api/realtime/stop', {}),
+  realtimeDevices: (hostApi: string) =>
+    dispatch<RealtimeDeviceList>(
+      'realtime.devices',
+      `/api/realtime/devices?hostApi=${encodeURIComponent(hostApi)}`,
+      undefined,
+      'GET',
+    ),
+  realtimeStatus: () =>
+    dispatch<RealtimeSessionStatus>(
+      'realtime.status',
+      '/api/realtime/status',
+      undefined,
+      'GET',
+    ),
 
   runUvr5Separation: (params: Uvr5Params) =>
     dispatch('uvr5.separate', '/api/uvr5/separate', params),

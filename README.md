@@ -67,8 +67,8 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 | **System Probe** | ✅ CPU/GPU/DirectML detection |
 | **Config Persistence** | ✅ JSON config with UI |
 | **Audio Preview/Download** | ✅ WAV • FLAC • MP3 • M4A |
-| **Realtime Conversion** | ❌ `501 Not Implemented` (upstream disabled) |
-| **ONNX Export** | ❌ `501 Not Implemented` (upstream disabled) |
+| **Realtime Conversion** | ✅ sounddevice/PortAudio worker (install the `sounddevice-portaudio` dependency; Linux also needs `libportaudio2`) |
+| **ONNX Export** | ✅ Generator traced to ONNX (opset 16/17, dynamic time axis) |
 
 ---
 

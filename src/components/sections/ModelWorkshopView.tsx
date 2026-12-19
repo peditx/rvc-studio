@@ -575,7 +575,6 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                 label={tr('ONNX Opset Version', 'نسخه ONNX Opset')}
                 value={String(onnxParams.opsetVersion)}
                 options={[
-                  {value: '14', label: 'Opset 14'},
                   {value: '16', label: 'Opset 16'},
                   {value: '17', label: tr('Opset 17 (Recommended)', 'Opset 17 (پیشنهادی)')},
                 ]}
@@ -587,8 +586,8 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
 
             <Phase1ReadinessNote
               message={tr(
-                'The current RVC upstream does not ship its former ONNX exporter; this action reports that limitation explicitly.',
-                'نسخه فعلی RVC خروجی‌گیر ONNX قبلی را ندارد؛ این عملیات محدودیت را صریحاً گزارش می‌کند.'
+                'The generator (net_g.infer) is traced into a graph with a dynamic time axis; requires the pytorch-core dependency. The graph consumes features, features_length, pitch, pitchf and speaker_id (no-f0 models export without the pitch inputs).',
+                'موتور مولد (net_g.infer) با محور زمان پویا به گراف تبدیل می‌شود؛ وابستگی pytorch-core لازم است. گراف ورودی‌های features، features_length، pitch، pitchf و speaker_id می‌گیرد (مدل‌های بدون f0 بدون ورودی‌های گام خروجی گرفته می‌شوند).'
               )}
             />
 

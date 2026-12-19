@@ -176,7 +176,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'sounddevice-portaudio': {
     name: 'درایور صوتی SoundDevice و PortAudio',
     shortDescription: 'رابط جریان صوتی کم‌تأخیر برای WASAPI، ASIO، CoreAudio و ALSA.',
-    whyRequired: 'دریافت بافر میکروفون و ارسال صدای تبدیل‌شده به خروجی یا کابل مجازی صدا.',
+    whyRequired: 'دریافت بافر میکروفون و ارسال صدای تبدیل‌شده به خروجی یا کابل مجازی صدا. روی لینوکس بسته سیستمی libportaudio2 هم لازم است.',
     downloadSourceLabel: 'مخزن PyPI (sounddevice)',
   },
   'fcpe-realtime-weights': {
@@ -190,12 +190,6 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     shortDescription: 'مدل‌های جداسازی وکال HP2، HP3، HP5 و مدل‌های حذف اکو و ریورب VR-DeEcho.',
     whyRequired: 'تنها هنگام استفاده از بخش جداسازی صوت (UVR5) برای ایزوله‌سازی صدای خشک خواننده لازم است.',
     downloadSourceLabel: 'HuggingFace · uvr5_weights',
-  },
-  'onnx-exporter-pack': {
-    name: 'پل خروجی ONNX و ONNXRuntime',
-    shortDescription: 'مبدل گراف ONNX و موتور اجرا برای تولید مدل‌های قابل‌حمل .onnx.',
-    whyRequired: 'تنها برای تبدیل مدل‌های .pth به فرمت .onnx یا اجرای استنتاج با ONNX نیاز است.',
-    downloadSourceLabel: 'مخزن PyPI (onnxruntime)',
   },
 };
 

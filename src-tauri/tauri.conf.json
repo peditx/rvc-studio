@@ -43,6 +43,7 @@
     },
     "resources": [
       "../backend/server.py",
+      "../backend/realtime_worker.py",
       "../backend/requirements-adapter.txt",
       "../backend/rvc/infer",
       "../backend/rvc/train",

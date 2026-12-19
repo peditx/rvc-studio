@@ -67,8 +67,8 @@
 | **بررسی سیستم (System Probe)** | ✅ تشخیص CPU/GPU/DirectML |
 | **حفظ تنظیمات** | ✅ کانفیگ JSON با UI |
 | **پیش‌نمایش/دانلود صدا** | ✅ WAV • FLAC • MP3 • M4A |
-| **تبدیل بی‌درنگ (Realtime)** | ❌ `501 Not Implemented` (غیر فعال در upstream) |
-| **صادرات ONNX** | ❌ `501 Not Implemented` (غیر فعال در upstream) |
+| **تبدیل بی‌درنگ (Realtime)** | ✅ ورکر sounddevice/PortAudio (وابستگی `sounddevice-portaudio` نصب شود؛ روی لینوکس `libportaudio2` هم لازم است) |
+| **صادرات ONNX** | ✅ تریس گراف مولد به ONNX (اپست ۱۶/۱۷، محور زمان پویا) |
 
 ---
 

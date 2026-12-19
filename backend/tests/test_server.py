@@ -274,11 +274,67 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(result["payload"]["ifF0"], flag)
                 self.assertTrue(Path(result["payload"]["outputPath"]).is_file())
 
-    def test_onnx_is_explicitly_501(self):
-        body = {"sourceModelPath": "a.pth", "outputOnnxPath": "a.onnx", "sampleRate": "40k", "opsetVersion": 17}
+    def test_onnx_export_validates_opset_sr_and_suffix(self):
+        body = {"sourceModelPath": "a.pth", "outputOnnxPath": "a.onnx", "sampleRate": "40k", "opsetVersion": 14}
         with self.assertRaises(server.HTTPException) as caught:
             server.model_export_onnx(body)
-        self.assertEqual(caught.exception.status_code, 501)
+        self.assertEqual(caught.exception.status_code, 400)
+        body = {**body, "opsetVersion": 17, "sampleRate": "24k"}
+        with self.assertRaises(server.HTTPException) as caught:
+            server.model_export_onnx(body)
+        self.assertEqual(caught.exception.status_code, 400)
+        # A valid request proceeds to model resolution: missing model is an honest 404.
+        body = {**body, "sampleRate": "40k"}
+        with self.assertRaises(server.HTTPException) as caught:
+            server.model_export_onnx(body)
+        self.assertEqual(caught.exception.status_code, 404)
+        # With resolution stubbed out, a non-.onnx destination is rejected.
+        with mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
+            with self.assertRaises(server.HTTPException) as caught:
+                server.model_export_onnx({**body, "outputOnnxPath": "a.txt"})
+        self.assertEqual(caught.exception.status_code, 400)
+
+    def test_realtime_validation_rejects_unsupported_params(self):
+        def body(**overrides):
+            params = {
+                "modelPath": "assets/weights/test.pth", "indexPath": "", "speakerId": 0,
+                "hostApi": "ALSA", "inputDevice": "mic", "outputDevice": "spk",
+                "exclusiveMode": False, "sampleRate": 40000, "thresholdDb": -45,
+                "pitch": 0, "formantShift": 0, "f0Method": "rmvpe", "indexRate": 0,
+                "rmsMixRate": 0.25, "blockTime": 0.25, "crossfadeLength": 0.05,
+                "extraTime": 2.5, "cpuThreads": 4, "inputNoiseReduce": False,
+                "outputNoiseReduce": False,
+            }
+            params.update(overrides)
+            return params
+
+        server.validate_realtime(body())  # baseline passes
+        bad_params = (
+            {"f0Method": "crepe"}, {"speakerId": 1}, {"sampleRate": 44100},
+            {"thresholdDb": -70}, {"blockTime": 5}, {"indexRate": 1.5},
+            {"cpuThreads": 0}, {"formantShift": 3}, {"pitch": 30},
+        )
+        for override in bad_params:
+            with self.subTest(override=override), self.assertRaises(server.HTTPException) as caught:
+                server.validate_realtime(body(**override))
+            self.assertEqual(caught.exception.status_code, 400)
+        # phaseVocoder is gone from the schema: the upstream engine has no such knob.
+        with self.assertRaises(server.HTTPException):
+            server.parse_body(server.REALTIME_SCHEMA, {**body(), "phaseVocoder": False})
+
+    def test_realtime_devices_are_honest_without_sounddevice(self):
+        with mock.patch.dict(sys.modules, {"sounddevice": None}):
+            with self.assertRaises(server.HTTPException) as caught:
+                server.realtime_devices()
+        self.assertEqual(caught.exception.status_code, 409)
+
+    def test_realtime_stop_without_session_and_idle_status(self):
+        with self.assertRaises(server.HTTPException) as caught:
+            server.realtime_stop({})
+        self.assertEqual(caught.exception.status_code, 404)
+        result = server.realtime_status()
+        self.assertFalse(result["payload"]["running"])
+        self.assertIn(result["payload"]["state"], {"idle", "stopped", "error"})
 
     def test_dependency_install_gates_and_unknown_ids(self):
         # Mapping sanity: every module/unsupported id is known and the sets are disjoint.

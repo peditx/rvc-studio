@@ -73,7 +73,7 @@ export interface RealtimeParams {
   modelPath: string;
   indexPath: string;
   speakerId: number;
-  hostApi: 'WASAPI' | 'ASIO' | 'DirectSound' | 'CoreAudio' | 'ALSA' | 'JACK';
+  hostApi: string;
   inputDevice: string;
   outputDevice: string;
   exclusiveMode: boolean;
@@ -90,7 +90,32 @@ export interface RealtimeParams {
   cpuThreads: number;
   inputNoiseReduce: boolean;
   outputNoiseReduce: boolean;
-  phaseVocoder: boolean;
+}
+
+export interface RealtimeDeviceInfo {
+  name: string;
+  index: number;
+  defaultSamplerate: number;
+  maxChannels: number;
+}
+
+export interface RealtimeDeviceList {
+  hostApis: string[];
+  selectedHostApi: string;
+  inputDevices: RealtimeDeviceInfo[];
+  outputDevices: RealtimeDeviceInfo[];
+  defaultInput: string;
+  defaultOutput: string;
+}
+
+export interface RealtimeSessionStatus {
+  running: boolean;
+  state: string;
+  inferenceMs: number | null;
+  blocks: number;
+  updatedAt: number | null;
+  error: string | null;
+  samplerate: number | null;
 }
 
 export interface Uvr5Params {

@@ -1,6 +1,6 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {Mic, Play, RefreshCw, Square} from 'lucide-react';
-import {PitchMethod, RealtimeParams} from '../../types/rvc';
+import {PitchMethod, RealtimeDeviceList, RealtimeParams, RealtimeSessionStatus} from '../../types/rvc';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {
   PathInputField,
@@ -23,11 +23,10 @@ interface RealtimeViewProps {
   theme: 'dark' | 'light';
 }
 
+// The upstream real-time engine (infer/rtrvc.py) supports pm, rmvpe and fcpe only.
 const LIVE_PITCH_OPTIONS = [
   {value: 'fcpe', label: 'FCPE', sublabel: 'Ultra Low Latency'},
   {value: 'rmvpe', label: 'RMVPE', sublabel: 'Clean Vocal'},
-  {value: 'crepe', label: 'CREPE', sublabel: 'High Precision'},
-  {value: 'harvest', label: 'HARVEST', sublabel: 'Smooth F0'},
   {value: 'pm', label: 'PM', sublabel: 'Minimal CPU'},
 ];
 
@@ -38,13 +37,16 @@ export function RealtimeView({
   theme,
 }: RealtimeViewProps) {
   const {locale, tr} = useI18n();
+  const [devices, setDevices] = useState<RealtimeDeviceList | null>(null);
+  const [status, setStatus] = useState<RealtimeSessionStatus | null>(null);
+  const [streamArmed, setStreamArmed] = useState(false);
   const [params, setParams] = useState<RealtimeParams>({
     modelPath: '',
     indexPath: '',
     speakerId: 0,
-    hostApi: 'WASAPI',
-    inputDevice: 'Awaiting device enumeration',
-    outputDevice: 'Awaiting device enumeration',
+    hostApi: '',
+    inputDevice: '',
+    outputDevice: '',
     exclusiveMode: false,
     sampleRate: 40000,
     thresholdDb: -45,
@@ -59,8 +61,51 @@ export function RealtimeView({
     cpuThreads: 4,
     inputNoiseReduce: false,
     outputNoiseReduce: false,
-    phaseVocoder: false,
   });
+
+  const fetchDevices = async (hostApi: string, selectDefaults: boolean) => {
+    const res = await rvcBackendBridge.realtimeDevices(hostApi);
+    if (!res.accepted) {
+      onBridgeReceipt(res);
+      return;
+    }
+    const list = res.payloadPreview as RealtimeDeviceList;
+    setDevices(list);
+    if (!selectDefaults) return;
+    setParams((p) => ({
+      ...p,
+      hostApi: list.selectedHostApi || p.hostApi,
+      inputDevice: list.inputDevices.some((d) => d.name === p.inputDevice)
+        ? p.inputDevice
+        : list.defaultInput || list.inputDevices[0]?.name || '',
+      outputDevice: list.outputDevices.some((d) => d.name === p.outputDevice)
+        ? p.outputDevice
+        : list.defaultOutput || list.outputDevices[0]?.name || '',
+    }));
+  };
+
+  useEffect(() => {
+    void fetchDevices('', true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!streamArmed) return;
+    let active = true;
+    const poll = async () => {
+      const res = await rvcBackendBridge.realtimeStatus();
+      if (!active || !res.accepted) return;
+      const next = res.payloadPreview as RealtimeSessionStatus;
+      setStatus(next);
+      if (!next.running) setStreamArmed(false);
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [streamArmed]);
 
   const livePitchOptions = LIVE_PITCH_OPTIONS.map((opt) => ({
     ...opt,
@@ -70,11 +115,19 @@ export function RealtimeView({
   const handleStart = async () => {
     const res = await rvcBackendBridge.startRealtimeConversion(params);
     onBridgeReceipt(res);
+    if (res.accepted) {
+      setStatus(null);
+      setStreamArmed(true);
+    }
   };
 
   const handleStop = async () => {
     const res = await rvcBackendBridge.stopRealtimeConversion();
     onBridgeReceipt(res);
+    if (res.accepted) {
+      setStreamArmed(false);
+      setStatus((current) => (current ? {...current, running: false, state: 'stopped'} : current));
+    }
   };
 
   const totalLatencyMs = Math.round((params.blockTime + params.crossfadeLength) * 1000);
@@ -129,19 +182,7 @@ export function RealtimeView({
               </h2>
               <button
                 type="button"
-                onClick={() =>
-                  onBridgeReceipt({
-                    accepted: false,
-                    implementedInPhase: 2,
-                    actionId: 'realtime.devices',
-                    endpointContract: 'GET /api/realtime/devices',
-                    summary: tr(
-                      'Audio host device enumeration (sounddevice / PortAudio) connects in Phase 2.',
-                      'شناسایی دستگاه‌های صوتی سیستم (sounddevice / PortAudio) در فاز ۲ متصل می‌شود.'
-                    ),
-                    timestampIso: new Date().toISOString(),
-                  })
-                }
+                onClick={() => void fetchDevices(params.hostApi, true)}
                 className="inline-flex items-center gap-1 text-xs font-medium text-[#DC4433] hover:underline"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -154,17 +195,14 @@ export function RealtimeView({
                 id="rt-host-api"
                 label={tr('Audio Host API', 'رابط درایور صوتی (Host API)')}
                 value={params.hostApi}
-                options={[
-                  {value: 'WASAPI', label: tr('WASAPI (Windows Low-Latency)', 'WASAPI (تأخیر کم ویندوز)')},
-                  {value: 'ASIO', label: tr('ASIO (Pro Audio Interface)', 'ASIO (کارت صدای حرفه‌ای)')},
-                  {value: 'DirectSound', label: 'DirectSound'},
-                  {value: 'CoreAudio', label: 'CoreAudio (macOS)'},
-                  {value: 'ALSA', label: 'ALSA (Linux)'},
-                  {value: 'JACK', label: 'JACK Audio'},
-                ]}
-                onChange={(v) =>
-                  setParams((p) => ({...p, hostApi: v as RealtimeParams['hostApi']}))
-                }
+                options={(devices?.hostApis ?? (params.hostApi ? [params.hostApi] : [])).map((hostApi) => ({
+                  value: hostApi,
+                  label: hostApi,
+                }))}
+                onChange={(v) => {
+                  setParams((p) => ({...p, hostApi: v}));
+                  void fetchDevices(v, true);
+                }}
               />
 
               <SelectField
@@ -186,12 +224,14 @@ export function RealtimeView({
                 id="rt-input-dev"
                 label={tr('Input Microphone Device', 'دستگاه میکروفون ورودی')}
                 value={params.inputDevice}
-                options={[
-                  {
-                    value: 'Awaiting device enumeration',
-                    label: tr('Awaiting PortAudio scan', 'در انتظار اسکن PortAudio'),
-                  },
-                ]}
+                options={
+                  devices?.inputDevices.length
+                    ? devices.inputDevices.map((d) => ({
+                        value: d.name,
+                        label: `${d.name} — ${d.defaultSamplerate} Hz, ${d.maxChannels} ch`,
+                      }))
+                    : [{value: params.inputDevice, label: tr('No input device found', 'دستگاه ورودی یافت نشد')}]
+                }
                 onChange={(v) => setParams((p) => ({...p, inputDevice: v}))}
               />
 
@@ -199,12 +239,14 @@ export function RealtimeView({
                 id="rt-output-dev"
                 label={tr('Output / Virtual Cable Device', 'دستگاه خروجی / کابل مجازی')}
                 value={params.outputDevice}
-                options={[
-                  {
-                    value: 'Awaiting device enumeration',
-                    label: tr('Awaiting PortAudio scan', 'در انتظار اسکن PortAudio'),
-                  },
-                ]}
+                options={
+                  devices?.outputDevices.length
+                    ? devices.outputDevices.map((d) => ({
+                        value: d.name,
+                        label: `${d.name} — ${d.defaultSamplerate} Hz, ${d.maxChannels} ch`,
+                      }))
+                    : [{value: params.outputDevice, label: tr('No output device found', 'دستگاه خروجی یافت نشد')}]
+                }
                 onChange={(v) => setParams((p) => ({...p, outputDevice: v}))}
               />
             </div>
@@ -250,8 +292,8 @@ export function RealtimeView({
                 <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
                   {tr('Inference Time', 'زمان پردازش فریم')}
                 </div>
-                <div dir="ltr" className="mt-0.5 font-mono text-sm font-semibold text-zinc-500 dark:text-zinc-400 tabular-nums text-start">
-                  -- ms
+                <div dir="ltr" className="mt-0.5 font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums text-start">
+                  {status?.inferenceMs != null ? `${status.inferenceMs} ms` : '-- ms'}
                 </div>
               </div>
               <div>
@@ -261,13 +303,23 @@ export function RealtimeView({
                 <div className="mt-0.5 inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300">
                   <Mic className="w-3.5 h-3.5" />
                   <span>
-                    {orbMode === 'realtime'
-                      ? tr('Stream Armed', 'استریم فعال')
-                      : tr('Idle', 'آماده‌باش')}
+                    {status?.state === 'error'
+                      ? tr('Worker Error', 'خطای ورکر')
+                      : status?.state === 'running' && streamArmed
+                        ? tr('Streaming', 'در حال پخش زنده')
+                        : streamArmed
+                          ? tr('Starting…', 'در حال شروع…')
+                          : tr('Idle', 'آماده‌باش')}
                   </span>
                 </div>
               </div>
             </div>
+
+            {status?.error ? (
+              <p className="text-[11px] leading-relaxed text-red-600 dark:text-red-400" dir="ltr">
+                {status.error}
+              </p>
+            ) : null}
           </div>
         </div>
 
@@ -426,22 +478,12 @@ export function RealtimeView({
                 checked={params.outputNoiseReduce}
                 onChange={(checked) => setParams((p) => ({...p, outputNoiseReduce: checked}))}
               />
-              <ToggleParameter
-                id="rt-pv"
-                label={tr('Phase Vocoder', 'فاز ووکودر (Phase Vocoder)')}
-                description={tr(
-                  'Enable phase vocoder smoothing across pitch-shifted blocks.',
-                  'فعال‌سازی هموارسازی فاز در بلوک‌های تغییر گام داده‌شده.'
-                )}
-                checked={params.phaseVocoder}
-                onChange={(checked) => setParams((p) => ({...p, phaseVocoder: checked}))}
-              />
             </div>
 
             <Phase1ReadinessNote
               message={tr(
-                'Live audio capture and playback connect to the Python sounddevice/PortAudio engine in Phase 2.',
-                'ضبط و پخش زنده صدا در فاز ۲ به موتور پایتون sounddevice/PortAudio متصل می‌شود.'
+                'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first (Linux also needs the system libportaudio2 package). The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
+                'تبدیل زنده در یک ورکر جداگانه روی sounddevice/PortAudio اجرا می‌شود. اول وابستگی sounddevice-portaudio را نصب کنید (روی لینوکس بسته سیستمی libportaudio2 هم لازم است). رسید شروع، مسیر لاگ ورکر را دارد و زمان‌بندی زنده از heartbeat ورکر می‌آید.'
               )}
             />
           </div>
