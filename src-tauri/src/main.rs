@@ -90,7 +90,7 @@ fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String
             .resource_dir()
             .map_err(|error| format!("Could not locate app resources: {error}"))?
             .join("backend");
-        let python = ensure_python_runtime(app, &backend_dir)?;
+        let python = ensure_python_runtime(app)?;
         (backend_dir, vec![(python, vec![OsString::from("-I")])])
     };
 
@@ -202,81 +202,96 @@ fn api_token() -> Result<String, String> {
         .join(""))
 }
 
-fn ensure_python_runtime(app: &AppHandle, backend_dir: &Path) -> Result<PathBuf, String> {
-    let runtime_dir = backend_dir.join("runtime");
-    let python_exe = runtime_dir.join("python/python.exe");
-    
-    if python_exe.is_file() {
-        return Ok(python_exe);
-    }
-    
+fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("Could not locate app data directory: {error}"))?;
-    let download_dir = data_dir.join("python-runtime");
-    fs::create_dir_all(&download_dir)
-        .map_err(|error| format!("Could not create download directory: {error}"))?;
-    
+    let runtime_dir = data_dir.join("python-runtime");
+    let python_exe = if cfg!(windows) {
+        runtime_dir.join("python").join("python.exe")
+    } else {
+        runtime_dir.join("python").join("bin").join("python3")
+    };
+
+    if python_exe.is_file() {
+        return Ok(python_exe);
+    }
+
+    fs::create_dir_all(&runtime_dir)
+        .map_err(|error| format!("Could not create runtime directory: {error}"))?;
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| format!("Could not create HTTP client: {error}"))?;
-    
+
     let resp = client
         .get("https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest")
         .header("User-Agent", "PeDitX-RVC-Studio")
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(|error| format!("Failed to fetch release info: {error}"))?;
-    
+
     let json: serde_json::Value = resp
         .json()
         .map_err(|error| format!("Failed to parse release JSON: {error}"))?;
-    
+
+    let target = match std::env::consts::OS {
+        "windows" => format!("{}-pc-windows-msvc-install_only.tar.gz", std::env::consts::ARCH),
+        "linux" => format!("{}-unknown-linux-gnu-install_only.tar.gz", std::env::consts::ARCH),
+        other => return Err(format!("No Python runtime is published for OS '{other}'")),
+    };
+
     let assets = json["assets"].as_array().ok_or("No assets in release")?;
     let asset = assets
         .iter()
         .find(|a| {
-            a["name"].as_str().map_or(false, |n| {
-                n.starts_with("cpython-3.12.") && n.ends_with("-x86_64-pc-windows-msvc-install_only.tar.gz")
-            })
+            a["name"]
+                .as_str()
+                .map_or(false, |n| n.starts_with("cpython-3.12.") && n.ends_with(target.as_str()))
         })
-        .ok_or("No matching CPython 3.12 Windows asset found")?;
-    
-    let download_url = asset["browser_download_url"].as_str().ok_or("Asset has no download URL")?;
-    let archive_path = download_dir.join(asset["name"].as_str().unwrap_or("python.tar.gz"));
-    
+        .ok_or_else(|| format!("No CPython 3.12 asset found for '{target}'"))?;
+
+    let download_url = asset["browser_download_url"]
+        .as_str()
+        .ok_or("Asset has no download URL")?;
+    let archive_path = runtime_dir.join(asset["name"].as_str().unwrap_or("python.tar.gz"));
+
     let mut resp = client
         .get(download_url)
         .send()
         .map_err(|error| format!("Failed to download Python runtime: {error}"))?;
-    
+
     let mut file = fs::File::create(&archive_path)
         .map_err(|error| format!("Could not create archive file: {error}"))?;
     std::io::copy(&mut resp, &mut file)
         .map_err(|error| format!("Failed to write archive: {error}"))?;
-    
-    if runtime_dir.exists() {
-        fs::remove_dir_all(&runtime_dir)
-            .map_err(|error| format!("Could not remove old runtime: {error}"))?;
-    }
-    fs::create_dir_all(&runtime_dir)
-        .map_err(|error| format!("Could not create runtime directory: {error}"))?;
-    
+    drop(file);
+
     let status = Command::new("tar")
-        .args(["-xzf", archive_path.to_str().unwrap(), "-C", runtime_dir.to_str().unwrap()])
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&runtime_dir)
         .status()
         .map_err(|error| format!("Failed to run tar: {error}"))?;
-    
+    let _ = fs::remove_file(&archive_path);
+
     if !status.success() {
-        return Err(format!("tar extraction failed with exit code: {}", status.code().unwrap_or(-1)));
+        return Err(format!(
+            "tar extraction failed with exit code: {}",
+            status.code().unwrap_or(-1)
+        ));
     }
-    
+
     if !python_exe.is_file() {
-        return Err(format!("Python executable not found after extraction: {}", python_exe.display()));
+        return Err(format!(
+            "Python executable not found after extraction: {}",
+            python_exe.display()
+        ));
     }
-    
+
     Ok(python_exe)
 }
 
