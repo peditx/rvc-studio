@@ -280,6 +280,28 @@ class AdapterTests(unittest.TestCase):
             server.model_export_onnx(body)
         self.assertEqual(caught.exception.status_code, 501)
 
+    def test_dependency_install_gates_and_unknown_ids(self):
+        # Mapping sanity: every module/unsupported id is known and the sets are disjoint.
+        for dep_id in server.MODULE_DEPENDENCIES:
+            self.assertIn(dep_id, server.DEPENDENCY_IDS)
+        for dep_id in server.UNSUPPORTED_DEPENDENCIES:
+            self.assertIn(dep_id, server.DEPENDENCY_IDS)
+        self.assertFalse(set(server.MODULE_DEPENDENCIES) & set(server.UNSUPPORTED_DEPENDENCIES))
+        # Unsupported ids refuse mutation with an honest 501 in any mode.
+        with self.assertRaises(server.HTTPException) as caught:
+            server.dependency_action("install", "cuda-pytorch-wheel", {})
+        self.assertEqual(caught.exception.status_code, 501)
+        # Module installs refuse to mutate the development interpreter (501),
+        # regardless of the ambient environment.
+        with mock.patch.object(server, "PRODUCTION", False), \
+             self.assertRaises(server.HTTPException) as caught:
+            server.dependency_action("install", "pytorch-core", {})
+        self.assertEqual(caught.exception.status_code, 501)
+        # Unknown ids are 404, not 500.
+        with self.assertRaises(server.HTTPException) as caught:
+            server.dependency_action("verify", "not-a-dependency", {})
+        self.assertEqual(caught.exception.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@ struct BackendInfo {
 struct BackendState {
     child: Option<Child>,
     info: BackendInfo,
+    busy: bool,
 }
 
 impl Default for BackendInfo {
@@ -71,37 +72,28 @@ fn restart_backend(
     let mut state = state
         .lock()
         .map_err(|_| "Backend state lock is poisoned".to_string())?;
+    if state.busy {
+        return Err("Backend startup is already in progress; try again in a moment".to_string());
+    }
     stop_backend(&mut state)?;
     start_backend(&app, &mut state)?;
     Ok(state.info.clone())
 }
 
 fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
-    let (backend_dir, python_candidates) = if cfg!(debug_assertions) {
-        let project_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .ok_or("Could not locate the project directory")?;
-        let backend_dir = project_dir.join("backend");
-        let candidates = development_python_candidates(project_dir);
-        (backend_dir, candidates)
-    } else {
-        let backend_dir = app
-            .path()
-            .resource_dir()
-            .map_err(|error| format!("Could not locate app resources: {error}"))?
-            .join("backend");
-        let python = ensure_python_runtime(app)?;
-        (backend_dir, vec![(python, vec![OsString::from("-I")])])
-    };
-
-    let server = backend_dir.join("server.py");
-    if !server.is_file() {
-        return Err(format!(
-            "Backend entry point not found: {}",
-            server.display()
-        ));
+    state.busy = true;
+    let result = try_start_backend(app, state);
+    state.busy = false;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            state.info.status = "stopped".into();
+            Err(error)
+        }
     }
+}
 
+fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
     let data_dir = app
         .path()
         .app_data_dir()
@@ -116,6 +108,34 @@ fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String
         token,
         status: "starting".into(),
     };
+
+    let (backend_dir, python_candidates) = if cfg!(debug_assertions) {
+        let project_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or("Could not locate the project directory")?;
+        let backend_dir = project_dir.join("backend");
+        let candidates = development_python_candidates(project_dir);
+        (backend_dir, candidates)
+    } else {
+        let backend_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|error| format!("Could not locate app resources: {error}"))?
+            .join("backend");
+        // First launch downloads CPython, then installs the adapter packages
+        // (fastapi/uvicorn) that server.py needs. Both steps skip when ready.
+        let python = ensure_python_runtime(app)
+            .and_then(|python| bootstrap_python_packages(&python, &backend_dir).map(|()| python))?;
+        (backend_dir, vec![(python, vec![OsString::from("-I")])])
+    };
+
+    let server = backend_dir.join("server.py");
+    if !server.is_file() {
+        return Err(format!(
+            "Backend entry point not found: {}",
+            server.display()
+        ));
+    }
 
     let mut errors = Vec::new();
     for (program, args) in python_candidates {
@@ -146,7 +166,6 @@ fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String
         }
     }
 
-    state.info.status = "stopped".into();
     Err(format!(
         "Could not start the Python backend:\n{}",
         errors.join("\n")
@@ -295,6 +314,65 @@ fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(python_exe)
 }
 
+fn run_quiet(python: &Path, args: &[&str]) -> Result<bool, String> {
+    let status = Command::new(python)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("Could not run Python bootstrap step: {error}"))?;
+    Ok(status.success())
+}
+
+fn bootstrap_python_packages(python: &Path, backend_dir: &Path) -> Result<(), String> {
+    // Skip when the adapter packages are already installed.
+    if run_quiet(python, &["-I", "-c", "import fastapi, uvicorn"])? {
+        return Ok(());
+    }
+    // -I keeps every step inside the runtime: astral-sh runtimes ship without
+    // pip, and a user-home pip must never leak in or out of the bootstrap.
+    if !run_quiet(python, &["-I", "-m", "pip", "--version"])? {
+        // Fresh astral-sh runtimes need pip bootstrapped first.
+        if !run_quiet(python, &["-I", "-m", "ensurepip", "--upgrade"])? {
+            return Err("Failed to initialize pip in the Python runtime".to_string());
+        }
+    }
+    let requirements = backend_dir.join("requirements-adapter.txt");
+    if !requirements.is_file() {
+        return Err(format!(
+            "Adapter requirements not found: {}",
+            requirements.display()
+        ));
+    }
+    let mut command = Command::new(python);
+    command
+        .args([
+            "-I",
+            "-m",
+            "pip",
+            "--isolated",
+            "install",
+            "--no-input",
+            "--disable-pip-version-check",
+            "-r",
+        ])
+        .arg(&requirements)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = command
+        .status()
+        .map_err(|error| format!("Could not install adapter packages: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "Failed to install adapter packages (pip exit code: {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
+
 fn stop_backend(state: &mut BackendState) -> Result<(), String> {
     let Some(mut child) = state.child.take() else {
         state.info.status = "stopped".into();
@@ -367,9 +445,14 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(BackendState::default()))
         .setup(|app| {
-            let state = app.state::<Mutex<BackendState>>();
-            let mut state = state.lock().map_err(|_| "Backend state lock is poisoned")?;
-            start_backend(app.handle(), &mut state)?;
+            // First-launch bootstrap (runtime download + pip install) can take
+            // minutes; keep it off the main thread so the window stays responsive.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = handle.state::<Mutex<BackendState>>();
+                let Ok(mut guard) = state.lock() else { return };
+                let _ = start_backend(&handle, &mut guard);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![backend_info, restart_backend])

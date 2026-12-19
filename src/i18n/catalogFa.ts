@@ -85,9 +85,9 @@ export interface DependencyFaText {
 export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'python-runtime': {
     name: 'موتور اجرای پایتون (CPython)',
-    shortDescription: 'مفسر پایتون و محیط مجازی ایزوله برای اجرای اسکریپت‌های RVC و Fairseq.',
-    whyRequired: 'تمام مراحل استنتاج، پیش‌پردازش و آموزش RVC درون محیط پایتون ۳.۱۰ اجرا می‌شوند.',
-    downloadSourceLabel: 'انتشار رسمی python.org',
+    shortDescription: 'مفسر پایتون که در اولین اجرا دانلود می‌شود و اسکریپت‌های RVC درون آن اجرا می‌گردند.',
+    whyRequired: 'تمام مراحل استنتاج، پیش‌پردازش و آموزش RVC درون موتور پایتون ۳.۱۲ دانلودشده در اولین اجرا انجام می‌شوند.',
+    downloadSourceLabel: 'astral-sh/python-build-standalone (اولین اجرا)',
   },
   'pytorch-core': {
     name: 'هسته PyTorch و TorchAudio',
@@ -96,10 +96,10 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     downloadSourceLabel: 'مخزن رسمی PyTorch (download.pytorch.org)',
   },
   'fairseq-core': {
-    name: 'پکیج Fairseq و OmegaConf',
-    shortDescription: 'جعبه ابزار مدل‌سازی توالی برای بارگذاری وزن‌های ContentVec و HuBERT.',
+    name: 'Transformers (بارگذاری HuBERT)',
+    shortDescription: 'موتور Hugging Face Transformers برای بارگذاری استخراج‌کننده ویژگی HuBERT.',
     whyRequired: 'تبدیل گفتار ورودی به بردارهای آکوستیک HuBERT (۲۵۶ بعدی v1 / ۷۶۸ بعدی v2).',
-    downloadSourceLabel: 'مخزن PyPI (fairseq)',
+    downloadSourceLabel: 'مخزن PyPI (transformers)',
   },
   'hubert-base': {
     name: 'وزن‌های پایه HuBERT (hubert_base.pt)',

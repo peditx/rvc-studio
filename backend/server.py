@@ -40,6 +40,8 @@ SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
 
 
 def _copy_newer(source, destination):
+    # copytree hands copy_function str paths; normalize before stat().
+    source = Path(source)
     destination = Path(destination)
     source_stat = source.stat()
     if not destination.exists() or source_stat.st_mtime_ns > destination.stat().st_mtime_ns or source_stat.st_size != destination.stat().st_size:
@@ -1212,6 +1214,32 @@ DESTINATION_LABELS = {
     "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
 }
 FILE_DEPENDENCIES = set(SOURCE_PAGES)
+# Pip packages for module dependencies; pins follow the proven Windows runtime
+# recipe (torch 2.4.1 family, CPU wheels via the PyTorch extra index).
+CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
+MODULE_DEPENDENCIES = {
+    "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2"],
+    # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
+    # omegaconf are no longer imported. The id is kept for API compatibility.
+    "fairseq-core": ["transformers>=4.49.0,<4.50"],
+    "faiss-index": ["faiss-cpu>=1.13.0,<2"],
+    "pitch-extractors-pack": ["praat-parselmouth>=0.4.5,<1", "torchfcpe>=0.0.4,<0.1"],
+    "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2"],
+    "librosa-soundfile": ["librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16"],
+    "sounddevice-portaudio": ["sounddevice>=0.5.0,<1"],
+    "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1"],
+    "directml-runtime": ["torch-directml==0.2.5.dev240914"],
+}
+# Dependencies this CPU/DirectML runtime cannot fulfil; explicit errors instead
+# of silent no-ops.
+UNSUPPORTED_DEPENDENCIES = {
+    "cuda-pytorch-wheel": "CUDA-enabled PyTorch is not part of this CPU/DirectML runtime; install it manually from pytorch.org for your CUDA version",
+    "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this CPU runtime; install it manually from pytorch.org",
+    "apple-mps-runtime": "macOS is not a build target of this release",
+    "onnx-exporter-pack": "ONNX export is disabled in this release (upstream pipeline)",
+    "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
+    "uvr5-weights-pack": "No automatic download source for PyMSS weights in this release; place the weight files in assets/pymss_weights manually",
+}
 DOWNLOADS = {}
 DOWNLOADS_LOCK = threading.RLock()
 ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
@@ -1409,6 +1437,34 @@ def _download_ffmpeg(event, force=False):
     return outputs, []
 
 
+def _install_python_packages(dependency_id, event, force=False):
+    if dependency_id == "directml-runtime" and os.name != "nt":
+        raise HTTPException(501, "DirectML runtime is Windows-only; Linux uses the CPU execution path")
+    command = [sys.executable, "-m", "pip", "--isolated", "install", "--no-input", "--disable-pip-version-check"]
+    if force:
+        command.append("--force-reinstall")
+    command += ["--extra-index-url", CPU_TORCH_INDEX, *MODULE_DEPENDENCIES[dependency_id]]
+    log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            while process.poll() is None:
+                _check_cancel(event)
+                time.sleep(0.5)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+    if process.returncode != 0:
+        tail = log_path.read_bytes()[-800:].decode("utf-8", "replace")
+        raise RuntimeError(f"pip install failed for {dependency_id} (exit code {process.returncode}):\n{tail}")
+    # Newly installed packages live in site-packages; drop import caches so
+    # verification (and later inference) sees them in this long-running server.
+    importlib.invalidate_caches()
+    return verify_dependency(dependency_id)
+
+
 def download_dependency(dependency_id, force=False):
     ensure_dirs()
     with DOWNLOADS_LOCK:
@@ -1417,6 +1473,12 @@ def download_dependency(dependency_id, force=False):
         event = threading.Event()
         DOWNLOADS[dependency_id] = event
     try:
+        if dependency_id in MODULE_DEPENDENCIES:
+            verification = _install_python_packages(dependency_id, event, force)
+            return {
+                "dependencyId": dependency_id, "verification": verification,
+                "restartRequired": False, "cancelled": False,
+            }
         if dependency_id == "ffmpeg-ffprobe":
             downloaded, skipped = _download_ffmpeg(event, force)
         else:
@@ -1479,7 +1541,7 @@ def verify_dependency(dependency_id):
         checks["files"] = _require_files([root / name for name in names])
     else:
         modules = {
-            "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["fairseq", "omegaconf"],
+            "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],
             "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
             "training-toolkit": ["tensorboard", "scipy"], "cuda-pytorch-wheel": ["torch"],
             "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
@@ -1500,14 +1562,21 @@ def verify_dependency(dependency_id):
 
 
 def dependency_action(action, dependency_id, body):
+    if dependency_id not in DEPENDENCY_IDS:
+        raise HTTPException(404, f"Unknown dependency: {dependency_id}")
+    mutating = action in {"download", "install", "repair"}
+    if mutating and dependency_id in UNSUPPORTED_DEPENDENCIES:
+        raise HTTPException(501, UNSUPPORTED_DEPENDENCIES[dependency_id])
+    is_module = dependency_id in MODULE_DEPENDENCIES
+    if is_module and mutating and not PRODUCTION:
+        raise HTTPException(501, f"Refusing to mutate the development Python environment for {dependency_id}; install the packages externally and restart the adapter")
     if action == "download":
-        validate_dependency_request(dependency_id, body)
-        result = download_dependency(dependency_id, force)
-        summary = "Dependency files downloaded and installed" if not force else "Dependency files repaired"
+        if not is_module:
+            validate_dependency_request(dependency_id, body)
+        result = download_dependency(dependency_id)
+        summary = "Python packages installed into the app runtime" if is_module else "Dependency files downloaded and installed"
     else:
         parse_body({}, body)
-        if dependency_id not in DEPENDENCY_IDS:
-            raise HTTPException(404, f"Unknown dependency: {dependency_id}")
         if action == "verify":
             try:
                 result = verify_dependency(dependency_id)
@@ -1523,18 +1592,23 @@ def dependency_action(action, dependency_id, body):
             result = {"dependencyId": dependency_id, "cancellationRequested": True}
             summary = "Dependency download cancellation requested"
         elif action == "install":
-            if dependency_id not in FILE_DEPENDENCIES:
-                raise HTTPException(501, f"Refusing to mutate the bundled Python runtime for {dependency_id}; install externally and restart the adapter")
-            try:
-                result = verify_dependency(dependency_id)
-            except Exception as error:
-                raise HTTPException(409, f"Files are not ready; download them first: {error}") from error
-            summary = "Downloaded dependency files are installed"
+            if is_module:
+                result = download_dependency(dependency_id)
+                summary = "Python packages installed into the app runtime"
+            elif dependency_id in FILE_DEPENDENCIES:
+                try:
+                    result = verify_dependency(dependency_id)
+                except Exception as error:
+                    raise HTTPException(409, f"Files are not ready; download them first: {error}") from error
+                summary = "Downloaded dependency files are installed"
+            else:
+                raise HTTPException(501, f"No install action for {dependency_id}")
         elif action == "repair":
-            if dependency_id not in FILE_DEPENDENCIES:
-                raise HTTPException(501, f"Runtime repair for {dependency_id} is unsupported; repair the external environment and restart")
-            result = download_dependency(dependency_id, True)
-            summary = "Dependency files downloaded again and repaired"
+            if is_module or dependency_id in FILE_DEPENDENCIES:
+                result = download_dependency(dependency_id, True)
+                summary = "Python packages reinstalled into the app runtime" if is_module else "Dependency files downloaded again and repaired"
+            else:
+                raise HTTPException(501, f"No repair action for {dependency_id}")
         else:
             raise ValueError(action)
     return envelope(f"dependency.{action}:{dependency_id}", summary, result)

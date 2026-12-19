@@ -1,2 +1,8 @@
-fastapi>=0.88,<1
-uvicorn>=0.20,<1
+# Adapter packages server.py needs to boot. Upper bounds mirror the proven
+# upstream stack (backend/rvc/requirments_cpu_py312.txt): newer
+# FastAPI/Starlette generations removed idioms this server still uses (e.g.
+# Router.add_event_handler) and Pydantic 2 changes request validation.
+fastapi>=0.88,<0.100
+starlette>=0.22,<0.28
+pydantic>=1.10.13,<2
+uvicorn>=0.20,<0.23
