@@ -39,6 +39,29 @@
 
 ---
 
+## 🎤 Singing & Building Voice Profiles
+
+A **voice profile** is an RVC model trained on one specific singer or speaker — it captures their timbre so that any input voice can be converted into that profile. **Each singer needs their own trained profile.**
+
+### The workflow inside the app
+
+1. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
+2. **Dataset Prep** (Training Pipeline) — slices, resamples and normalizes the recordings into training segments.
+3. **Feature Extraction** — HuBERT features (and pitch/f0) are extracted from the prepared dataset.
+4. **Train** — start training with an experiment name; choose model version (v1/v2) and with/without pitch (f0). **A GPU is strongly recommended** — CPU training works but is slow. Training runs as a background task with live logs and can be stopped at any time.
+5. **Build Index** (optional but recommended) — the retrieval index of the dataset noticeably improves similarity and stability of the converted voice.
+6. **Convert & sing** — in **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), select the trained profile and tune it:
+   - **Pitch** (semitones): `0` keeps the register; `+12`/`-12` shift an octave; small adjustments match different vocal ranges.
+   - **Formant shift** and **index rate** fine-tune the timbre.
+
+### Tips for better singing results
+
+- Dry, clean, consistent recordings beat long messy ones — noise and reverb hurt quality.
+- Train one profile per singer; blending timbres is only possible via **Model Merge** in the Model Workshop.
+- For full songs: separate the backing track with PyMSS first, convert the vocal stem, then mix it back with the instrumental.
+
+---
+
 ## 🪟 Windows & 🐧 Linux Installers
 
 Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
