@@ -1,8 +1,8 @@
 import React, {useEffect, useState} from 'react';
-import {Save} from 'lucide-react';
+import {FolderOpen, Save} from 'lucide-react';
 import {GlobalConfigParams} from '../../types/rvc';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
-import {pickFile, pickFolder} from '../../bridges/desktopBridge';
+import {getDataDir, openPath, pickFile, pickFolder, restartBackend, setDataDir} from '../../bridges/desktopBridge';
 import {
   PathInputField,
   Phase1ReadinessNote,
@@ -41,6 +41,9 @@ export function GlobalSettingsView({
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
   });
 
+  const [dataDir, setDataDirState] = useState('');
+  const [storageBusy, setStorageBusy] = useState(false);
+
   useEffect(() => {
     let mounted = true;
     void rvcBackendBridge.loadGlobalConfig().then((res) => {
@@ -49,10 +52,50 @@ export function GlobalSettingsView({
       const loaded = payload.config ?? payload;
       if (loaded?.device) setConfig(loaded);
     });
+    void getDataDir().then((dir) => {
+      if (mounted) setDataDirState(dir);
+    });
     return () => {
       mounted = false;
     };
   }, []);
+
+  const storageReceipt = (accepted: boolean, summary: string): BridgeDispatchResult => ({
+    accepted,
+    implementedInPhase: 1,
+    actionId: 'storage.dataDir',
+    endpointContract: 'tauri storage.set_data_dir',
+    summary,
+    timestampIso: new Date().toISOString(),
+  });
+
+  const handleChangeDataDir = async () => {
+    const chosen = await pickFolder();
+    if (!chosen) return;
+    setStorageBusy(true);
+    try {
+      const saved = await setDataDir(chosen);
+      setDataDirState(saved);
+      await restartBackend();
+      onBridgeReceipt(
+        storageReceipt(
+          true,
+          locale === 'fa'
+            ? `محل ذخیره‌سازی داده‌ها به ${saved} منتقل شد؛ بک‌اند دوباره راه‌اندازی شد.`
+            : `Data storage moved to ${saved}; backend restarted.`,
+        ),
+      );
+    } catch (error) {
+      onBridgeReceipt(
+        storageReceipt(
+          false,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    } finally {
+      setStorageBusy(false);
+    }
+  };
 
   const handleSave = async () => {
     const res = await rvcBackendBridge.saveGlobalConfig({
@@ -83,6 +126,58 @@ export function GlobalSettingsView({
           </button>
         }
       />
+
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+        <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100 pb-3 border-b border-zinc-100 dark:border-[#1E1E24]">
+          {tr('Storage & Data Location', 'محل ذخیره‌سازی داده‌ها')}
+        </h2>
+
+        <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+          {tr(
+            'Python runtime, RVC engine, models, indexes, outputs and logs are all stored in the folder below. Models and weights you download yourself can be placed in this folder (e.g. under assets/weights) and will be picked up by the engine.',
+            'موتور پایتون، موتور RVC، مدل‌ها، ایندکس‌ها، خروجی‌ها و لاگ‌ها همگی در پوشه زیر ذخیره می‌شوند. مدل‌ها و وزن‌هایی که خودتان دانلود می‌کنید را می‌توانید در همین پوشه (مثلاً زیر assets/weights) بگذارید تا موتور از آن‌ها استفاده کند.'
+          )}
+        </p>
+
+        <div className="flex flex-col sm:flex-row gap-3 sm:items-center">
+          <code
+            className="flex-1 min-w-0 truncate rounded-md border border-zinc-200 dark:border-[#26262D] bg-zinc-50 dark:bg-[#16161B] px-3 py-2 text-xs text-zinc-800 dark:text-zinc-200"
+            title={dataDir}
+          >
+            {dataDir || '…'}
+          </code>
+          <div className="flex gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!dataDir || storageBusy}
+              onClick={() => void openPath(dataDir)}
+              className="h-9 px-3 inline-flex items-center gap-2 rounded-md border border-zinc-200 dark:border-[#26262D] bg-zinc-50 dark:bg-[#16161B] text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#1E1E24] transition-colors disabled:opacity-50"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{tr('Open Folder', 'باز کردن پوشه')}</span>
+            </button>
+            <button
+              type="button"
+              disabled={storageBusy}
+              onClick={() => void handleChangeDataDir()}
+              className="h-9 px-3 inline-flex items-center gap-2 rounded-md bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <span>
+                {storageBusy
+                  ? tr('Moving…', 'در حال انتقال…')
+                  : tr('Change Location', 'تغییر محل')}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <Phase1ReadinessNote
+          message={tr(
+            'Changing the location restarts the backend; files already downloaded stay in the old folder (move them manually if you wish). On Windows the installer already lets you pick the install directory; this setting points the large data tree (models included) at any drive you choose.',
+            'با تغییر محل، بک‌اند دوباره راه‌اندازی می‌شود؛ فایل‌هایی که قبلاً دانلود شده‌اند در پوشه قبلی می‌مانند (در صورت تمایل خودتان منتقلشان کنید). در ویندوز نصب‌کننده از قبل اجازه انتخاب پوشه نصب را می‌دهد؛ این تنظیم درخت داده بزرگ (شامل مدل‌ها) را به هر درایوی که انتخاب کنید هدایت می‌کند.'
+          )}
+        />
+      </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-6 studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-5">

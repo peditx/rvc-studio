@@ -94,10 +94,7 @@ fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String
 }
 
 fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Could not locate app data directory: {error}"))?;
+    let data_dir = resolve_data_dir(app)?;
     fs::create_dir_all(&data_dir)
         .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
 
@@ -221,11 +218,81 @@ fn api_token() -> Result<String, String> {
         .join(""))
 }
 
-fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app
-        .path()
+fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
         .app_data_dir()
-        .map_err(|error| format!("Could not locate app data directory: {error}"))?;
+        .map_err(|error| format!("Could not locate app data directory: {error}"))
+}
+
+fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    // settings.json (kept in the original app-data dir) may point the whole
+    // data tree — runtime, engine, models, outputs — at another drive.
+    let settings = app_data(app)?.join("settings.json");
+    if let Ok(text) = fs::read_to_string(&settings) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(dir) = value.get("dataDir").and_then(|entry| entry.as_str()) {
+                let path = PathBuf::from(dir);
+                if path.is_absolute() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Ok(app_data(app)?)
+}
+
+#[tauri::command]
+fn get_data_dir(app: AppHandle) -> Result<String, String> {
+    Ok(resolve_data_dir(&app)?.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
+    let path = PathBuf::from(path.trim());
+    if !path.is_absolute() {
+        return Err("Please choose an absolute folder path".to_string());
+    }
+    fs::create_dir_all(&path).map_err(|error| format!("Could not create the folder: {error}"))?;
+    let probe = path.join(".peditx-write-test");
+    fs::write(&probe, b"ok").map_err(|error| format!("Folder is not writable: {error}"))?;
+    let _ = fs::remove_file(&probe);
+    let settings_dir = app_data(&app)?;
+    fs::create_dir_all(&settings_dir)
+        .map_err(|error| format!("Could not create the settings directory: {error}"))?;
+    let body = serde_json::json!({"dataDir": path.to_string_lossy()}).to_string();
+    fs::write(settings_dir.join("settings.json"), body)
+        .map_err(|error| format!("Could not save settings.json: {error}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    fs::create_dir_all(&path).map_err(|error| format!("Could not create the folder: {error}"))?;
+    #[cfg(windows)]
+    let mut command = {
+        let mut child = Command::new("explorer");
+        child.arg(&path);
+        child
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut child = Command::new("xdg-open");
+        child.arg(&path);
+        child
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map_err(|error| format!("Could not open the folder: {error}"))?;
+    Ok(())
+}
+
+fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
+    let data_dir = resolve_data_dir(app)?;
     let runtime_dir = data_dir.join("python-runtime");
     let python_exe = if cfg!(windows) {
         runtime_dir.join("python").join("python.exe")
@@ -455,7 +522,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![backend_info, restart_backend])
+        .invoke_handler(tauri::generate_handler![backend_info, restart_backend, get_data_dir, set_data_dir, open_path])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX RVC Studio");
 

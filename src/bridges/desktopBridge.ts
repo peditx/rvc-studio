@@ -1,3 +1,4 @@
+import {invoke} from '@tauri-apps/api/core';
 import {open, save} from '@tauri-apps/plugin-dialog';
 
 const isDesktop = '__TAURI_INTERNALS__' in window;
@@ -19,4 +20,24 @@ export async function pickFolder(): Promise<string | null> {
 export async function pickSaveFile(extension: string): Promise<string | null> {
   if (!isDesktop) return null;
   return save({filters: [{name: extension.toUpperCase(), extensions: [extension]}]});
+}
+
+export async function getDataDir(): Promise<string> {
+  if (!isDesktop) return '';
+  return invoke<string>('get_data_dir');
+}
+
+export async function setDataDir(path: string): Promise<string> {
+  if (!isDesktop) throw new Error('Storage settings require the desktop app.');
+  return invoke<string>('set_data_dir', {path});
+}
+
+export async function openPath(path: string): Promise<void> {
+  if (!isDesktop) return;
+  await invoke<void>('open_path', {path});
+}
+
+export async function restartBackend(): Promise<unknown> {
+  if (!isDesktop) return null;
+  return invoke<unknown>('restart_backend');
 }

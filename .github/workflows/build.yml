@@ -23,6 +23,11 @@ jobs:
         run: npm ci
       - name: Build installer
         run: npx tauri build --bundles nsis
+      - name: Rename installer with platform label
+        shell: pwsh
+        run: |
+          Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe |
+            Rename-Item -NewName { $_.Name -replace '_x64-setup', '_Windows_x64-setup' }
       - uses: actions/upload-artifact@v4
         with:
           name: rvc-studio-windows
@@ -52,6 +57,12 @@ jobs:
         run: npm ci
       - name: Build Linux bundles
         run: npx tauri build --bundles deb,appimage
+      - name: Rename bundles with platform label
+        run: |
+          cd src-tauri/target/release/bundle
+          for f in deb/*.deb appimage/*.AppImage; do
+            mv "$f" "${f/_amd64/_Linux_amd64}"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: rvc-studio-linux
