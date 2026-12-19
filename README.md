@@ -43,12 +43,13 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 
 | Platform | Package |
 |----------|---------|
-| Windows | NSIS `.exe` installer |
+| Windows | NSIS `.exe` installer (install directory is selectable) |
 | Linux — Debian/Ubuntu | `.deb` package |
 | Linux — any distro | `.AppImage` (portable, no install) |
 
 - **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh; CPU, plus DirectML on Windows)
 - **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
+- **Storage location is selectable** — Settings → Storage & Data Location: move runtime, engine, models and outputs to any drive (e.g. D:), open the data folder in one click, or drop models you downloaded yourself into it
 - **Upstream RVC pinned** to commit `81eed5e8f68b6bed1789f682fe78cdd324495afc` (submodule)
 
 ---
