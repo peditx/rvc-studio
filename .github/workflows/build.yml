@@ -78,10 +78,15 @@ jobs:
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
+          mapfile -t files < <(find dist -type f)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No artifact files found in dist/" >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${files[@]}" --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" "${files[@]}" \
               --title "PeDitX RVC Studio $TAG" \
               --notes "Windows NSIS installer + Linux deb/AppImage. Python 3.12 runtime downloads automatically on first launch."
           fi
