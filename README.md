@@ -9,9 +9,9 @@
 [![Release](https://img.shields.io/github/v/release/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/releases)
 [![License](https://img.shields.io/github/license/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/blob/main/LICENSE)
 
-**Native Tauri 2 Desktop App for Retrieval-based Voice Conversion (RVC)**
+**Native Tauri 2 Desktop App for Windows & Linux — Retrieval-based Voice Conversion (RVC)**
 
-[📥 Download Installer](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
+[📥 Download (Windows & Linux)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
 
 </div>
 
@@ -19,7 +19,7 @@
 
 ## 🎯 What is this?
 
-**PeDitX RVC Studio** is a **native Windows desktop app** that converts **one person's voice into another person's voice** (Voice Conversion).
+**PeDitX RVC Studio** is a **native desktop app for Windows & Linux** that converts **one person's voice into another person's voice** (Voice Conversion).
 
 ### 🔧 What is it actually used for?
 - **Voice dubbing**: recreate game / anime / movie voices with different actors' voices
@@ -37,13 +37,18 @@
 
 ---
 
-## 🪟 Windows Installer
+## 🪟 Windows & 🐧 Linux Installers
 
-Download the **NSIS `.exe`** from [GitHub Releases](https://github.com/peditx/rvc-studio/releases).
+Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 
-- **Self-contained installer** — includes the Tauri/Rust frontend
-- **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh, ~100 MB, CPU + DirectML)
-- **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via **System & Dependencies** panel
+| Platform | Package |
+|----------|---------|
+| Windows | NSIS `.exe` installer |
+| Linux — Debian/Ubuntu | `.deb` package |
+| Linux — any distro | `.AppImage` (portable, no install) |
+
+- **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh; CPU, plus DirectML on Windows)
+- **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
 - **Upstream RVC pinned** to commit `81eed5e8f68b6bed1789f682fe78cdd324495afc` (submodule)
 
 ---

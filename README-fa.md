@@ -9,9 +9,9 @@
 [![Release](https://img.shields.io/github/v/release/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/releases)
 [![License](https://img.shields.io/github/license/peditx/rvc-studio?style=for-the-badge&color=00C48C)](https://github.com/peditx/rvc-studio/blob/main/LICENSE)
 
-**اپلیکیشن دسکتاپ بومی برای ویندوز (Tauri 2) جهت تبدیل صدا بر پایه بازیابی صدا (RVC)**
+**اپلیکیشن دسکتاپ بومی برای ویندوز و لینوکس (Tauri 2) جهت تبدیل صدا بر پایه بازیابی صدا (RVC)**
 
-[📥 دانلود نصب‌کننده](https://github.com/peditx/rvc-studio/releases/latest) • [📖 English Documentation](README.md) • [🐛 گزارش خطا](https://github.com/peditx/rvc-studio/issues)
+[📥 دانلود (ویندوز و لینوکس)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 English Documentation](README.md) • [🐛 گزارش خطا](https://github.com/peditx/rvc-studio/issues)
 
 </div>
 
@@ -19,7 +19,7 @@
 
 ## 🎯 این برنامه چیه و چی کار می‌کنه؟ (What is this?)
 
-**PeDitX RVC Studio** یه **اپلیکیشن دسکتاپ بومی ویندوز**ه که بهت اجازه میده **صوت یک نفر رو به صوت نفر دیگه تبدیل کنی** (Voice Conversion / تغییر صدا).
+**PeDitX RVC Studio** یه **اپلیکیشن دسکتاپ بومی برای ویندوز و لینوکس**ه که بهت اجازه میده **صوت یک نفر رو به صوت نفر دیگه تبدیل کنی** (Voice Conversion / تغییر صدا).
 
 ### 🔧 در عمل چه کاربردی داره؟
 - **دوبل‌های صدا**: صداهای بازی/انیمه/فیلم رو با صداهای بازیگران دیگه تولید کن
@@ -37,12 +37,17 @@
 
 ---
 
-## 🪟 نصب‌کننده ویندوز
+## 🪟 ویندوز و 🐧 لینوکس
 
-**فایل NSIS `.exe`** را از [GitHub Releases](https://github.com/peditx/rvc-studio/releases) دانلود کنید.
+از [GitHub Releases](https://github.com/peditx/rvc-studio/releases) دانلود کنید:
 
-- **نصب‌کننده خودمختار** — شامل فرانت‌اند Tauri/Rust
-- **Runtime Python 3.12 به‌صورت خودکار در اولین اجرا دانلود می‌شود** (CPython از astral-sh، حدود ۱۰۰ مگابایت، CPU + DirectML)
+| پلتفرم | بسته |
+|--------|------|
+| ویندوز | نصب‌کننده NSIS `.exe` |
+| لینوکس — دبیان/اوبونتو | بسته `.deb` |
+| لینوکس — هر توزیعی | `.AppImage` (قابل حمل، بدون نصب) |
+
+- **Runtime Python 3.12 به‌صورت خودکار در اولین اجرا دانلود می‌شود** (CPython از astral-sh؛ CPU و DirectML روی ویندوز)
 - **وزن‌های مدل‌های حجیم** (فایل‌های `.pth` / `.index` مربوط به RVC) به‌صورت جداگانه از پنل **System & Dependencies** دانلود می‌شوند
 - **Upstream RVC** به کامیت `81eed5e8f68b6bed1789f682fe78cdd324495afc` پین شده (submodule)
 
