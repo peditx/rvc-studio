@@ -92,7 +92,8 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 | **PyMSS (UVR5) Separation** | ✅ Vocal / Instrumental · weights auto-download per model (or use your own) |
 | **Faiss Index Build** | ✅ Timbre retrieval |
 | **Model Inventory Scan** | ✅ Auto-detect `.pth` / `.index` files |
-| **System Probe** | ✅ CPU/GPU/DirectML detection |
+| **System Probe** | ✅ CPU/GPU/DirectML detection · NVIDIA cards detected via nvidia-smi even before CUDA is active |
+| **GPU Acceleration (CUDA)** | ✅ Install the CUDA PyTorch wheel (torch 2.4.1+cu124) from System & Dependencies — RTX cards accelerate inference and training; the CPU runtime remains the fallback |
 | **Config Persistence** | ✅ JSON config with UI |
 | **Audio Preview/Download** | ✅ WAV • FLAC • MP3 • M4A |
 | **Realtime Conversion** | ✅ sounddevice/PortAudio worker (install the `sounddevice-portaudio` dependency; Linux also needs `libportaudio2`) |
@@ -135,7 +136,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (19 tests)
+# Backend tests (22 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

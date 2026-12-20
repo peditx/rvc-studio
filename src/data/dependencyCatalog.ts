@@ -469,9 +469,15 @@ export function evaluateDependencyForProfile(
     };
   }
 
-  // Evaluate hardware/OS relevance for hardware-specific packages
+  // Evaluate hardware/OS relevance for hardware-specific packages. A physical
+  // NVIDIA card (probed via nvidia-smi, independent of the PyTorch build) makes
+  // CUDA wheels installable even while the active runtime backend is still CPU.
+  const nvidiaHardwareReady =
+    profile.gpuVendor === 'nvidia' && Boolean(item.supportedBackends?.includes('cuda'));
   const backendMatch =
-    !item.supportedBackends || item.supportedBackends.includes(profile.acceleratorBackend);
+    !item.supportedBackends ||
+    item.supportedBackends.includes(profile.acceleratorBackend) ||
+    nvidiaHardwareReady;
   const osMatch = !item.supportedOs || item.supportedOs.includes(profile.os);
   const archMatch = !item.supportedArch || item.supportedArch.includes(profile.architecture);
   const isRelevantToHardware = backendMatch && osMatch && archMatch;

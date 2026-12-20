@@ -344,12 +344,20 @@ class AdapterTests(unittest.TestCase):
         for dep_id in server.UNSUPPORTED_DEPENDENCIES:
             self.assertIn(dep_id, server.DEPENDENCY_IDS)
         self.assertFalse(set(server.MODULE_DEPENDENCIES) & set(server.UNSUPPORTED_DEPENDENCIES))
-        # Unsupported ids refuse mutation with an honest 501 in any mode.
-        with self.assertRaises(server.HTTPException) as caught:
-            server.dependency_action("install", "cuda-pytorch-wheel", {})
-        self.assertEqual(caught.exception.status_code, 501)
+        # The CUDA wheel is an installable module pinned to the cu124 family,
+        # not an unsupported id anymore.
+        self.assertIn("cuda-pytorch-wheel", server.MODULE_DEPENDENCIES)
+        self.assertNotIn("cuda-pytorch-wheel", server.UNSUPPORTED_DEPENDENCIES)
+        self.assertEqual(
+            server.MODULE_DEPENDENCIES["cuda-pytorch-wheel"],
+            ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"])
+        self.assertEqual(server.MODULE_INDEX_URLS["cuda-pytorch-wheel"], server.CUDA_TORCH_INDEX)
         # Module installs refuse to mutate the development interpreter (501),
         # regardless of the ambient environment.
+        with mock.patch.object(server, "PRODUCTION", False), \
+             self.assertRaises(server.HTTPException) as caught:
+            server.dependency_action("install", "cuda-pytorch-wheel", {})
+        self.assertEqual(caught.exception.status_code, 501)
         with mock.patch.object(server, "PRODUCTION", False), \
              self.assertRaises(server.HTTPException) as caught:
             server.dependency_action("install", "pytorch-core", {})
@@ -399,6 +407,108 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(user_file.is_file())  # never deleted
             self.assertEqual(user_file.stat().st_size, len(b"my own 7 GB pack, smaller bytes here"))
 
+
+    def test_cuda_install_uses_cu124_index(self):
+        captured = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(tmp)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                     mock.patch.object(server, "verify_dependency",
+                                       return_value={"dependencyId": "cuda-pytorch-wheel", "verified": True}):
+                    server._install_python_packages("cuda-pytorch-wheel", threading.Event())
+            finally:
+                server.DATA_DIR = old_data
+        command = captured["command"]
+        self.assertIn(server.CUDA_TORCH_INDEX, command)
+        self.assertIn("torch==2.4.1+cu124", command)
+        self.assertIn("torchaudio==2.4.1+cu124", command)
+        # The CUDA wheel must not resolve through the CPU index.
+        self.assertNotIn(server.CPU_TORCH_INDEX, command)
+        # ...while the CPU fallback keeps its own index.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(tmp)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                     mock.patch.object(server, "verify_dependency",
+                                       return_value={"dependencyId": "pytorch-core", "verified": True}):
+                    server._install_python_packages("pytorch-core", threading.Event())
+            finally:
+                server.DATA_DIR = old_data
+        self.assertIn(server.CPU_TORCH_INDEX, captured["command"])
+        self.assertIn("torch==2.4.1+cpu", captured["command"])
+
+    def test_probe_detects_nvidia_gpu_without_cuda_torch(self):
+        smi = mock.Mock()
+        smi.returncode = 0
+        smi.stdout = "NVIDIA GeForce RTX 3080, 10240, 560.94\n"
+
+        def fake_run(command, **kwargs):
+            if "nvidia-smi" in command:
+                return smi
+            raise FileNotFoundError(command[0])
+
+        # torch is absent/CPU-only in the test environment, so the probe reaches
+        # the nvidia-smi fallback: hardware reported, backend honestly still cpu.
+        with mock.patch.object(server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             mock.patch.object(server.subprocess, "run", fake_run):
+            profile = server.system_profile()
+        self.assertEqual(profile["gpuVendor"], "nvidia")
+        self.assertEqual(profile["gpuModel"], "NVIDIA GeForce RTX 3080")
+        self.assertEqual(profile["vramTotal"], "10.0 GiB")
+        self.assertEqual(profile["gpuDriverVersion"], "560.94")
+        self.assertEqual(profile["acceleratorBackend"], "cpu")
+        self.assertIn("CUDA PyTorch wheel", profile["acceleratorCompatibility"])
+        # Without nvidia-smi the probe must stay exactly as before (no GPU).
+        with mock.patch.object(server.shutil, "which", return_value=None):
+            plain = server.system_profile()
+        self.assertEqual(plain["gpuVendor"], "none")
+        self.assertEqual(plain["acceleratorBackend"], "cpu")
+
+    def test_cuda_verify_uses_disk_metadata_and_flags_stale_module(self):
+        stale = types.SimpleNamespace(__version__="2.4.1+cpu", version=types.SimpleNamespace(cuda=None))
+        fresh = types.SimpleNamespace(__version__="2.4.1+cu124", version=types.SimpleNamespace(cuda="12.4"))
+        # Installed CUDA build + stale CPU module in sys.modules -> verified with
+        # an explicit restart note (the probe imports torch, so this is real).
+        with mock.patch.dict(sys.modules, {"torch": stale}), \
+             mock.patch.object(server.importlib, "import_module", return_value=stale), \
+             mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cu124"):
+            result = server.verify_dependency("cuda-pytorch-wheel")
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["checks"]["torch"], "2.4.1+cu124")
+        self.assertIn("restart", result["checks"]["activation"])
+        # CUDA build active in-process -> clean verification, no stale note.
+        with mock.patch.dict(sys.modules, {"torch": fresh}), \
+             mock.patch.object(server.importlib, "import_module", return_value=fresh), \
+             mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cu124"):
+            result = server.verify_dependency("cuda-pytorch-wheel")
+        self.assertTrue(result["verified"])
+        self.assertNotIn("activation", result["checks"])
+        # No CUDA build on disk -> honest failure, never a fake success.
+        with mock.patch.dict(sys.modules, {"torch": stale}), \
+             mock.patch.object(server.importlib, "import_module", return_value=stale), \
+             mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cpu"):
+            with self.assertRaises(RuntimeError):
+                server.verify_dependency("cuda-pytorch-wheel")
 
 if __name__ == "__main__":
     unittest.main()

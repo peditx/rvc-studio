@@ -4,6 +4,7 @@
 import copy
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
 import platform
@@ -1506,6 +1507,31 @@ def _cpu_info():
     return model, f"{platform.machine()} · {os.cpu_count() or 1} logical CPUs" + (" · " + "/".join(flags) if flags else "")
 
 
+def _nvidia_smi_gpu():
+    """Physical NVIDIA GPU via nvidia-smi — the driver answers even when the
+    installed PyTorch build has no CUDA support, so hardware detection never
+    depends on torch.cuda.is_available()."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        name, memory_mib, driver = [part.strip() for part in result.stdout.strip().splitlines()[0].split(",")]
+    except (ValueError, IndexError):
+        return None
+    try:
+        vram = f"{float(memory_mib) / 1024:.1f} GiB"
+    except ValueError:
+        vram = "Unavailable"
+    return {"gpuModel": name, "vramTotal": vram, "gpuDriverVersion": driver or "Unavailable"}
+
+
 def system_profile():
     system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(platform.system(), "unprobed")
     machine = platform.machine().lower()
@@ -1555,6 +1581,19 @@ def system_profile():
     except Exception as error:
         profile["pytorchVersion"] = f"Unavailable: {type(error).__name__}: {error}"
         profile["acceleratorCompatibility"] = "PyTorch import failed; CPU backend unavailable until runtime is repaired"
+    if profile["gpuVendor"] == "none":
+        nvidia_hw = _nvidia_smi_gpu()
+        if nvidia_hw is not None:
+            # A physical NVIDIA card is present, but no PyTorch accelerator is
+            # active (CPU wheel, or torch not installed yet). Report the hardware
+            # honestly and point at the CUDA wheel instead of pretending the
+            # machine has no GPU. acceleratorBackend stays "cpu" — that is what
+            # the runtime actually uses until the CUDA wheel is installed.
+            profile.update({"gpuVendor": "nvidia", **nvidia_hw})
+            profile["acceleratorCompatibility"] = (
+                "NVIDIA GPU detected via nvidia-smi, but the installed PyTorch runtime has no CUDA support; "
+                "install the CUDA PyTorch wheel (GPU Acceleration) to enable GPU inference and training"
+            )
     pretrained = ENGINE_DIR / "assets/pretrained_v2"
     present = sum((pretrained / f"f0{kind}{rate}.pth").is_file() for kind in ("G", "D") for rate in ("32k", "40k", "48k"))
     profile["pretrainedWeightsStatus"] = f"{present} / 6 v2 F0 files present"
@@ -1588,10 +1627,14 @@ DESTINATION_LABELS = {
 }
 FILE_DEPENDENCIES = set(SOURCE_PAGES)
 # Pip packages for module dependencies; pins follow the proven Windows runtime
-# recipe (torch 2.4.1 family, CPU wheels via the PyTorch extra index).
+# recipe (torch 2.4.1 family). CPU is the default fallback; the CUDA wheel is
+# installed from the matching PyTorch index when the user picks it.
 CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
+CUDA_TORCH_INDEX = "https://download.pytorch.org/whl/cu124"
+MODULE_INDEX_URLS = {"cuda-pytorch-wheel": CUDA_TORCH_INDEX}
 MODULE_DEPENDENCIES = {
     "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2"],
+    "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"],
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
@@ -1603,11 +1646,11 @@ MODULE_DEPENDENCIES = {
     "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1"],
     "directml-runtime": ["torch-directml==0.2.5.dev240914"],
 }
-# Dependencies this CPU/DirectML runtime cannot fulfil; explicit errors instead
-# of silent no-ops.
+# Dependencies this runtime cannot fulfil; explicit errors instead of silent
+# no-ops. The NVIDIA CUDA wheel is installable (see MODULE_DEPENDENCIES);
+# ROCm/MPS remain out of scope for the shipped Windows/Linux targets.
 UNSUPPORTED_DEPENDENCIES = {
-    "cuda-pytorch-wheel": "CUDA-enabled PyTorch is not part of this CPU/DirectML runtime; install it manually from pytorch.org for your CUDA version",
-    "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this CPU runtime; install it manually from pytorch.org",
+    "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this runtime; install it manually from pytorch.org",
     "apple-mps-runtime": "macOS is not a build target of this release",
     "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
 }
@@ -1814,7 +1857,8 @@ def _install_python_packages(dependency_id, event, force=False):
     command = [sys.executable, "-m", "pip", "--isolated", "install", "--no-input", "--disable-pip-version-check"]
     if force:
         command.append("--force-reinstall")
-    command += ["--extra-index-url", CPU_TORCH_INDEX, *MODULE_DEPENDENCIES[dependency_id]]
+    index_url = MODULE_INDEX_URLS.get(dependency_id, CPU_TORCH_INDEX)
+    command += ["--extra-index-url", index_url, *MODULE_DEPENDENCIES[dependency_id]]
     log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb") as log:
@@ -1915,8 +1959,20 @@ def verify_dependency(dependency_id):
         for name in modules:
             module = importlib.import_module(name)
             checks[name] = str(getattr(module, "__version__", "import OK"))
-        if dependency_id == "cuda-pytorch-wheel" and not importlib.import_module("torch").cuda.is_available():
-            raise RuntimeError("PyTorch imported but CUDA is not available")
+        if dependency_id == "cuda-pytorch-wheel":
+            # Disk truth, not the live module: the probe imports torch into this
+            # long-running server, so sys.modules can still hold the previous
+            # CPU build after pip replaced it on disk.
+            torch_dist = importlib.metadata.version("torch")
+            checks["torch"] = torch_dist
+            if "+cu" not in torch_dist:
+                raise RuntimeError(f"Installed torch distribution is {torch_dist}; no CUDA build on disk")
+            live = sys.modules.get("torch")
+            if live is not None and not getattr(getattr(live, "version", None), "cuda", None):
+                checks["activation"] = (
+                    "CUDA build installed, but this server still holds the previous PyTorch in memory; "
+                    "restart the app to activate GPU acceleration"
+                )
         if dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
             raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
         if dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():

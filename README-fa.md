@@ -92,7 +92,8 @@
 | **جداسازی PyMSS (UVR5)** | ✅ جداسازی صدا/موزیک · دانلود خودکار وزن‌ها به‌ازای هر مدل (یا استفاده از وزن‌های خودتان) |
 | **ساخت ایندکس Faiss** | ✅ بازیابی تمبر |
 | **اسکن انبار مدل‌ها** | ✅ شناسایی خودکار `.pth` / `.index` |
-| **بررسی سیستم (System Probe)** | ✅ تشخیص CPU/GPU/DirectML |
+| **بررسی سیستم (System Probe)** | ✅ تشخیص CPU/GPU/DirectML · کارت‌های NVIDIA حتی پیش از فعال بودن CUDA با nvidia-smi شناسایی می‌شوند |
+| **شتاب‌دهی GPU (CUDA)** | ✅ نصب ویل CUDA PyTorch (‏torch 2.4.1+cu124) از بخش System & Dependencies — کارت‌های RTX استنتاج و آموزش را شتاب می‌دهند؛ runtime نسخه CPU به‌عنوان fallback باقی می‌ماند |
 | **حفظ تنظیمات** | ✅ کانفیگ JSON با UI |
 | **پیش‌نمایش/دانلود صدا** | ✅ WAV • FLAC • MP3 • M4A |
 | **تبدیل بی‌درنگ (Realtime)** | ✅ ورکر sounddevice/PortAudio (وابستگی `sounddevice-portaudio` نصب شود؛ روی لینوکس `libportaudio2` هم لازم است) |
@@ -135,7 +136,7 @@ npm run lint
 # بیلد تولید
 npm run build
 
-# تست‌های بک‌اند (۱۹ تست)
+# تست‌های بک‌اند (۲۲ تست)
 cd backend && python3 -m unittest discover -s tests -v
 
 # قالب‌بندی Rust
