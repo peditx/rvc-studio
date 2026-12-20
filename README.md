@@ -23,6 +23,8 @@
 
 **PeDitX RVC Studio** is a **native desktop app for Windows & Linux** that converts **one person's voice into another person's voice** (Voice Conversion).
 
+> **Important distinction:** RVC converts **recorded speech** into the target model's voice — it is **not** a text-to-speech engine. For dubbing and narration, you convert the spoken input audio.
+
 ### 🔧 What is it actually used for?
 - **Voice dubbing**: recreate game / anime / movie voices with different actors' voices
 - **Music & covers**: simulate singing in the style of famous singers
