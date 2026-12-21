@@ -443,6 +443,14 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("torchaudio==2.4.1+cu124", command)
         # The CUDA wheel must not resolve through the CPU index.
         self.assertNotIn(server.CPU_TORCH_INDEX, command)
+        # User control: pip.ini/mirrors honoured, timeouts bounded, no --isolated.
+        self.assertNotIn("--isolated", command)
+        self.assertIn("--timeout", command)
+        self.assertIn("120", command)
+        with self.assertRaises(server.HTTPException):
+            server._module_install_options({"indexUrl": "file:///etc/passwd"})
+        with self.assertRaises(server.HTTPException):
+            server._module_install_options({"localWheelPaths": ["/no/such/file.whl"]})
         # ...while the CPU fallback keeps its own index.
         with tempfile.TemporaryDirectory() as tmp:
             old_data = server.DATA_DIR
@@ -456,6 +464,57 @@ class AdapterTests(unittest.TestCase):
                 server.DATA_DIR = old_data
         self.assertIn(server.CPU_TORCH_INDEX, captured["command"])
         self.assertIn("torch==2.4.1+cpu", captured["command"])
+
+    def test_user_supplied_wheels_and_index_are_used(self):
+        captured = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wheel = Path(tmp) / "custom_torch.whl"
+            wheel.write_bytes(b"local wheel")
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(tmp)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                     mock.patch.object(server, "verify_dependency", return_value={"verified": True}):
+                    server._install_python_packages(
+                        "cuda-pytorch-wheel", threading.Event(),
+                        options={"localWheelPaths": [str(wheel)]})
+            finally:
+                server.DATA_DIR = old_data
+        command = captured["command"]
+        self.assertIn(str(wheel), command)
+        self.assertNotIn("torch==2.4.1+cu124", command)
+        self.assertIn("--timeout", command)
+        # Custom index replaces the curated default but stays http(s).
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(tmp)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                     mock.patch.object(server, "verify_dependency", return_value={"verified": True}):
+                    server._install_python_packages(
+                        "pytorch-core", threading.Event(),
+                        options={"indexUrl": "https://mirror.example.com/simple"})
+            finally:
+                server.DATA_DIR = old_data
+        self.assertIn("https://mirror.example.com/simple", captured["command"])
+        self.assertNotIn(server.CPU_TORCH_INDEX, captured["command"])
 
     def test_probe_detects_nvidia_gpu_without_cuda_torch(self):
         smi = mock.Mock()

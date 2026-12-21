@@ -537,6 +537,16 @@ function DependencyRowCard({
   const displaySourceLabel =
     locale === 'fa' && faItem ? faItem.downloadSourceLabel : item.downloadSourceLabel;
 
+  const [manualWheelPath, setManualWheelPath] = useState('');
+  const [manualIndexUrl, setManualIndexUrl] = useState('');
+  const installOptions = () => {
+    const paths = manualWheelPath.split(/[;,\n]/).map((v) => v.trim()).filter(Boolean);
+    const options: {localWheelPaths?: string[]; indexUrl?: string} = {};
+    if (paths.length) options.localWheelPaths = paths;
+    if (manualIndexUrl.trim()) options.indexUrl = manualIndexUrl.trim();
+    return Object.keys(options).length ? options : undefined;
+  };
+
   const handleDownload = async () => {
     const res = await rvcBackendBridge.downloadDependency(
       item.id,
@@ -547,12 +557,12 @@ function DependencyRowCard({
   };
 
   const handleInstall = async () => {
-    const res = await rvcBackendBridge.installDependency(item.id);
+    const res = await rvcBackendBridge.installDependency(item.id, installOptions());
     onBridgeReceipt(res);
   };
 
   const handleUpdateOrRepair = async () => {
-    const res = await rvcBackendBridge.updateOrRepairDependency(item.id);
+    const res = await rvcBackendBridge.updateOrRepairDependency(item.id, installOptions());
     onBridgeReceipt(res);
   };
 
@@ -822,6 +832,42 @@ function DependencyRowCard({
                 <span className="text-zinc-800 dark:text-zinc-200">
                   {VERIFICATION_STATUS_LOCALE[dep.verificationStatus][locale]}
                 </span>
+              </div>
+
+              <div className="pt-2 space-y-2 rounded-md border border-zinc-200 dark:border-[#26262D] p-2.5">
+                <p className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
+                  {tr('Install options (user controlled)', 'گزینههای نصب (تحت کنترل کاربر)')}
+                </p>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr('Local wheel files (.whl, separated by ;)', 'فایل‌های wheel محلی (جدا شده با ؛)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={manualWheelPath}
+                    onChange={(e) => setManualWheelPath(e.target.value)}
+                    placeholder="E:\\ai\\cuda-wheels\\torch-2.4.1+cu124...whl"
+                    className="w-full h-8 px-2 text-[11px] font-mono rounded-md bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#26262D] text-zinc-900 dark:text-zinc-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr('Custom pip index (empty = your pip.ini / PyTorch index)', 'ایندکس pip دلخواه (خالی = pip.ini شما / ایندکس PyTorch)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={manualIndexUrl}
+                    onChange={(e) => setManualIndexUrl(e.target.value)}
+                    placeholder="https://mirror.example.com/simple"
+                    className="w-full h-8 px-2 text-[11px] font-mono rounded-md bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#26262D] text-zinc-900 dark:text-zinc-100"
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {tr(
+                    'Leave empty to use your pip.ini mirror with bounded retries. Local wheels skip the network entirely.',
+                    'برای استفاده از آینهٔ pip.ini با تعداد تلاش محدود، خالی بگذارید. wheel محلی کاملاً بدون شبکه نصب میشود.'
+                  )}
+                </p>
               </div>
 
               <div className="pt-1 flex flex-wrap items-center gap-2">

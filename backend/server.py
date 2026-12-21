@@ -95,6 +95,19 @@ CONFIG_SCHEMA = {
 }
 
 
+def parse_optional_body(schema, value):
+    """Strict field/type check but all fields optional (for install options)."""
+    if type(value) is not dict:
+        raise HTTPException(400, "JSON body must be an object")
+    unknown = sorted(set(value) - set(schema))
+    if unknown:
+        raise HTTPException(400, f"Invalid body fields; unknown={unknown}")
+    for key, expected in schema.items():
+        if key in value and type(value[key]) not in (expected if isinstance(expected, tuple) else (expected,)):
+            raise HTTPException(400, f"{key} has the wrong JSON type")
+    return value
+
+
 def parse_body(schema, value):
     if type(value) is not dict:
         raise HTTPException(400, "JSON body must be an object")
@@ -1851,14 +1864,45 @@ def _download_ffmpeg(event, force=False):
     return outputs, []
 
 
-def _install_python_packages(dependency_id, event, force=False):
+MODULE_INSTALL_SCHEMA = {"localWheelPaths": list, "indexUrl": str}
+
+def _module_install_options(options):
+    """Validate user-controlled module install options (no silent fallbacks)."""
+    parsed = parse_optional_body(MODULE_INSTALL_SCHEMA, options or {})
+    wheels = parsed.get("localWheelPaths", [])
+    for raw in wheels:
+        if type(raw) is not str:
+            raise HTTPException(400, "localWheelPaths must contain strings")
+        wheel = Path(raw).expanduser()
+        if not wheel.is_absolute() or wheel.suffix.lower() != ".whl":
+            raise HTTPException(400, f"localWheelPaths must be absolute .whl files: {raw}")
+        if not wheel.is_file() or wheel.stat().st_size == 0:
+            raise HTTPException(404, f"Local wheel not found or empty: {wheel}")
+    parsed["localWheelPaths"] = [str(Path(raw).expanduser()) for raw in wheels]
+    parsed.setdefault("indexUrl", "")
+    index_url = parsed["indexUrl"]
+    if index_url:
+        uri = urllib.parse.urlparse(index_url)
+        if uri.scheme not in {"http", "https"} or not uri.netloc:
+            raise HTTPException(400, "indexUrl must be an absolute http(s) URL")
+    return parsed
+
+
+def _install_python_packages(dependency_id, event, force=False, options=None):
     if dependency_id == "directml-runtime" and os.name != "nt":
         raise HTTPException(501, "DirectML runtime is Windows-only; Linux uses the CPU execution path")
-    command = [sys.executable, "-m", "pip", "--isolated", "install", "--no-input", "--disable-pip-version-check"]
+    opts = _module_install_options(options)
+    command = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
+               "--timeout", "120", "--retries", "5"]
     if force:
         command.append("--force-reinstall")
-    index_url = MODULE_INDEX_URLS.get(dependency_id, CPU_TORCH_INDEX)
-    command += ["--extra-index-url", index_url, *MODULE_DEPENDENCIES[dependency_id]]
+    # User-controlled index (their pip.ini mirror, an explicit URL or local
+    # wheels) always wins; the curated PyTorch index is only the default.
+    if opts["localWheelPaths"]:
+        command += opts["localWheelPaths"]
+    else:
+        index_url = opts["indexUrl"] or MODULE_INDEX_URLS.get(dependency_id, CPU_TORCH_INDEX)
+        command += ["--extra-index-url", index_url, *MODULE_DEPENDENCIES[dependency_id]]
     log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb") as log:
@@ -1880,7 +1924,7 @@ def _install_python_packages(dependency_id, event, force=False):
     return verify_dependency(dependency_id)
 
 
-def download_dependency(dependency_id, force=False):
+def download_dependency(dependency_id, force=False, options=None):
     ensure_dirs()
     with DOWNLOADS_LOCK:
         if dependency_id in DOWNLOADS:
@@ -1889,7 +1933,7 @@ def download_dependency(dependency_id, force=False):
         DOWNLOADS[dependency_id] = event
     try:
         if dependency_id in MODULE_DEPENDENCIES:
-            verification = _install_python_packages(dependency_id, event, force)
+            verification = _install_python_packages(dependency_id, event, force, options)
             return {
                 "dependencyId": dependency_id, "verification": verification,
                 "restartRequired": False, "cancelled": False,
@@ -1987,12 +2031,14 @@ def dependency_action(action, dependency_id, body):
     if mutating and dependency_id in UNSUPPORTED_DEPENDENCIES:
         raise HTTPException(501, UNSUPPORTED_DEPENDENCIES[dependency_id])
     is_module = dependency_id in MODULE_DEPENDENCIES
+    if is_module and mutating:
+        options = _module_install_options(body)
     if is_module and mutating and not PRODUCTION:
         raise HTTPException(501, f"Refusing to mutate the development Python environment for {dependency_id}; install the packages externally and restart the adapter")
     if action == "download":
         if not is_module:
             validate_dependency_request(dependency_id, body)
-        result = download_dependency(dependency_id)
+        result = download_dependency(dependency_id, options=options if is_module else None)
         summary = "Python packages installed into the app runtime" if is_module else "Dependency files downloaded and installed"
     else:
         parse_body({}, body)
@@ -2012,7 +2058,7 @@ def dependency_action(action, dependency_id, body):
             summary = "Dependency download cancellation requested"
         elif action == "install":
             if is_module:
-                result = download_dependency(dependency_id)
+                result = download_dependency(dependency_id, options=options)
                 summary = "Python packages installed into the app runtime"
             elif dependency_id in FILE_DEPENDENCIES:
                 try:
@@ -2024,7 +2070,7 @@ def dependency_action(action, dependency_id, body):
                 raise HTTPException(501, f"No install action for {dependency_id}")
         elif action == "repair":
             if is_module or dependency_id in FILE_DEPENDENCIES:
-                result = download_dependency(dependency_id, True)
+                result = download_dependency(dependency_id, True, options if is_module else None)
                 summary = "Python packages reinstalled into the app runtime" if is_module else "Dependency files downloaded again and repaired"
             else:
                 raise HTTPException(501, f"No repair action for {dependency_id}")

@@ -432,10 +432,13 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path) -> Result<(), St
             "-I",
             "-m",
             "pip",
-            "--isolated",
             "install",
             "--no-input",
             "--disable-pip-version-check",
+            "--timeout",
+            "120",
+            "--retries",
+            "5",
             "-r",
         ])
         .arg(&requirements)

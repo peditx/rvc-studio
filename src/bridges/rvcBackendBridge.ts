@@ -114,10 +114,10 @@ export const rvcBackendBridge = {
       sourceUrl,
       destPath,
     }),
-  installDependency: (dependencyId: string) =>
-    dispatch(`dependency.install:${dependencyId}`, `/api/dependencies/${dependencyId}/install`, {}),
-  updateOrRepairDependency: (dependencyId: string) =>
-    dispatch(`dependency.repair:${dependencyId}`, `/api/dependencies/${dependencyId}/repair`, {}),
+  installDependency: (dependencyId: string, options?: {localWheelPaths?: string[]; indexUrl?: string}) =>
+    dispatch(`dependency.install:${dependencyId}`, `/api/dependencies/${dependencyId}/install`, options ?? {}),
+  updateOrRepairDependency: (dependencyId: string, options?: {localWheelPaths?: string[]; indexUrl?: string}) =>
+    dispatch(`dependency.repair:${dependencyId}`, `/api/dependencies/${dependencyId}/repair`, options ?? {}),
   verifyDependency: (dependencyId: string) =>
     dispatch(`dependency.verify:${dependencyId}`, `/api/dependencies/${dependencyId}/verify`, {}),
   cancelDependencyOperation: (dependencyId: string) =>
