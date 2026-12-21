@@ -349,6 +349,14 @@ export interface DependencyCatalogItem {
   supportedArch?: CpuArch[];
 }
 
+export interface DependencyStatusEntry {
+  verified: boolean;
+  detectedVersion: string;
+  detail: string;
+}
+
+export type DependencyStatusMap = Record<string, DependencyStatusEntry>;
+
 export interface DependencyRuntimeView {
   item: DependencyCatalogItem;
   statusIndicator: DependencyStatusIndicator;

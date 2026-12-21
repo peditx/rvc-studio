@@ -3,6 +3,7 @@ import {getGlobalLocaleSnapshot} from '../i18n/translations';
 import {
   BatchConversionParams,
   DatasetPrepParams,
+  DependencyStatusMap,
   FeatureExtractionParams,
   GlobalConfigParams,
   IndexBuildParams,
@@ -123,6 +124,8 @@ async function dispatch<T>(
 export const rvcBackendBridge = {
   probeSystemEnvironment: () =>
     dispatch<SystemProfile>('system.probe', '/api/system/probe', {}),
+  dependencyStatuses: () =>
+    dispatch<DependencyStatusMap>('dependencies.status', '/api/dependencies/status', undefined, 'GET'),
   downloadDependency: (dependencyId: string, sourceUrl: string, destPath: string) =>
     dispatch(`dependency.download:${dependencyId}`, `/api/dependencies/${dependencyId}/download`, {
       sourceUrl,

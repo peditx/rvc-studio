@@ -2089,6 +2089,28 @@ def dependency_action(action, dependency_id, body):
     return envelope(f"dependency.{action}:{dependency_id}", summary, result)
 
 
+@app.get("/api/dependencies/status")
+def dependency_status():
+    """Real per-dependency state from the local backend, never catalog guesses."""
+    statuses = {}
+    for dependency_id in sorted(DEPENDENCY_IDS):
+        try:
+            result = verify_dependency(dependency_id)
+            values = [str(value) for value in result["checks"].values() if isinstance(value, str)]
+            statuses[dependency_id] = {
+                "verified": True,
+                "detectedVersion": (values[0][:80] if values else "Verified locally"),
+                "detail": "",
+            }
+        except Exception as error:
+            statuses[dependency_id] = {
+                "verified": False,
+                "detectedVersion": "Not installed",
+                "detail": f"{type(error).__name__}: {error}"[:300],
+            }
+    return envelope("dependencies.status", "Local dependency status", statuses)
+
+
 @app.post("/api/dependencies/{dependency_id}/download")
 def dependency_download(dependency_id: str, body: dict):
     return dependency_action("download", dependency_id, body)

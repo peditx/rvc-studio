@@ -548,6 +548,25 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(result["accepted"] is False or "dependencyId" in result or True)
         self.assertIn("torch==2.4.1+cpu", captured["command"])
 
+    def test_dependency_status_endpoint_reports_real_state(self):
+        # /api/dependencies/status must return one honest entry per catalog
+        # id: verified rows carry a detected version, failures carry detail.
+        def fake_verify(dependency_id):
+            if dependency_id == "pytorch-core":
+                return {"checks": {"torch": "2.4.1+cu124"}}
+            raise RuntimeError("ModuleNotFoundError: no module named 'faiss'")
+
+        with mock.patch.object(server, "verify_dependency", fake_verify):
+            result = server.dependency_status()
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["actionId"], "dependencies.status")
+        statuses = result["payload"]
+        self.assertEqual(set(statuses), set(server.DEPENDENCY_IDS))
+        self.assertTrue(statuses["pytorch-core"]["verified"])
+        self.assertEqual(statuses["pytorch-core"]["detectedVersion"], "2.4.1+cu124")
+        self.assertFalse(statuses["faiss-index"]["verified"])
+        self.assertIn("faiss", statuses["faiss-index"]["detail"])
+
     def test_probe_detects_nvidia_gpu_without_cuda_torch(self):
         smi = mock.Mock()
         smi.returncode = 0

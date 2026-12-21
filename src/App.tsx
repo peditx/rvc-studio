@@ -10,7 +10,7 @@ import {
   evaluateDependencyForProfile,
 } from './data/dependencyCatalog';
 import {BridgeDispatchResult, rvcBackendBridge} from './bridges/rvcBackendBridge';
-import {SystemProfile, WorkspaceSectionId} from './types/rvc';
+import {DependencyStatusMap, SystemProfile, WorkspaceSectionId} from './types/rvc';
 import {WorkstationShell} from './components/layout/WorkstationShell';
 import {VoiceConversionView} from './components/sections/VoiceConversionView';
 import {RealtimeView} from './components/sections/RealtimeView';
@@ -40,6 +40,7 @@ export default function App() {
   });
   const [profileId, setProfileId] = useState<string>('unprobed');
   const [probedProfile, setProbedProfile] = useState<SystemProfile | null>(null);
+  const [dependencyStatuses, setDependencyStatuses] = useState<DependencyStatusMap>({});
   const [latestReceipt, setLatestReceipt] = useState<BridgeDispatchResult | null>(null);
   const [orbMode, setOrbMode] = useState<OrbOperationMode>('standby');
   const pulseTimerRef = useRef<number | null>(null);
@@ -79,6 +80,9 @@ export default function App() {
     if (receipt.actionId === 'system.probe' && receipt.accepted) {
       setProbedProfile(receipt.payloadPreview as SystemProfile);
     }
+    if (receipt.actionId.startsWith('dependency.') && receipt.accepted) {
+      void refreshDependencyStatuses();
+    }
     if (!receipt.accepted) {
       setOrbMode('standby');
       return;
@@ -105,6 +109,27 @@ export default function App() {
     }, 4200);
   };
 
+  const refreshDependencyStatuses = async () => {
+    const receipt = await rvcBackendBridge.dependencyStatuses();
+    if (receipt.accepted && receipt.payloadPreview) {
+      setDependencyStatuses(receipt.payloadPreview);
+    }
+  };
+
+  useEffect(() => {
+    void refreshDependencyStatuses();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== 'system-dependencies') return;
+    void refreshDependencyStatuses();
+    // Poll while the section is open so long installs update the table live.
+    const timer = window.setInterval(() => void refreshDependencyStatuses(), 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection]);
+
   const activeProfile = useMemo(
     () =>
       probedProfile ??
@@ -114,15 +139,10 @@ export default function App() {
   );
 
   const missingDependencyCount = useMemo(() => {
-    return DEPENDENCY_CATALOG.map((item) =>
-      evaluateDependencyForProfile(item, activeProfile)
-    ).filter(
-      (d) =>
-        d.statusIndicator === 'Missing' ||
-        d.statusIndicator === 'Incompatible' ||
-        d.statusIndicator === 'Update Available'
+    return DEPENDENCY_CATALOG.filter((item) => !dependencyStatuses[item.id]?.verified).filter(
+      (item) => evaluateDependencyForProfile(item, activeProfile).isRelevantToHardware
     ).length;
-  }, [activeProfile]);
+  }, [activeProfile, dependencyStatuses]);
 
   const handleTriggerSystemProbe = async () => {
     const receipt = await rvcBackendBridge.probeSystemEnvironment();
@@ -174,6 +194,7 @@ export default function App() {
         {activeSection === 'system-dependencies' && (
           <SystemDependenciesView
             activeProfile={activeProfile}
+            dependencyStatuses={dependencyStatuses}
             onSelectProfile={(id) => {
               setProbedProfile(null);
               setProfileId(id);

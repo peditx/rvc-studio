@@ -52,6 +52,7 @@ import {
 
 interface SystemDependenciesViewProps {
   activeProfile: SystemProfile;
+  dependencyStatuses: import('../../types/rvc').DependencyStatusMap;
   onSelectProfile: (profileId: string) => void;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
 }
@@ -71,6 +72,7 @@ const FEATURE_FILTER_OPTIONS: Array<'All Features' | RvcFeatureTag> = [
 
 export function SystemDependenciesView({
   activeProfile,
+  dependencyStatuses,
   onSelectProfile,
   onBridgeReceipt,
 }: SystemDependenciesViewProps) {
@@ -99,8 +101,33 @@ export function SystemDependenciesView({
       return applySingleStateOverride(dep, override, locale);
     });
 
-    return list;
-  }, [activeProfile, showcaseEightStates, stateOverrides, locale]);
+    // Real backend truth always wins over catalog/demo guesses: when the
+    // dependency status endpoint has replied for this row, show what is
+    // actually installed (or the honest failure detail).
+    return list.map((dep) => {
+      const real = dependencyStatuses[dep.item.id];
+      if (!real) return dep;
+      if (real.verified) {
+        return {
+          ...dep,
+          statusIndicator: 'Installed' as const,
+          lifecycleState: 'installed' as const,
+          detectedVersion: real.detectedVersion,
+          verificationStatus: 'Verified (SHA-256 & Import OK)' as const,
+          errorDetails: undefined,
+        };
+      }
+      if (dep.statusIndicator === 'Not Required') return dep;
+      return {
+        ...dep,
+        statusIndicator: dep.item.importance === 'optional' ? ('Optional' as const) : ('Missing' as const),
+        lifecycleState: 'not_installed' as const,
+        detectedVersion: 'Not installed',
+        verificationStatus: 'Pending Verification' as const,
+        errorDetails: real.detail ? `Verification failed: ${real.detail}` : undefined,
+      };
+    });
+  }, [activeProfile, showcaseEightStates, stateOverrides, dependencyStatuses, locale]);
 
   const filteredDependencies = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
