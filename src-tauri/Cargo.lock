@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "peditx-rvc-studio"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "rand",
  "reqwest 0.12.28",

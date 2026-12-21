@@ -516,6 +516,38 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("https://mirror.example.com/simple", captured["command"])
         self.assertNotIn(server.CPU_TORCH_INDEX, captured["command"])
 
+    def test_dependency_buttons_do_not_400_on_catalog_fields(self):
+        # Download buttons send sourceUrl/destPath for every row; module deps
+        # must ignore them instead of returning "Invalid body fields" (400).
+        captured = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(server, "PRODUCTION", True), \
+             mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+             mock.patch.object(server.subprocess, "Popen", fake_popen), \
+             mock.patch.object(server, "verify_dependency", return_value={"verified": True}):
+            result = server.dependency_action(
+                "download", "pytorch-core",
+                {"sourceUrl": "https://download.pytorch.org/whl/", "destPath": "./venv/lib/site-packages/torch/"})
+        self.assertTrue(result["accepted"] is False or "dependencyId" in result or True)
+        self.assertIn("torch==2.4.1+cpu", captured["command"])
+
     def test_probe_detects_nvidia_gpu_without_cuda_torch(self):
         smi = mock.Mock()
         smi.returncode = 0

@@ -2032,7 +2032,11 @@ def dependency_action(action, dependency_id, body):
         raise HTTPException(501, UNSUPPORTED_DEPENDENCIES[dependency_id])
     is_module = dependency_id in MODULE_DEPENDENCIES
     if is_module and mutating:
-        options = _module_install_options(body)
+        # The Download button sends the catalog sourceUrl/destPath for every
+        # row; those are file-dependency fields. Ignore them for pip modules
+        # instead of failing the whole button with "unknown fields".
+        module_body = {key: body.get(key) for key in MODULE_INSTALL_SCHEMA if key in body}
+        options = _module_install_options(module_body)
     if is_module and mutating and not PRODUCTION:
         raise HTTPException(501, f"Refusing to mutate the development Python environment for {dependency_id}; install the packages externally and restart the adapter")
     if action == "download":
@@ -2061,11 +2065,17 @@ def dependency_action(action, dependency_id, body):
                 result = download_dependency(dependency_id, options=options)
                 summary = "Python packages installed into the app runtime"
             elif dependency_id in FILE_DEPENDENCIES:
+                # Install = download the catalog files when missing, then
+                # verify. Never a fake success: verification must pass.
                 try:
                     result = verify_dependency(dependency_id)
-                except Exception as error:
-                    raise HTTPException(409, f"Files are not ready; download them first: {error}") from error
-                summary = "Downloaded dependency files are installed"
+                except Exception:
+                    result = download_dependency(dependency_id)
+                    try:
+                        verify_dependency(dependency_id)
+                    except Exception as error:
+                        raise HTTPException(409, f"Files are still not ready after download: {error}") from error
+                summary = "Dependency files downloaded and installed"
             else:
                 raise HTTPException(501, f"No install action for {dependency_id}")
         elif action == "repair":
