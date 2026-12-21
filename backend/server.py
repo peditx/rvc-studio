@@ -2045,7 +2045,11 @@ def dependency_action(action, dependency_id, body):
         result = download_dependency(dependency_id, options=options if is_module else None)
         summary = "Python packages installed into the app runtime" if is_module else "Dependency files downloaded and installed"
     else:
-        parse_body({}, body)
+        # Module install accepts the user-controlled install options
+        # (localWheelPaths/indexUrl); every other non-download action still
+        # requires a strictly empty body.
+        if not (is_module and action == "install"):
+            parse_body({}, body)
         if action == "verify":
             try:
                 result = verify_dependency(dependency_id)

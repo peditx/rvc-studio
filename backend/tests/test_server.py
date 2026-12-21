@@ -567,6 +567,43 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(statuses["faiss-index"]["verified"])
         self.assertIn("faiss", statuses["faiss-index"]["detail"])
 
+    def test_module_install_accepts_local_wheels(self):
+        # v0.1.9 user-controlled install: localWheelPaths must reach pip for
+        # the install action too (not just download). The old code rejected
+        # the whole body with 400 "unknown fields" before this fix.
+        captured = {}
+
+        class FakeProcess:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(server, "PRODUCTION", True), \
+             mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+             mock.patch.object(server.subprocess, "Popen", fake_popen), \
+             mock.patch.object(server, "verify_dependency", return_value={"verified": True}):
+            wheel = Path(tmp) / "torch-2.4.1+cu124-cp312.whl"
+            wheel.write_bytes(b"fake-wheel")
+            server.dependency_action(
+                "install", "pytorch-core", {"localWheelPaths": [str(wheel)]})
+        self.assertIn(str(wheel), captured["command"])
+
+    # NOTE: module install intentionally ignores unknown body fields (same
+    # contract as the download button, which receives catalog fields for every
+    # row); only file dependencies keep the strict empty-body requirement.
+
     def test_probe_detects_nvidia_gpu_without_cuda_torch(self):
         smi = mock.Mock()
         smi.returncode = 0

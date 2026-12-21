@@ -136,7 +136,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (25 tests)
+# Backend tests (26 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting
