@@ -36,8 +36,8 @@ interface BackendConnection {
 
 let connectionPromise: Promise<BackendConnection> | null = null;
 
-function backendConnection(): Promise<BackendConnection> {
-  if (!connectionPromise) {
+function backendConnection(forceRefresh = false): Promise<BackendConnection> {
+  if (!connectionPromise || forceRefresh) {
     connectionPromise =
       '__TAURI_INTERNALS__' in window
         ? invoke<BackendConnection>('backend_info')
@@ -57,9 +57,19 @@ async function dispatch<T>(
 ): Promise<BridgeDispatchResult<T>> {
   const isFa = getGlobalLocaleSnapshot() === 'fa';
   try {
-    const connection = await backendConnection();
+    let connection = await backendConnection();
+    // The backend starts in a background thread; the first query can happen
+    // before its URL/token exist. Refresh once if they are empty, and again
+    // after a failed request so a stale cached URL can never wedge the UI.
+    if (!connection?.url) {
+      connection = await backendConnection(true);
+    }
     let response: Response | null = null;
     for (let attempt = 0; attempt < 40 && !response; attempt++) {
+      // Backend starts in a background thread; the first read can return an
+      // empty URL/token. Refresh on each failure so a stale cache can never
+      // wedge every button forever.
+      connection = await backendConnection(attempt > 0);
       try {
         response = await fetch(`${connection.url}${endpoint}`, {
           method,
@@ -69,12 +79,16 @@ async function dispatch<T>(
           },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
-      } catch (error) {
-        if (attempt === 39) throw error;
+        if (!response.ok && response.status !== 401) break;
+      } catch {
+        response = null;
+      }
+      if (!response || response.status === 401) {
+        response = null;
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
-    if (!response) throw new Error('Backend did not start.');
+    if (!response) throw new Error(isFa ? '_backend آماده نشد.' : 'Backend did not start.');
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       const detail = data?.detail;
