@@ -114,11 +114,25 @@ fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), St
         let candidates = development_python_candidates(project_dir);
         (backend_dir, candidates)
     } else {
-        let backend_dir = app
+        // On NSIS Windows installs Tauri's resource_dir() can resolve to the
+        // install root while bundled resources live under `_up_`, and vice
+        // versa. Pick whichever layout actually contains server.py so the
+        // backend always starts after an update or reinstall.
+        let resource_dir = app
             .path()
             .resource_dir()
-            .map_err(|error| format!("Could not locate app resources: {error}"))?
-            .join("backend");
+            .map_err(|error| format!("Could not locate app resources: {error}"))?;
+        let mut backend_candidates = vec![resource_dir.join("backend"), resource_dir.join("_up_").join("backend")];
+        backend_candidates.push(
+            resource_dir
+                .parent()
+                .map(|parent| parent.join("_up_").join("backend"))
+                .unwrap_or_else(|| resource_dir.join("_up_").join("backend")),
+        );
+        let backend_dir = backend_candidates
+            .into_iter()
+            .find(|candidate| candidate.join("server.py").is_file())
+            .unwrap_or(resource_dir.join("backend"));
         // First launch downloads CPython, then installs the adapter packages
         // (fastapi/uvicorn) that server.py needs. Both steps skip when ready.
         let python = ensure_python_runtime(app)
