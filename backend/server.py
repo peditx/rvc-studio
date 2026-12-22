@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
@@ -16,6 +17,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -252,6 +254,21 @@ def is_authorized(headers):
 
 
 app = FastAPI(title="PeDitX RVC Local Adapter", docs_url=None, redoc_url=None, openapi_url=None)
+@app.middleware("http")
+async def authenticate(request: Request, call_next):
+    if request.method != "OPTIONS" and not is_authorized(request.headers):
+        return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
+    try:
+        return await call_next(request)
+    except Exception as error:
+        # Handled here, inside CORS: a 500 without CORS headers is unreadable by the webview.
+        while getattr(error, "exceptions", None):
+            error = error.exceptions[0]
+        traceback.print_exc()
+        return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
+
+
+# Added last so it is the outermost layer: 401 and 500 responses carry CORS headers too.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"],
@@ -260,18 +277,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["Authorization", "Content-Type", "X-RVC-Token"],
 )
-
-
-@app.middleware("http")
-async def authenticate(request: Request, call_next):
-    if request.method != "OPTIONS" and not is_authorized(request.headers):
-        return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
-    return await call_next(request)
-
-
-@app.exception_handler(Exception)
-async def honest_server_error(request, error):
-    return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
 
 
 VOICE_SCHEMA = {
@@ -365,12 +370,16 @@ def _kill_tree(process):
 
 
 TASKS = {}
+TASK_RESULTS = {}
 TASKS_LOCK = threading.RLock()
 
 
 def _popen(command, log_handle, extra_env=None):
     environment = os.environ.copy()
     environment.update(extra_env or {})
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
+    # SAFEPATH keeps the script's folder off sys.path: train/train.py would shadow the `train` package.
+    environment.update({"PYTHONSAFEPATH": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"})
     kwargs = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     return subprocess.Popen(
         command, cwd=str(ENGINE_DIR), env=environment, stdin=subprocess.DEVNULL,
@@ -381,6 +390,8 @@ def _popen(command, log_handle, extra_env=None):
 def _run_task(key, task):
     process = task["process"]
     log_handle = task["log"]
+    return_code = None
+    state = "failed"
     try:
         for index, command in enumerate(task["commands"]):
             if index:
@@ -398,23 +409,45 @@ def _run_task(key, task):
             if return_code:
                 log_handle.write(f"\nProcess failed with exit code {return_code}.\n".encode())
                 break
+        else:
+            state = "succeeded"
     except Exception as error:
         log_handle.write(f"\nAdapter task error: {type(error).__name__}: {error}\n".encode())
     finally:
         log_handle.close()
+        output = _log_tail(task["logPath"])
+        # train.py exits 0 even when its worker process crashed.
+        if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
+            state = "failed"
         with TASKS_LOCK:
             if TASKS.get(key) is task:
                 TASKS.pop(key, None)
+                TASK_RESULTS[key] = {
+                    "state": "cancelled" if task["cancelled"] else state, "exitCode": return_code,
+                    "logPath": str(task["logPath"]), "logTail": output[-4000:],
+                }
+
+
+def _log_tail(path, limit=64 * 1024):
+    try:
+        with Path(path).open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, end - limit))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def launch_task(key, commands, log_path, extra_env=None):
     if not commands or any(not isinstance(command, list) for command in commands):
         raise ValueError("commands must be a non-empty list of argv lists")
+    # The engine scripts append to preprocess.log etc. themselves, so the captured output needs its own file.
+    log_path = log_path.with_name(f"{log_path.stem}.console.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with TASKS_LOCK:
         if key in TASKS:
             raise HTTPException(409, f"Task already running: {key}")
-        log_handle = log_path.open("ab")
+        log_handle = log_path.open("wb")
         try:
             process = _popen(commands[0], log_handle, extra_env)
         except Exception:
@@ -422,13 +455,25 @@ def launch_task(key, commands, log_path, extra_env=None):
             raise
         task = {
             "process": process, "commands": commands, "log": log_handle,
-            "cancelled": False, "env": extra_env,
+            "cancelled": False, "env": extra_env, "logPath": log_path,
         }
         TASKS[key] = task
         thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
         task["thread"] = thread
         thread.start()
     return {"taskId": key, "processId": process.pid, "status": "running", "logPath": str(log_path)}
+
+
+@app.get("/api/tasks")
+def task_list():
+    with TASKS_LOCK:
+        tasks = dict(TASK_RESULTS)
+        for key, task in TASKS.items():
+            tasks[key] = {
+                "state": "running", "exitCode": None, "logPath": str(task["logPath"]),
+                "logTail": _log_tail(task["logPath"])[-4000:],
+            }
+    return envelope("tasks.list", "Background task states", {"tasks": tasks})
 
 
 def stop_task(key):
@@ -499,8 +544,13 @@ def _prepare_vc(params):
     os.environ["weight_root"] = str(model_path.parent)
     if "autoMatchIndex" in params and not params["autoMatchIndex"] and params["indexRate"] and not params["indexPath"]:
         raise HTTPException(400, "indexPath is required when autoMatchIndex=false and indexRate is non-zero")
-    explicit_index = "" if params.get("autoMatchIndex") else params["indexPath"]
-    index_path = resolve_index(explicit_index, model_path.name, speaker_id, params["indexRate"])
+    explicit_index = params["indexPath"]  # empty means auto-match
+    try:
+        index_path = resolve_index(explicit_index, model_path.name, speaker_id, params["indexRate"])
+    except FileNotFoundError:
+        if explicit_index:
+            raise
+        index_path = ""  # nothing to auto-match: convert without retrieval
     vc = _configure_vc()
     vc.get_vc(model_path.name)
     return vc, speaker_id, index_path
@@ -571,7 +621,11 @@ def batch_worker(request_path):
 @app.post("/api/inference/convert")
 def inference_convert(body: dict):
     params = parse_body(VOICE_SCHEMA, body)
-    return envelope("inference.single", "Voice conversion completed", single_conversion(params))
+    result = single_conversion(params)
+    summary = "Voice conversion completed"
+    if params["indexRate"] and not result["indexPath"]:
+        summary += " without index retrieval (no matching .index found)"
+    return envelope("inference.single", summary, result)
 
 
 @app.post("/api/inference/batch")
@@ -669,6 +723,10 @@ def _realtime_audio_snapshot(host_api=""):
         return ""
 
     default_input, default_output = sd.default.device
+    if selected:
+        chosen = hostapis[host_api_names.index(selected)]
+        default_input = chosen.get("default_input_device", default_input)
+        default_output = chosen.get("default_output_device", default_output)
     return {
         "hostApis": host_api_names,
         "selectedHostApi": selected,
@@ -709,6 +767,9 @@ def realtime_start(body: dict):
         "indexPath": index_path,
     }
     request.update({key: value for key, value in params.items() if key not in {"modelPath", "indexPath", "speakerId"}})
+    request["hostApi"] = snapshot["selectedHostApi"]
+    if not index_path:
+        request["indexRate"] = 0  # the engine cannot load a model with a rate but no index
     ensure_dirs()
     task_suffix = uuid.uuid4().hex
     request_path = DATA_DIR / "tasks" / f"realtime-{task_suffix}.json"
@@ -750,6 +811,11 @@ def realtime_status():
                         payload[key] = saved[key]
         except (OSError, ValueError):
             pass
+    last = TASK_RESULTS.get("realtime")
+    if not running and not payload["error"] and last and last["state"] == "failed":
+        # The worker died before it could write its own status.
+        lines = last["logTail"].strip().splitlines()
+        payload.update({"state": "error", "error": lines[-1] if lines else "Real-time worker exited"})
     return envelope("realtime.status", "Real-time session status", payload)
 
 
@@ -879,22 +945,29 @@ def prepare_training(params):
     (exp_dir / "filelist.txt").write_text("\n".join(lines), encoding="utf-8")
     config_name = f"v1/{sample_rate}.json" if params["version"] == "v1" or sample_rate == "40k" else f"v2/{sample_rate}.json"
     config_path = exp_dir / "config.json"
-    if config_path.is_file():
-        training_config = json.loads(config_path.read_text(encoding="utf-8"))
+    stamp = {"sampleRate": sample_rate, "version": params["version"], "ifF0": params["ifF0"]}
+    previous = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else None
+    # A config written for another rate or version must not be reused.
+    if previous is not None and previous.get("adapter", stamp) == stamp:
+        training_config = previous
         if training_config.get("speaker_info"):
             raise HTTPException(400, "This adapter supports single-speaker training only; the experiment config is multi-speaker")
     else:
         training_config = json.loads((ENGINE_DIR / "configs" / config_name).read_text(encoding="utf-8"))
-    training_config["adapter"] = {"sampleRate": sample_rate, "version": params["version"], "ifF0": params["ifF0"]}
+    training_config["adapter"] = stamp
     config_path.write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
     return exp_dir
 
 
 def training_command(params):
     prepare_training(params)
+    gpus = params["gpus"]
+    device = _training_device()
+    if not gpus and device.startswith("cuda"):
+        gpus = device.partition(":")[2] or "0"  # an empty -g hides every GPU from train.py
     command = [
         sys.executable, "train/train.py", "-e", params["expName"], "-sr", params["sampleRate"],
-        "-f0", str(int(params["ifF0"])), "-bs", str(params["batchSize"]), "-g", params["gpus"],
+        "-f0", str(int(params["ifF0"])), "-bs", str(params["batchSize"]), "-g", gpus,
         "-te", str(params["totalEpoch"]), "-se", str(params["saveEveryEpoch"]),
         "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
         "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
@@ -975,6 +1048,8 @@ def training_index(body: dict):
         raise HTTPException(400, "Unsupported version or indexAlgorithm")
     default_feature = ENGINE_DIR / "logs" / exp_name / ("3_feature256" if params["version"] == "v1" else "3_feature768")
     feature_dir = existing_dir(params["featureDir"] or str(default_feature))
+    if params["indexAlgorithm"] == "IndexIVFFlat" and feature_dir != default_feature.resolve():
+        raise HTTPException(400, "IndexIVFFlat always reads the experiment's own feature folder; use IndexFlatL2 for a custom one")
     params = dict(params, featureDir=str(feature_dir))
     log_path = ENGINE_DIR / "logs" / exp_name / "train_index.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1013,7 +1088,6 @@ CURRENT_UVR_MODELS = {
 # (backend/rvc/tools/pymss/resources/model_catalog.json). Every checkpoint
 # size below was pinned from that catalog and verified live against the
 # HuggingFace repository; downloads are byte-checked after transfer.
-PYMSS_WEIGHT_ROOT = ENGINE_DIR / "assets/pymss_weights"
 PYMSS_HF_ROOT = "https://huggingface.co/baicai1145/pymss/resolve/main"
 # modelId -> [(catalog relpath, flat file name expected by tools/pymss_webui,
 #              pinned byte size or None for small yaml configs)]
@@ -1054,6 +1128,14 @@ PYMSS_REQUIRED_FILES = sorted({dest for entries in PYMSS_MODEL_DOWNLOADS.values(
 UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
 
 
+def pymss_root():
+    return (ENGINE_DIR / Path(CONFIG["weightUvr5Root"]).expanduser()).resolve()
+
+
+def rmvpe_path():
+    return (ENGINE_DIR / Path(CONFIG["rmvpeRoot"]).expanduser()).resolve() / "rmvpe.pt"
+
+
 def _pymss_entries(model_ids):
     entries, seen = [], set()
     for model_id in model_ids:
@@ -1061,7 +1143,7 @@ def _pymss_entries(model_ids):
             if dest_name in seen:
                 continue
             seen.add(dest_name)
-            entries.append((f"{PYMSS_HF_ROOT}/{relpath}", PYMSS_WEIGHT_ROOT / dest_name, size))
+            entries.append((f"{PYMSS_HF_ROOT}/{relpath}", pymss_root() / dest_name, size))
     return entries
 
 
@@ -1139,6 +1221,7 @@ def uvr5_separate(body: dict):
         raise HTTPException(400, "aggressiveness must be 0..20")
     from tools import pymss_webui
     _apply_runtime_config(pymss_webui.config)
+    pymss_webui.weight_pymss_root = pymss_root()
     spec = pymss_webui.resolve_model(model_id)
     events = []
     messages = list(pymss_webui.pymss_separate(
@@ -1190,7 +1273,7 @@ def _move_ckpt_output(name):
         raise RuntimeError("Upstream reported success but did not create the model")
     target.parent.mkdir(parents=True, exist_ok=True)
     if source != target:
-        os.replace(source, target)
+        shutil.move(source, target)
     return target
 
 
@@ -1652,11 +1735,15 @@ MODULE_DEPENDENCIES = {
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
     "faiss-index": ["faiss-cpu>=1.13.0,<2"],
-    "pitch-extractors-pack": ["praat-parselmouth>=0.4.5,<1", "torchfcpe>=0.0.4,<0.1"],
-    "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2"],
-    "librosa-soundfile": ["librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16"],
+    # hyper-connections 0.4.3+ needs torch 2.5 and would make pip replace the pinned build.
+    "pitch-extractors-pack": ["praat-parselmouth>=0.4.5,<1", "torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
+    "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2", "scikit-learn>=1.6.0,<2", "matplotlib>=3.8.2,<4"],
+    "librosa-soundfile": [
+        "librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16",
+        "ffmpeg-python>=0.2.0,<1", "PyYAML>=6.0", "tqdm>=4.67.0,<5",
+    ],
     "sounddevice-portaudio": ["sounddevice>=0.5.0,<1"],
-    "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1"],
+    "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
     "directml-runtime": ["torch-directml==0.2.5.dev240914"],
 }
 # Dependencies this runtime cannot fulfil; explicit errors instead of silent
@@ -1740,6 +1827,8 @@ def _stream_download(url, destination, event, max_bytes=2 * 1024**3):
                 output.write(chunk)
             if total == 0:
                 raise RuntimeError(f"Downloaded an empty file: {url}")
+            if length and total != length:
+                raise RuntimeError(f"Download was cut off ({total} of {length} bytes): {url}")
         os.replace(temporary, destination)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -1764,7 +1853,7 @@ def _dependency_files(dependency_id):
             for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")
         ]
     if dependency_id == "rmvpe-weights":
-        return [(f"{HF_ROOT}/rmvpe.pt", ENGINE_DIR / "assets/rmvpe/rmvpe.pt")]
+        return [(f"{HF_ROOT}/rmvpe.pt", rmvpe_path())]
     if dependency_id == "pretrained-v2-f0":
         files = [
             (f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
@@ -1921,7 +2010,7 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
     # Newly installed packages live in site-packages; drop import caches so
     # verification (and later inference) sees them in this long-running server.
     importlib.invalidate_caches()
-    return verify_dependency(dependency_id)
+    return verify_dependency(dependency_id, load=dependency_id not in {"pytorch-core", "cuda-pytorch-wheel"})
 
 
 def download_dependency(dependency_id, force=False, options=None):
@@ -1964,7 +2053,8 @@ def _require_files(paths):
     return [str(path) for path in paths]
 
 
-def verify_dependency(dependency_id):
+def verify_dependency(dependency_id, load=True):
+    """load=False only looks on disk: importing torch here would lock its DLLs against pip."""
     if dependency_id not in DEPENDENCY_IDS:
         raise HTTPException(404, f"Unknown dependency: {dependency_id}")
     checks = {}
@@ -1974,7 +2064,7 @@ def verify_dependency(dependency_id):
         for name in ("config.json", "preprocessor_config.json"):
             json.loads((root / name).read_text(encoding="utf-8"))
     elif dependency_id == "rmvpe-weights":
-        checks["files"] = _require_files([ENGINE_DIR / "assets/rmvpe/rmvpe.pt"])
+        checks["files"] = _require_files([rmvpe_path()])
     elif dependency_id == "pretrained-v2-f0":
         checks["files"] = _require_files([
             ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
@@ -1990,17 +2080,23 @@ def verify_dependency(dependency_id):
         checks["executable"] = sys.executable
         checks["version"] = platform.python_version()
     elif dependency_id == "uvr5-weights-pack":
-        checks["files"] = _require_files([PYMSS_WEIGHT_ROOT / name for name in PYMSS_REQUIRED_FILES])
+        checks["files"] = _require_files([pymss_root() / name for name in PYMSS_REQUIRED_FILES])
     else:
         modules = {
             "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],
             "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
-            "training-toolkit": ["tensorboard", "scipy"], "cuda-pytorch-wheel": ["torch"],
+            "training-toolkit": ["tensorboard", "scipy", "sklearn", "matplotlib"], "cuda-pytorch-wheel": ["torch"],
             "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
-            "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av"],
+            "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av", "ffmpeg", "yaml", "tqdm"],
             "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
         }[dependency_id]
         for name in modules:
+            if not load:
+                if importlib.util.find_spec(name) is None:
+                    raise ImportError(f"No module named '{name}'")
+                distribution = {"torch": "torch", "torchaudio": "torchaudio"}.get(name)
+                checks[name] = importlib.metadata.version(distribution) if distribution else "installed"
+                continue
             module = importlib.import_module(name)
             checks[name] = str(getattr(module, "__version__", "import OK"))
         if dependency_id == "cuda-pytorch-wheel":
@@ -2017,9 +2113,13 @@ def verify_dependency(dependency_id):
                     "CUDA build installed, but this server still holds the previous PyTorch in memory; "
                     "restart the app to activate GPU acceleration"
                 )
-        if dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
+        if not load and dependency_id == "rocm-pytorch-wheel" and "+rocm" not in importlib.metadata.version("torch"):
             raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
-        if dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():
+        if not load and dependency_id == "apple-mps-runtime" and platform.system() != "Darwin":
+            raise RuntimeError("PyTorch MPS is not available")
+        if load and dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
+            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
+        if load and dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():
             raise RuntimeError("PyTorch MPS is not available")
     return {"dependencyId": dependency_id, "verified": True, "checks": checks, "restartRequired": False}
 
@@ -2048,7 +2148,7 @@ def dependency_action(action, dependency_id, body):
         # Module install accepts the user-controlled install options
         # (localWheelPaths/indexUrl); every other non-download action still
         # requires a strictly empty body.
-        if not (is_module and action == "install"):
+        if not (is_module and action in {"install", "repair"}):
             parse_body({}, body)
         if action == "verify":
             try:
@@ -2097,9 +2197,15 @@ def dependency_action(action, dependency_id, body):
 def dependency_status():
     """Real per-dependency state from the local backend, never catalog guesses."""
     statuses = {}
+    with DOWNLOADS_LOCK:
+        active = set(DOWNLOADS)
     for dependency_id in sorted(DEPENDENCY_IDS):
+        if dependency_id in active:
+            statuses[dependency_id] = {"verified": False, "active": True, "detectedVersion": "In progress", "detail": ""}
+            continue
         try:
-            result = verify_dependency(dependency_id)
+            # ROCm/MPS are properties of the loaded torch build, not of files on disk.
+            result = verify_dependency(dependency_id, load=os.name != "nt" and dependency_id in {"rocm-pytorch-wheel", "apple-mps-runtime"})
             values = [str(value) for value in result["checks"].values() if isinstance(value, str)]
             statuses[dependency_id] = {
                 "verified": True,

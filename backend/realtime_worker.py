@@ -42,9 +42,9 @@ class StatusWriter:
 
 
 def read_request(argv):
-    if len(argv) != 3 or not argv[2].endswith(".json"):
+    if len(argv) != 2 or not argv[1].endswith(".json"):
         raise ValueError("usage: realtime_worker.py <request.json>")
-    with open(argv[2], encoding="utf-8") as handle:
+    with open(argv[1], encoding="utf-8") as handle:
         return json.load(handle)
 
 
@@ -108,9 +108,13 @@ class RealtimeSession:
         # to the first matching index (same rule as realtime_gui.set_devices).
         devices = sd.query_devices()
 
+        # Windows lists one device name under several host APIs.
+        host_apis = [entry["name"] for entry in sd.query_hostapis()]
+
         def find_index(name, channel_key):
             for entry in devices:
-                if entry["name"] == name and entry[channel_key] > 0:
+                if (entry["name"] == name and entry[channel_key] > 0
+                        and host_apis[entry["hostapi"]] == request["hostApi"]):
                     return entry["index"]
             raise ValueError(f"Audio device not found: {name}")
 
