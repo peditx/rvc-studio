@@ -33,6 +33,7 @@ import {
   SliderParameter,
   ToggleParameter,
 } from '../shared/AudioControls';
+import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {useI18n} from '../../i18n/translations';
 import {
   RVC_VERSIONS_FA,
@@ -93,6 +94,12 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   );
   const [customFeatureDir, setCustomFeatureDir] = useState('');
   const [indices, setIndices] = useState<IndexFileEntry[]>([]);
+
+  const task = useTask(`train:${expName}`);
+
+  useEffect(() => {
+    if (task?.state === 'succeeded') void handleScanIndices(false);
+  }, [task?.state]);
 
   useEffect(() => {
     const f0Key = ifF0 ? 'f0' : 'noF0';
@@ -166,7 +173,6 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
       indexAlgorithm,
     };
     const res = await rvcBackendBridge.buildFeatureIndex(payload);
-    if (res.accepted) await handleScanIndices(false);
     onBridgeReceipt(res);
   };
 
@@ -287,6 +293,13 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
         })}
       </div>
 
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5">
+        <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100 mb-2">
+          {tr('Job Status & Log', 'وضعیت و گزارش کار')}
+        </h2>
+        <TaskStatus task={task} />
+      </div>
+
       {stage === 'dataset' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           <div className="xl:col-span-7 studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-5">
@@ -383,8 +396,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
 
             <Phase1ReadinessNote
               message={tr(
-                'Dataset slicing and resampling execute in Phase 2 via preprocess_trainset.py.',
-                'برش و نمونه‌برداری دیتاست در فاز ۲ از طریق preprocess_trainset.py اجرا می‌شود.'
+                'Dataset slicing and resampling run in the background; progress appears above.',
+                'برش و نمونه‌برداری دیتاست در پس‌زمینه اجرا می‌شود؛ پیشرفت کار بالا نمایش داده می‌شود.'
               )}
             />
           </div>
@@ -650,44 +663,6 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
 
           <div className="xl:col-span-6 space-y-5">
             <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-zinc-100 dark:border-[#1E1E24]">
-                <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  {tr('Training Telemetry & Loss Monitor', 'پایش لحظه‌ای و نمودار خطای آموزش')}
-                </h2>
-                <span dir="ltr" className="font-mono text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-                  Epoch 0 / {totalEpoch}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-                {['loss_g', 'loss_d', 'loss_fm', 'loss_mel', 'loss_kl'].map((metric) => (
-                  <div
-                    key={metric}
-                    className="p-2.5 rounded-md border border-zinc-200 dark:border-[#222228] bg-zinc-50 dark:bg-[#09090B]"
-                  >
-                    <div dir="ltr" className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 text-start">
-                      {metric}
-                    </div>
-                    <div className="mt-1 font-mono text-sm font-semibold text-zinc-700 dark:text-zinc-200 tabular-nums">
-                      --
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="h-52 rounded-md border border-dashed border-zinc-200 dark:border-[#27272E] bg-zinc-50 dark:bg-[#070709] flex flex-col items-center justify-center text-center px-6">
-                <Activity className="w-6 h-6 text-zinc-400 dark:text-zinc-500 mb-2" />
-                <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                  {tr('No active training telemetry stream', 'جریان آموزش فعالی در حال اجرا نیست')}
-                </p>
-                <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 max-w-sm">
-                  {tr(
-                    'Generator, Discriminator, Mel, and KL divergence curves stream here from TensorBoard logs once Phase 2 training starts.',
-                    'پس از اتصال آموزش در فاز ۲، نمودارهای خطای Generator، Discriminator، Mel و KL از لاگ‌های TensorBoard اینجا نمایش داده می‌شوند.'
-                  )}
-                </p>
-              </div>
-
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="button"

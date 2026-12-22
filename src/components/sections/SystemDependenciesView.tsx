@@ -107,6 +107,9 @@ export function SystemDependenciesView({
     return list.map((dep) => {
       const real = dependencyStatuses[dep.item.id];
       if (!real) return dep;
+      if (real.active) {
+        return {...dep, lifecycleState: 'installing' as const, detectedVersion: real.detectedVersion, errorDetails: undefined};
+      }
       if (real.verified) {
         return {
           ...dep,

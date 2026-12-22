@@ -270,7 +270,8 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                   type="button"
                   key={checkpoint.id}
                   onClick={() => {
-                    setExtractParams((p) => ({...p, checkpointPath: checkpoint.generatorFile}));
+                    const {generatorFile: checkpointPath, sampleRate, version, ifF0} = checkpoint;
+                    setExtractParams((p) => ({...p, checkpointPath, sampleRate, version, ifF0}));
                     setTab('export');
                   }}
                   className="w-full px-5 py-3 flex items-center justify-between gap-4 text-start hover:bg-zinc-50 dark:hover:bg-[#17171C]"

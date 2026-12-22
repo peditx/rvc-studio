@@ -80,7 +80,7 @@ export default function App() {
     if (receipt.actionId === 'system.probe' && receipt.accepted) {
       setProbedProfile(receipt.payloadPreview as SystemProfile);
     }
-    if (receipt.actionId.startsWith('dependency.') && receipt.accepted) {
+    if (receipt.actionId.startsWith('dependency.')) {
       void refreshDependencyStatuses();
     }
     if (!receipt.accepted) {

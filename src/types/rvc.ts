@@ -351,8 +351,16 @@ export interface DependencyCatalogItem {
 
 export interface DependencyStatusEntry {
   verified: boolean;
+  active?: boolean;
   detectedVersion: string;
   detail: string;
+}
+
+export interface TaskInfo {
+  state: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  exitCode: number | null;
+  logPath: string;
+  logTail: string;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;

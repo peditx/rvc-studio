@@ -1,9 +1,10 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {FolderSync, Play, RefreshCw, Sliders, Square, Upload} from 'lucide-react';
+import {FolderSync, Play, RefreshCw, Sliders, Square} from 'lucide-react';
 import {
   AudioOutputFormat,
   BatchConversionParams,
   PitchMethod,
+  ModelInventoryEntry,
   VoiceConversionParams,
 } from '../../types/rvc';
 import {
@@ -23,6 +24,7 @@ import {
   ToggleParameter,
   WaveformSlot,
 } from '../shared/AudioControls';
+import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {AcousticParticleOrb, OrbOperationMode} from '../shared/AcousticParticleOrb';
 import {useI18n} from '../../i18n/translations';
 import {PITCH_METHODS_FA, RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
@@ -50,6 +52,8 @@ export function VoiceConversionView({
   const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [outputPath, setOutputPath] = useState('');
   const [isConverting, setIsConverting] = useState(false);
+  const [models, setModels] = useState<ModelInventoryEntry[]>([]);
+  const batchTask = useTask('inference.batch');
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
 
@@ -116,6 +120,8 @@ export function VoiceConversionView({
 
   const handleRefreshModels = async () => {
     const res = await rvcBackendBridge.refreshModelInventory();
+    const payload = res.payloadPreview as {models?: ModelInventoryEntry[]} | undefined;
+    if (res.accepted) setModels(payload?.models ?? []);
     onBridgeReceipt(res);
   };
 
@@ -214,6 +220,23 @@ export function VoiceConversionView({
           </div>
         }
       />
+
+      {models.length > 0 && (
+        <SelectField
+          id="vc-scanned-model"
+          label={tr('Scanned Models', 'مدل‌های یافت‌شده')}
+          value={mode === 'single' ? single.modelPath : batch.modelPath}
+          options={[
+            {value: '', label: '—'},
+            ...models.map((model) => ({value: model.filePath, label: model.name})),
+          ]}
+          onChange={(v) =>
+            mode === 'single'
+              ? setSingle((s) => ({...s, modelPath: v}))
+              : setBatch((b) => ({...b, modelPath: v}))
+          }
+        />
+      )}
 
       {mode === 'single' ? (
         <div className="space-y-6">
@@ -576,21 +599,9 @@ export function VoiceConversionView({
                 <h3 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   {tr('Batch Processing Queue', 'صف پردازش دسته‌ای')}
                 </h3>
-                <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                  {tr('0 files queued', '۰ فایل در صف')}
-                </span>
               </div>
-              <div className="p-8 text-center space-y-2">
-                <Upload className="w-6 h-6 mx-auto text-zinc-400 dark:text-zinc-500" />
-                <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                  {tr('No batch folder scanned yet', 'هنوز پوشه‌ای اسکن نشده است')}
-                </p>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
-                  {tr(
-                    'Select an input folder and start conversion to process its supported audio tracks.',
-                    'پوشه ورودی را انتخاب کنید تا فایل‌های صوتی پشتیبانی‌شده هنگام شروع تبدیل پردازش شوند.'
-                  )}
-                </p>
+              <div className="p-5">
+                <TaskStatus task={batchTask} />
               </div>
             </div>
           </div>

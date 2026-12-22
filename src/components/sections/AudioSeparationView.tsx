@@ -31,6 +31,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
   });
   const [modelStatus, setModelStatus] = useState<Record<string, Uvr5ModelStatus> | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [filesText, setFilesText] = useState('');
 
   const refreshModelStatus = async () => {
     const res = await rvcBackendBridge.uvr5ModelStatus();
@@ -57,7 +58,8 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
   const selectedStatus = modelStatus?.[params.modelName];
 
   const handleSeparate = async () => {
-    const res = await rvcBackendBridge.runUvr5Separation(params);
+    const inputFiles = filesText.split('\n').map((l) => l.trim()).filter(Boolean);
+    const res = await rvcBackendBridge.runUvr5Separation({...params, inputFiles});
     onBridgeReceipt(res);
   };
 
@@ -117,16 +119,8 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
               id="uvr-file-list"
               dir="ltr"
               rows={4}
-              value={params.inputFiles.join('\n')}
-              onChange={(e) =>
-                setParams((p) => ({
-                  ...p,
-                  inputFiles: e.target.value
-                    .split('\n')
-                    .map((l) => l.trim())
-                    .filter(Boolean),
-                }))
-              }
+              value={filesText}
+              onChange={(e) => setFilesText(e.target.value)}
               placeholder="/path/to/song_mix.wav"
               className="w-full p-3 font-mono text-xs rounded-md bg-white dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 dark:focus:border-zinc-400"
             />
@@ -134,7 +128,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
               type="button"
               onClick={async () => {
                 const path = await pickFile(['wav', 'flac', 'mp3', 'm4a', 'ogg', 'opus', 'aac']);
-                if (path) setParams((p) => ({...p, inputFiles: [...p.inputFiles, path]}));
+                if (path) setFilesText((text) => (text.trim() ? `${text.trimEnd()}\n${path}` : path));
               }}
               className="h-8 px-3 rounded-md border border-zinc-200 dark:border-[#242429] text-xs hover:bg-zinc-50 dark:hover:bg-[#1A1A20]"
             >
