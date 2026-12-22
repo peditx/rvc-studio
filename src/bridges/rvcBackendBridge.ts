@@ -14,6 +14,7 @@ import {
   RealtimeParams,
   RealtimeSessionStatus,
   SystemProfile,
+  TaskInfo,
   TrainingParams,
   Uvr5ModelStatus,
   Uvr5Params,
@@ -33,21 +34,49 @@ export interface BridgeDispatchResult<T = unknown> {
 interface BackendConnection {
   url: string;
   token?: string;
+  status?: string;
+  error?: string;
 }
 
-let connectionPromise: Promise<BackendConnection> | null = null;
+// Not cached: the URL, token and startup error all change when the backend restarts.
+function backendConnection(): Promise<BackendConnection> {
+  return '__TAURI_INTERNALS__' in window
+    ? invoke<BackendConnection>('backend_info')
+    : Promise.resolve({
+        url: import.meta.env.VITE_RVC_API_URL ?? 'http://127.0.0.1:8765',
+        token: import.meta.env.VITE_RVC_API_TOKEN,
+      });
+}
 
-function backendConnection(forceRefresh = false): Promise<BackendConnection> {
-  if (!connectionPromise || forceRefresh) {
-    connectionPromise =
-      '__TAURI_INTERNALS__' in window
-        ? invoke<BackendConnection>('backend_info')
-        : Promise.resolve({
-            url: import.meta.env.VITE_RVC_API_URL ?? 'http://127.0.0.1:8765',
-            token: import.meta.env.VITE_RVC_API_TOKEN,
-          });
+// Waits with a harmless GET, so every real request is sent exactly once.
+async function readyConnection(): Promise<BackendConnection> {
+  let unresponsive = 0;
+  for (;;) {
+    const connection = await backendConnection();
+    if (connection.error) throw new Error(connection.error);
+    if (connection.url && (connection.status === 'stopped' || connection.status === 'error')) {
+      throw new Error(
+        getGlobalLocaleSnapshot() === 'fa'
+          ? 'Backend متوقف شده است؛ فایل logs/backend.log را ببینید.'
+          : 'The backend stopped; see logs/backend.log in the data folder.',
+      );
+    }
+    if (connection.url) {
+      try {
+        const ping = await fetch(`${connection.url}/api/config`, {
+          headers: connection.token ? {'X-RVC-Token': connection.token} : {},
+        });
+        if (ping.status !== 401) return connection;
+      } catch {
+        // not listening yet
+      }
+    }
+    // The first launch downloads Python for minutes ('starting'); do not time that out.
+    if (connection.status !== 'starting' && ++unresponsive > (connection.status ? 480 : 40)) {
+      throw new Error(getGlobalLocaleSnapshot() === 'fa' ? 'Backend آماده نشد.' : 'Backend did not start.');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return connectionPromise;
 }
 
 async function dispatch<T>(
@@ -58,38 +87,21 @@ async function dispatch<T>(
 ): Promise<BridgeDispatchResult<T>> {
   const isFa = getGlobalLocaleSnapshot() === 'fa';
   try {
-    let connection = await backendConnection();
-    // The backend starts in a background thread; the first query can happen
-    // before its URL/token exist. Refresh once if they are empty, and again
-    // after a failed request so a stale cached URL can never wedge the UI.
-    if (!connection?.url) {
-      connection = await backendConnection(true);
-    }
-    let response: Response | null = null;
-    for (let attempt = 0; attempt < 40 && !response; attempt++) {
-      // Backend starts in a background thread; the first read can return an
-      // empty URL/token. Refresh on each failure so a stale cache can never
-      // wedge every button forever.
-      connection = await backendConnection(attempt > 0);
-      try {
-        response = await fetch(`${connection.url}${endpoint}`, {
-          method,
-          headers: {
-            ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
-            ...(connection.token ? {'X-RVC-Token': connection.token} : {}),
-          },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        if (!response.ok && response.status !== 401) break;
-      } catch {
-        response = null;
-      }
-      if (!response || response.status === 401) {
-        response = null;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-    }
-    if (!response) throw new Error(isFa ? '_backend آماده نشد.' : 'Backend did not start.');
+    const connection = await readyConnection();
+    const response = await fetch(`${connection.url}${endpoint}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
+        ...(connection.token ? {'X-RVC-Token': connection.token} : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).catch(() => {
+      throw new Error(
+        isFa
+          ? 'ارتباط با Backend قطع شد؛ ممکن است عملیات هنوز در حال اجرا باشد.'
+          : 'Lost the connection to the backend; the operation may still be running.',
+      );
+    });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       const detail = data?.detail;
@@ -122,6 +134,7 @@ async function dispatch<T>(
 }
 
 export const rvcBackendBridge = {
+  tasks: () => dispatch<{tasks: Record<string, TaskInfo>}>('tasks.list', '/api/tasks', undefined, 'GET'),
   probeSystemEnvironment: () =>
     dispatch<SystemProfile>('system.probe', '/api/system/probe', {}),
   dependencyStatuses: () =>
@@ -204,7 +217,7 @@ export const rvcBackendBridge = {
 };
 
 export async function audioObjectUrl(path: string): Promise<string> {
-  const connection = await backendConnection();
+  const connection = await readyConnection();
   const response = await fetch(`${connection.url}/api/audio?path=${encodeURIComponent(path)}`, {
     headers: connection.token ? {'X-RVC-Token': connection.token} : {},
   });

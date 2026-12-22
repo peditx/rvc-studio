@@ -86,6 +86,10 @@ export function RealtimeView({
 
   useEffect(() => {
     void fetchDevices('', true);
+    // A stream started before this view was reopened keeps running.
+    void rvcBackendBridge.realtimeStatus().then((res) => {
+      if (res.accepted && (res.payloadPreview as RealtimeSessionStatus).running) setStreamArmed(true);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

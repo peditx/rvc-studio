@@ -374,7 +374,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len(entries), 9)  # five checkpoints + four unique configs
         for url, dest, size in entries:
             self.assertTrue(url.startswith(server.PYMSS_HF_ROOT))
-            self.assertEqual(dest.parent, server.PYMSS_WEIGHT_ROOT)
+            self.assertEqual(dest.parent, server.pymss_root())
             if dest.suffix == ".ckpt":
                 self.assertGreater(size, 100 * 1024 * 1024)
         status = server.uvr5_models()
@@ -551,7 +551,7 @@ class AdapterTests(unittest.TestCase):
     def test_dependency_status_endpoint_reports_real_state(self):
         # /api/dependencies/status must return one honest entry per catalog
         # id: verified rows carry a detected version, failures carry detail.
-        def fake_verify(dependency_id):
+        def fake_verify(dependency_id, load=True):
             if dependency_id == "pytorch-core":
                 return {"checks": {"torch": "2.4.1+cu124"}}
             raise RuntimeError("ModuleNotFoundError: no module named 'faiss'")
@@ -656,6 +656,124 @@ class AdapterTests(unittest.TestCase):
              mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cpu"):
             with self.assertRaises(RuntimeError):
                 server.verify_dependency("cuda-pytorch-wheel")
+
+class SyncRegressionTests(unittest.TestCase):
+    def test_server_errors_keep_cors_headers(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("needs real fastapi and httpx")
+        with mock.patch.object(server, "model_inventory", side_effect=RuntimeError("boom")):
+            response = TestClient(server.app, raise_server_exceptions=False).get(
+                "/api/models/inventory", headers={"Origin": "http://tauri.localhost"})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://tauri.localhost")
+        self.assertIn("boom", response.json()["detail"])
+
+    def test_engine_scripts_can_import_engine_packages(self):
+        with mock.patch.object(server.subprocess, "Popen") as popen:
+            server._popen(["python"], None)
+        environment = popen.call_args.kwargs["env"]
+        self.assertEqual(environment["PYTHONPATH"].split(os.pathsep)[0], str(server.ENGINE_DIR))
+
+    def test_engine_script_beside_a_same_named_module_imports_the_package(self):
+        # The engine has train/train.py inside the `train` package.
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "train"
+            package.mkdir()
+            (package / "utils.py").write_text("", encoding="utf-8")
+            (package / "train.py").write_text("raise RuntimeError('shadowed')", encoding="utf-8")
+            (package / "preprocess.py").write_text("from train import utils", encoding="utf-8")
+            log = Path(folder) / "out.log"
+            with mock.patch.object(server, "ENGINE_DIR", Path(folder)), log.open("wb") as handle:
+                code = server._popen([sys.executable, "train/preprocess.py"], handle).wait(30)
+            self.assertEqual(code, 0, log.read_text(errors="replace"))
+
+    def test_realtime_worker_accepts_the_argv_the_server_sends(self):
+        import realtime_worker
+        with tempfile.TemporaryDirectory() as folder:
+            request = Path(folder) / "request.json"
+            request.write_text('{"a": 1}', encoding="utf-8")
+            self.assertEqual(realtime_worker.read_request(["realtime_worker.py", str(request)]), {"a": 1})
+
+    def test_finished_task_stays_visible_with_outcome(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "task.log"
+            with mock.patch.object(server, "ENGINE_DIR", Path(folder)):
+                server.launch_task("test:outcome", [[sys.executable, "-c", "print('hello'); raise SystemExit(3)"]], log)
+                thread = server.TASKS.get("test:outcome", {}).get("thread")
+                if thread:
+                    thread.join(30)
+            result = server.task_list()["payload"]["tasks"]["test:outcome"]
+        self.assertEqual((result["state"], result["exitCode"]), ("failed", 3))
+        self.assertIn("hello", result["logTail"])
+
+    def test_retry_is_not_judged_or_garbled_by_the_engine_log(self):
+        # Engine scripts append to preprocess.log themselves while the server captures their output.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "preprocess.log"
+            write = f"f = open({str(log)!r}, 'a'); print('own line', file=f, flush=True); print('console line')"
+            with mock.patch.object(server, "ENGINE_DIR", Path(folder)):
+                for script in (write + "; print('Traceback (most recent call last)')", write):
+                    server.launch_task("train:retry", [[sys.executable, "-c", script]], log)
+                    thread = server.TASKS.get("train:retry", {}).get("thread")
+                    if thread:
+                        thread.join(30)
+            result = server.task_list()["payload"]["tasks"]["train:retry"]
+            self.assertEqual(result["state"], "succeeded")
+            self.assertIn("console line", result["logTail"])
+            self.assertNotIn("Traceback", Path(result["logPath"]).read_text())
+            self.assertEqual(log.read_text().split("\n")[:-1], ["own line", "own line"])
+
+    def test_repair_accepts_install_options(self):
+        with mock.patch.object(server, "PRODUCTION", True), \
+                mock.patch.object(server, "download_dependency", return_value={}) as download:
+            server.dependency_action("repair", "faiss-index", {"indexUrl": "https://mirror.example.com/simple"})
+        self.assertEqual(download.call_args.args[2]["indexUrl"], "https://mirror.example.com/simple")
+
+    def test_running_dependency_operation_is_reported_active(self):
+        server.DOWNLOADS["faiss-index"] = threading.Event()
+        try:
+            status = server.dependency_status()["payload"]["faiss-index"]
+        finally:
+            server.DOWNLOADS.pop("faiss-index")
+        self.assertTrue(status["active"])
+
+    def test_plain_torch_is_not_reported_as_rocm_or_mps(self):
+        with mock.patch.object(server.importlib.util, "find_spec", return_value=object()), \
+                mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cpu"), \
+                mock.patch.object(server.platform, "system", return_value="Windows"):
+            for dependency_id in ("rocm-pytorch-wheel", "apple-mps-runtime"):
+                with self.subTest(dependency_id), self.assertRaises(RuntimeError):
+                    server.verify_dependency(dependency_id, load=False)
+
+    def test_missing_auto_matched_index_turns_retrieval_off(self):
+        cli = types.ModuleType("infer.cli")
+        cli.load_model_metadata = lambda path: (1, [])
+        cli.select_speaker = lambda count, speakers, requested: 0
+        cli.resolve_index = mock.Mock(side_effect=FileNotFoundError("no index"))
+        with mock.patch.dict(sys.modules, {"infer": types.ModuleType("infer"), "infer.cli": cli}), \
+                mock.patch.object(server, "existing_file", return_value=Path("model.pth")), \
+                mock.patch.object(server, "_configure_vc", return_value=mock.Mock()):
+            params = {"modelPath": "model.pth", "speakerId": 0, "indexRate": 0.75,
+                      "autoMatchIndex": True, "indexPath": ""}
+            self.assertEqual(server._prepare_vc(params)[2], "")
+            with self.assertRaises(FileNotFoundError):
+                server._prepare_vc(dict(params, indexPath="typed.index"))
+
+    def test_picked_index_wins_over_auto_match(self):
+        cli = types.ModuleType("infer.cli")
+        cli.load_model_metadata = lambda path: (1, [])
+        cli.select_speaker = lambda count, speakers, requested: 0
+        cli.resolve_index = mock.Mock(return_value="picked.index")
+        vc = mock.Mock()
+        with mock.patch.dict(sys.modules, {"infer": types.ModuleType("infer"), "infer.cli": cli}), \
+                mock.patch.object(server, "existing_file", return_value=Path("model.pth")), \
+                mock.patch.object(server, "_configure_vc", return_value=vc):
+            server._prepare_vc({"modelPath": "model.pth", "speakerId": 0, "indexRate": 0.5,
+                                "autoMatchIndex": True, "indexPath": "picked.index"})
+        self.assertEqual(cli.resolve_index.call_args.args[0], "picked.index")
+
 
 if __name__ == "__main__":
     unittest.main()

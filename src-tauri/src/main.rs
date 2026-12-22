@@ -27,6 +27,7 @@ struct BackendInfo {
     url: String,
     token: String,
     status: String,
+    error: String,
 }
 
 #[derive(Default)]
@@ -42,6 +43,7 @@ impl Default for BackendInfo {
             url: String::new(),
             token: String::new(),
             status: "stopped".into(),
+            error: String::new(),
         }
     }
 }
@@ -64,47 +66,69 @@ fn backend_info(state: State<'_, Mutex<BackendState>>) -> Result<BackendInfo, St
     Ok(state.info.clone())
 }
 
+// async: a sync command would run on the main thread and freeze the window.
 #[tauri::command]
-fn restart_backend(
-    app: AppHandle,
-    state: State<'_, Mutex<BackendState>>,
-) -> Result<BackendInfo, String> {
-    let mut state = state
-        .lock()
-        .map_err(|_| "Backend state lock is poisoned".to_string())?;
-    if state.busy {
-        return Err("Backend startup is already in progress; try again in a moment".to_string());
-    }
-    stop_backend(&mut state)?;
-    start_backend(&app, &mut state)?;
-    Ok(state.info.clone())
+async fn restart_backend(app: AppHandle) -> Result<BackendInfo, String> {
+    // The bootstrap uses blocking HTTP, which must not run on the async runtime.
+    tauri::async_runtime::spawn_blocking(move || start_backend(&app))
+        .await
+        .map_err(|error| format!("Backend restart failed: {error}"))?
 }
 
-fn start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
-    state.busy = true;
-    let result = try_start_backend(app, state);
+/// Stops any running backend and starts a new one. The state lock is never held
+/// across the slow bootstrap, so `backend_info` keeps answering.
+fn start_backend(app: &AppHandle) -> Result<BackendInfo, String> {
+    let state = app.state::<Mutex<BackendState>>();
+    let lock = || {
+        state
+            .lock()
+            .map_err(|_| "Backend state lock is poisoned".to_string())
+    };
+    {
+        let mut state = lock()?;
+        if state.busy {
+            return Err("Backend startup is already in progress; try again in a moment".to_string());
+        }
+        stop_backend(&mut state)?;
+        state.busy = true;
+        state.info = BackendInfo {
+            status: "starting".into(),
+            ..BackendInfo::default()
+        };
+    }
+    let result = try_start_backend(app);
+    let mut state = lock()?;
     state.busy = false;
     match result {
-        Ok(()) => Ok(()),
+        Ok((child, info)) => {
+            state.child = Some(child);
+            state.info = info;
+            Ok(state.info.clone())
+        }
         Err(error) => {
             state.info.status = "stopped".into();
+            state.info.error = error.clone();
             Err(error)
         }
     }
 }
 
-fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), String> {
+fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
     let data_dir = resolve_data_dir(app)?;
     fs::create_dir_all(&data_dir)
         .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
 
     let port = free_port()?;
     let token = api_token()?;
-    state.info = BackendInfo {
+    let info = BackendInfo {
         url: format!("http://127.0.0.1:{port}"),
         token,
-        status: "starting".into(),
+        status: "running".into(),
+        error: String::new(),
     };
+    let log_dir = data_dir.join("logs");
+    fs::create_dir_all(&log_dir)
+        .map_err(|error| format!("Could not create {}: {error}", log_dir.display()))?;
 
     let (backend_dir, python_candidates) = if cfg!(debug_assertions) {
         let project_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -151,16 +175,21 @@ fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), St
     let mut errors = Vec::new();
     for (program, args) in python_candidates {
         let mut command = Command::new(&program);
+        let log = fs::File::create(log_dir.join("backend.log"))
+            .map_err(|error| format!("Could not create backend.log: {error}"))?;
+        let log_clone = log
+            .try_clone()
+            .map_err(|error| format!("Could not open backend.log: {error}"))?;
         command
             .args(args)
             .arg(&server)
             .current_dir(&backend_dir)
-            .env("RVC_API_TOKEN", &state.info.token)
+            .env("RVC_API_TOKEN", &info.token)
             .env("RVC_API_PORT", port.to_string())
             .env("RVC_DATA_DIR", &data_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(log)
+            .stderr(log_clone);
 
         #[cfg(unix)]
         command.process_group(0);
@@ -168,11 +197,7 @@ fn try_start_backend(app: &AppHandle, state: &mut BackendState) -> Result<(), St
         command.creation_flags(CREATE_NO_WINDOW);
 
         match command.spawn() {
-            Ok(child) => {
-                state.child = Some(child);
-                state.info.status = "running".into();
-                return Ok(());
-            }
+            Ok(child) => return Ok((child, info)),
             Err(error) => errors.push(format!("{}: {error}", program.display())),
         }
     }
@@ -361,6 +386,7 @@ fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
     let mut resp = client
         .get(download_url)
         .send()
+        .and_then(|response| response.error_for_status())
         .map_err(|error| format!("Failed to download Python runtime: {error}"))?;
 
     let mut file = fs::File::create(&archive_path)
@@ -369,7 +395,7 @@ fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Failed to write archive: {error}"))?;
     drop(file);
 
-    let status = Command::new("tar")
+    let status = quiet_command("tar")
         .arg("-xzf")
         .arg(&archive_path)
         .arg("-C")
@@ -395,8 +421,17 @@ fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(python_exe)
 }
 
+/// A helper process that does not flash a console window on Windows.
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn run_quiet(python: &Path, args: &[&str]) -> Result<bool, String> {
-    let status = Command::new(python)
+    let status = quiet_command(python)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -426,7 +461,7 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path) -> Result<(), St
             requirements.display()
         ));
     }
-    let mut command = Command::new(python);
+    let mut command = quiet_command(python);
     command
         .args([
             "-I",
@@ -533,9 +568,8 @@ fn main() {
             // minutes; keep it off the main thread so the window stays responsive.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let state = handle.state::<Mutex<BackendState>>();
-                let Ok(mut guard) = state.lock() else { return };
-                let _ = start_backend(&handle, &mut guard);
+                // A failure is kept in BackendInfo.error and shown by the UI.
+                let _ = start_backend(&handle);
             });
             Ok(())
         })

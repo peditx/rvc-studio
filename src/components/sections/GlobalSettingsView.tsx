@@ -320,18 +320,6 @@ export function GlobalSettingsView({
             />
 
             <PathInputField
-              id="cfg-hubert"
-              label={tr('HuBERT Base Checkpoint', 'فایل پایه HuBERT')}
-              value={config.hubertPath}
-              placeholder="assets/hubert_base/pytorch_model.bin"
-              onChange={(v) => setConfig((c) => ({...c, hubertPath: v}))}
-              onBrowseRequest={async () => {
-                const path = await pickFile(['bin', 'pt', 'pth']);
-                if (path) setConfig((c) => ({...c, hubertPath: path}));
-              }}
-            />
-
-            <PathInputField
               id="cfg-ffmpeg"
               label={tr('FFmpeg Executable Path', 'مسیر فایل اجرایی FFmpeg')}
               value={config.ffmpegBinaryPath}
