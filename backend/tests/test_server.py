@@ -1064,6 +1064,36 @@ class SyncRegressionTests(unittest.TestCase):
                             for line in captured.output))
 
 
+    def test_model_download_from_hf_repo_recognises_folder_model(self):
+        import zipfile as zip_module
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "weights"))
+
+            def fake_download(url, destination, event, **kwargs):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"model-bytes")
+
+            with mock.patch.object(server, "_hf_repo_files",
+                                   return_value=["voice.pth", "added_voice.index", "README.md"]), \
+                 mock.patch.object(server, "_stream_download", side_effect=fake_download), \
+                 mock.patch.object(server, "model_inventory", return_value={"models": []}):
+                result = server.download_voice_model({"source": "owner/voice-model", "name": "my-voice"})
+            self.assertEqual(len(result["downloaded"]), 2)
+            self.assertTrue((root / "weights/my-voice/voice.pth").is_file())
+            self.assertTrue((root / "weights/my-voice/added_voice.index").is_file())
+
+            archive = root / "pack.zip"
+            with zip_module.ZipFile(archive, "w") as bundle:
+                bundle.writestr("inner/voice.pth", b"pth")
+                bundle.writestr("../evil.pth", b"evil")
+            with self.assertRaises(RuntimeError):
+                server._extract_model_zip(archive, root / "out")
+            with self.assertRaises(server.HTTPException):
+                server.download_voice_model({"source": "https://example.com/model.txt", "name": "x"})
+            with self.assertRaises(server.HTTPException):
+                server._hf_repo_files("not-a-repo")
+
 
 if __name__ == "__main__":
     unittest.main()

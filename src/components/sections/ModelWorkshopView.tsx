@@ -39,6 +39,9 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
   const {tr} = useI18n();
   const [tab, setTab] = useState<WorkshopTab>('models');
   const [inspectPath, setInspectPath] = useState('');
+  const [downloadSource, setDownloadSource] = useState('');
+  const [downloadName, setDownloadName] = useState('');
+  const [downloading, setDownloading] = useState(false);
   const [inspectInfo, setInspectInfo] = useState('');
   const [models, setModels] = useState<ModelInventoryEntry[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
@@ -81,6 +84,19 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
       setCheckpoints(payload.checkpoints ?? []);
     }
     if (notify) onBridgeReceipt(res);
+  };
+
+
+  const handleDownloadModel = async () => {
+    if (!downloadSource.trim() || !downloadName.trim() || downloading) return;
+    setDownloading(true);
+    try {
+      const res = await rvcBackendBridge.downloadVoiceModel(downloadSource.trim(), downloadName.trim());
+      onBridgeReceipt(res);
+      if (res.accepted) await handleScan(false);
+    } finally {
+      setDownloading(false);
+    }
   };
 
   useEffect(() => {
@@ -142,6 +158,50 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
 
       {tab === 'models' && (
         <div className="space-y-5">
+          <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                {tr('Download a voice model', 'دانلود مدل صدا')}
+              </h2>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  'Paste a direct .pth/.index/.zip link or a Hugging Face repository id (owner/name). The model downloads (resumable) into its own folder in the model root and is recognised automatically.',
+                  'لینک مستقیم فایل .pth یا .index یا .zip، یا شناسه‌ی ریپوی Hugging Face به شکل owner/name را وارد کنید. مدل به‌صورت ادامه‌پذیر در پوشه‌ی خودش داخل مسیر مدل‌ها دانلود و خودکار شناسایی می‌شود.'
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex-1 min-w-64 space-y-1">
+                <span className="text-[11px] font-medium">{tr('Link or Hugging Face repo', 'لینک یا ریپوی Hugging Face')}</span>
+                <input
+                  dir="ltr"
+                  value={downloadSource}
+                  onChange={(e) => setDownloadSource(e.target.value)}
+                  placeholder="owner/voice-model"
+                  className="w-full h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] bg-transparent text-xs font-mono"
+                />
+              </label>
+              <label className="w-48 space-y-1">
+                <span className="text-[11px] font-medium">{tr('Model folder name', 'نام پوشه‌ی مدل')}</span>
+                <input
+                  dir="ltr"
+                  value={downloadName}
+                  onChange={(e) => setDownloadName(e.target.value)}
+                  placeholder="my-voice"
+                  className="w-full h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] bg-transparent text-xs font-mono"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={downloading || !downloadSource.trim() || !downloadName.trim()}
+                onClick={() => void handleDownloadModel()}
+                className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-40"
+              >
+                {downloading ? tr('Downloading…', 'در حال دانلود…') : tr('Download model', 'دانلود مدل')}
+              </button>
+            </div>
+          </div>
+
           <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] overflow-hidden">
             <div className="px-5 py-3.5 border-b border-zinc-100 dark:border-[#1E1E24] flex items-center justify-between">
               <div>

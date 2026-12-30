@@ -1889,6 +1889,116 @@ def models_inventory():
     return envelope("models.scan", "Model, checkpoint and index files scanned", model_inventory())
 
 
+MODEL_DOWNLOAD_EXTENSIONS = {".pth", ".index", ".zip"}
+
+
+def _hf_repo_files(repo_id):
+    """List downloadable model files in a Hugging Face model repository."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo_id or ""):
+        raise HTTPException(400, "Invalid Hugging Face repository id; use owner/name")
+    url = f"https://huggingface.co/api/models/{repo_id}"
+    request = urllib.request.Request(url, headers={"User-Agent": "PeDitX-RVC-Studio/0.1.14"})
+    try:
+        with DOWNLOAD_OPENER.open(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        raise _download_error(url, error) from error
+    files = []
+    for sibling in data.get("siblings", []):
+        name = sibling.get("rfilename", "")
+        if Path(name).suffix.lower() in MODEL_DOWNLOAD_EXTENSIONS:
+            files.append(name)
+    if not files:
+        raise HTTPException(404, f"No .pth, .index or .zip model files in Hugging Face repo {repo_id}")
+    return files
+
+
+def _extract_model_zip(archive, destination_dir):
+    """Extract a downloaded model zip, refusing traversal and huge packs."""
+    extracted = []
+    with zipfile.ZipFile(archive) as bundle:
+        members = [m for m in bundle.infolist() if not m.is_dir()]
+        if sum(m.file_size for m in members) > 4 * 1024**3:
+            raise RuntimeError("Model archive exceeds the extraction safety limit")
+        for member in members:
+            name = _safe_archive_name(member.filename)
+            if Path(name).suffix.lower() not in {".pth", ".index"}:
+                continue
+            target = destination_dir.joinpath(*PurePosixPath(name).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(member) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output, 1024 * 1024)
+            extracted.append(str(target))
+    if not extracted:
+        raise RuntimeError("Model archive contains no .pth or .index files")
+    return extracted
+
+
+def download_voice_model(body):
+    """Download a voice model from a direct link or a Hugging Face repo.
+
+    Files land in a folder named by the user inside the configured model
+    root (weightRoot), downloads resume through _stream_download, zips are
+    extracted in place, and the refreshed inventory is returned so the new
+    folder model (with its .index) is recognised immediately.
+    """
+    params = parse_body({"source": str, "name": str}, body)
+    source = params["source"].strip()
+    name = valid_name(params["name"].strip(), "model name")
+    if not source:
+        raise HTTPException(400, "Give a direct download link or a Hugging Face repository id (owner/name)")
+    destination_dir = Path(CONFIG["weightRoot"]).expanduser().resolve() / name
+    operation_id = f"model-download:{name}"
+    with DOWNLOADS_LOCK:
+        if DOWNLOADS:
+            active = next(iter(DOWNLOADS))
+            raise HTTPException(409, f"{active} is already downloading/installing; operations run one at a time, wait for it to finish or cancel it first.")
+        event = threading.Event()
+        DOWNLOADS[operation_id] = event
+    downloaded, extracted = [], []
+    try:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        if source.startswith("https://"):
+            filename = Path(urllib.parse.urlparse(source).path).name
+            if Path(filename).suffix.lower() not in MODEL_DOWNLOAD_EXTENSIONS:
+                raise HTTPException(400, "Direct link must point to a .pth, .index or .zip file")
+            target = destination_dir / filename
+            if not _file_looks_complete(target):
+                _stream_download(source, target, event)
+            downloaded.append(str(target))
+            if target.suffix.lower() == ".zip":
+                extracted = _extract_model_zip(target, destination_dir)
+        else:
+            for relative in _hf_repo_files(source):
+                target = destination_dir.joinpath(*PurePosixPath(_safe_archive_name(relative)).parts)
+                if not _file_looks_complete(target):
+                    url = f"https://huggingface.co/{source}/resolve/main/{urllib.parse.quote(relative)}"
+                    _stream_download(url, target, event)
+                downloaded.append(str(target))
+                if target.suffix.lower() == ".zip":
+                    extracted += _extract_model_zip(target, destination_dir)
+        inventory = model_inventory()
+        recognised = [m for m in inventory["models"] if Path(m["filePath"]).parent == destination_dir
+                      or destination_dir in Path(m["filePath"]).parents]
+        LOGGER.info("Voice model downloaded: %s from %s (%d files, %d recognised)",
+                    name, source, len(downloaded), len(recognised))
+        return {"name": name, "destinationDir": str(destination_dir),
+                "downloaded": downloaded, "extracted": extracted,
+                "models": recognised, "inventory": inventory}
+    except Exception as error:
+        LOGGER.error("Voice model download failed: %s from %s: %s: %s",
+                     name, source, type(error).__name__, error)
+        raise
+    finally:
+        with DOWNLOADS_LOCK:
+            DOWNLOADS.pop(operation_id, None)
+
+
+@app.post("/api/models/download")
+def models_download(body: dict):
+    return envelope("models.download", "Voice model downloaded and recognised", download_voice_model(body))
+
+
 def _command_version(binary):
     executable = shutil.which(binary)
     if not executable:

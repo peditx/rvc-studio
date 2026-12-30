@@ -156,6 +156,8 @@ export const rvcBackendBridge = {
     dispatch(`dependency.cancel:${dependencyId}`, `/api/dependencies/${dependencyId}/cancel`, {}),
 
   refreshModelInventory: () => dispatch('models.scan', '/api/models/inventory', undefined, 'GET'),
+  downloadVoiceModel: (source: string, name: string) =>
+    dispatch('models.download', '/api/models/download', {source, name}),
   runSingleVoiceConversion: (params: VoiceConversionParams) =>
     dispatch('inference.single', '/api/inference/convert', params),
   runBatchVoiceConversion: (params: BatchConversionParams) =>

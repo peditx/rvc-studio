@@ -136,7 +136,7 @@ npm run lint
 # بیلد تولید
 npm run build
 
-# تست‌های بک‌اند (۴۹ تست)
+# تست‌های بک‌اند (۵۰ تست)
 cd backend && python3 -m unittest discover -s tests -v
 
 # قالب‌بندی Rust
