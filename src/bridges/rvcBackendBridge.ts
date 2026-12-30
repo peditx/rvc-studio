@@ -105,7 +105,9 @@ async function dispatch<T>(
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       const detail = data?.detail;
-      throw new Error(typeof detail === 'string' ? detail : `Backend HTTP ${response.status}`);
+      throw new Error(
+        typeof detail === 'string' ? `HTTP ${response.status}: ${detail}` : `Backend HTTP ${response.status}`,
+      );
     }
     return {
       accepted: data?.accepted ?? true,

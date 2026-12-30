@@ -1033,6 +1033,37 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertIn("voice conversion", caught.exception.detail)
 
 
+    def test_errors_are_logged_with_operation_and_cause(self):
+        # The user must have a backend.log worth sending: gate blocks,
+        # download failures and HTTP error details are all recorded.
+        def fake_verify(dependency_id, load=True):
+            raise ImportError("No module named 'torch'")
+
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify):
+            with self.assertLogs(server.LOGGER, level="WARNING") as captured:
+                with self.assertRaises(server.HTTPException):
+                    server.require_dependencies("model inspection", ["pytorch-core"])
+        self.assertTrue(any("model inspection" in line and "torch" in line for line in captured.output))
+
+        with self.assertLogs(server.LOGGER, level="ERROR") as captured:
+            error = server._download_error(
+                "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt",
+                ConnectionError("cut off"),
+            )
+        self.assertIn("huggingface.co", str(error))
+        self.assertTrue(any("rmvpe.pt" in line and "huggingface.co" in line for line in captured.output))
+
+        import asyncio
+        request = types.SimpleNamespace(
+            method="POST", url=types.SimpleNamespace(path="/api/models/inspect"))
+        with self.assertLogs(server.LOGGER, level="WARNING") as captured:
+            response = asyncio.run(server.http_exception_handler(
+                request, server.HTTPException(409, "missing pytorch-core")))
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(any("/api/models/inspect" in line and "pytorch-core" in line
+                            for line in captured.output))
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 import platform
 import re
@@ -17,7 +18,6 @@ import sys
 import tarfile
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,6 +41,18 @@ API_TOKEN = os.getenv("RVC_API_TOKEN", "")
 AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma"}
 OUTPUT_FORMATS = {"wav", "flac", "mp3", "m4a"}
 SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
+
+# The desktop shell redirects stderr to logs/backend.log in the data
+# folder. Everything a user might need to send for diagnosis — failed
+# operations with their cause, not just uvicorn access lines — goes
+# through this logger so it lands in that file.
+LOGGER = logging.getLogger("rvc-studio")
+if not LOGGER.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    LOGGER.addHandler(_handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
 
 
 def _copy_newer(source, destination):
@@ -258,6 +270,7 @@ app = FastAPI(title="PeDitX RVC Local Adapter", docs_url=None, redoc_url=None, o
 @app.middleware("http")
 async def authenticate(request: Request, call_next):
     if request.method != "OPTIONS" and not is_authorized(request.headers):
+        LOGGER.warning("Rejected unauthenticated %s %s", request.method, request.url.path)
         return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
     try:
         return await call_next(request)
@@ -265,8 +278,17 @@ async def authenticate(request: Request, call_next):
         # Handled here, inside CORS: a 500 without CORS headers is unreadable by the webview.
         while getattr(error, "exceptions", None):
             error = error.exceptions[0]
-        traceback.print_exc()
+        LOGGER.exception("Unhandled error during %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, error: HTTPException):
+    # Without this, a 409/404 left only an access-log line and the actual
+    # reason was lost; the user had no log to send.
+    log = LOGGER.error if error.status_code >= 500 else LOGGER.warning
+    log("HTTP %s %s %s: %s", error.status_code, request.method, request.url.path, error.detail)
+    return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
 
 
 # Added last so it is the outermost layer: 401 and 500 responses carry CORS headers too.
@@ -872,11 +894,12 @@ def require_dependencies(stage, dependency_ids):
             name = DEPENDENCY_DISPLAY_NAMES.get(dependency_id, dependency_id)
             missing.append(f"'{name}' ({dependency_id}): {error}")
     if missing:
-        raise HTTPException(
-            409,
+        detail = (
             f"Cannot start {stage}: missing dependencies — " + "; ".join(missing)
-            + ". Install them from System & Dependencies, then try again.",
+            + ". Install them from System & Dependencies, then try again."
         )
+        LOGGER.warning("Dependency gate blocked %s: %s", stage, detail)
+        raise HTTPException(409, detail)
 
 
 def preprocess_command(params):
@@ -1824,9 +1847,18 @@ def model_inventory():
         matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
         if matches:
             model["associatedIndexPath"] = matches[0]["filePath"]
+    pretrained = pretrained_inventory()
+    LOGGER.info(
+        "Model scan: %d models, %d checkpoints, %d indices, %d errors, "
+        "pretrained %d/%d recognised (weight root %s)",
+        len(models), len(checkpoints), len(indices), len(errors),
+        pretrained["presentCount"], pretrained["totalCount"], weight_root,
+    )
+    for entry in errors:
+        LOGGER.warning("Model scan could not read %s: %s", entry["filePath"], entry["error"])
     return {
         "models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors,
-        "pretrained": pretrained_inventory(),
+        "pretrained": pretrained,
     }
 
 
@@ -2118,6 +2150,7 @@ def _download_error(url, error):
         reason = str(error.reason)
     else:
         reason = f"{type(error).__name__}: {error}"
+    LOGGER.error("Download failed: %s from %s (%s): %s", name, host, url, reason)
     return RuntimeError(
         f"Could not download {name} from {host}: {reason}. "
         "Check the internet connection (and proxy/VPN if this host is "
@@ -2412,9 +2445,11 @@ def download_dependency(dependency_id, force=False, options=None):
             )
         event = threading.Event()
         DOWNLOADS[dependency_id] = event
+    LOGGER.info("Dependency operation started: %s (force=%s)", dependency_id, force)
     try:
         if dependency_id in MODULE_DEPENDENCIES:
             verification = _install_python_packages(dependency_id, event, force, options)
+            LOGGER.info("Dependency operation succeeded: %s", dependency_id)
             return {
                 "dependencyId": dependency_id, "verification": verification,
                 "restartRequired": False, "cancelled": False,
@@ -2435,13 +2470,24 @@ def download_dependency(dependency_id, force=False, options=None):
             raise RuntimeError(
                 f"{dependency_id} download finished but verification failed: {error}"
             ) from error
+        LOGGER.info(
+            "Dependency operation succeeded: %s (downloaded %d, already present %d)",
+            dependency_id, len(downloaded), len(skipped),
+        )
         return {
             "dependencyId": dependency_id, "downloaded": downloaded, "skipped": skipped,
             "verification": verification,
             "restartRequired": False, "cancelled": False,
         }
     except urllib.error.URLError as error:
+        LOGGER.error("Dependency operation failed: %s: %s", dependency_id, error)
         raise RuntimeError(f"Dependency download failed: {error}") from error
+    except Exception as error:
+        LOGGER.error(
+            "Dependency operation failed: %s: %s: %s",
+            dependency_id, type(error).__name__, error,
+        )
+        raise
     finally:
         with DOWNLOADS_LOCK:
             DOWNLOADS.pop(dependency_id, None)
