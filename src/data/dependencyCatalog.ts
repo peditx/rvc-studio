@@ -9,6 +9,7 @@ export const DEPENDENCY_CATEGORIES: DependencyCategory[] = [
   'Essential Runtime',
   'Voice Conversion',
   'Model Training',
+  'Model Export & Conversion',
   'GPU Acceleration',
   'Audio Processing',
   'Real-Time Voice Conversion',

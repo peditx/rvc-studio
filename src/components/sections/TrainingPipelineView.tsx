@@ -57,7 +57,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const [trainingMode, setTrainingMode] = useState<TrainingMode>('single');
 
   const [dataset, setDataset] = useState<
-    Omit<DatasetPrepParams, 'expName' | 'sampleRate' | 'version' | 'ifF0'>
+    Omit<DatasetPrepParams, 'expName' | 'sampleRate' | 'version' | 'ifF0' | 'trainingMode'>
   >({
     trainsetDir: '',
     cpuProcesses: 8,

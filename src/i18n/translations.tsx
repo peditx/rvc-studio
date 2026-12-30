@@ -97,6 +97,7 @@ export const DEPENDENCY_CATEGORY_LOCALE: Record<DependencyCategory, {en: string;
   'Essential Runtime': {en: 'Essential Runtime', fa: 'زیرساخت اصلی اجرا'},
   'Voice Conversion': {en: 'Voice Conversion', fa: 'تبدیل صدا'},
   'Model Training': {en: 'Model Training', fa: 'آموزش مدل'},
+  'Model Export & Conversion': {en: 'Model Export & Conversion', fa: 'خروجی و تبدیل مدل'},
   'GPU Acceleration': {en: 'GPU Acceleration', fa: 'شتاب‌دهنده‌های گرافیکی (GPU)'},
   'Audio Processing': {en: 'Audio Processing', fa: 'پردازش صوتی'},
   'Real-Time Voice Conversion': {en: 'Real-Time Voice Conversion', fa: 'تبدیل زنده صدا'},
