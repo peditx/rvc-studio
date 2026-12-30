@@ -3,15 +3,10 @@ import {FolderSync, Play, RefreshCw, Sliders, Square} from 'lucide-react';
 import {
   AudioOutputFormat,
   BatchConversionParams,
-  PitchMethod,
   ModelInventoryEntry,
   VoiceConversionParams,
 } from '../../types/rvc';
-import {
-  OUTPUT_FORMATS,
-  PITCH_METHODS,
-  RESAMPLE_RATES,
-} from '../../data/rvcOptions';
+import {OUTPUT_FORMATS, RESAMPLE_RATES} from '../../data/rvcOptions';
 import {audioObjectUrl, BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
 import {
@@ -22,31 +17,130 @@ import {
   StudioRotaryKnob,
   StudioSegmentedControl,
   ToggleParameter,
-  WaveformSlot,
 } from '../shared/AudioControls';
 import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {AcousticParticleOrb, OrbOperationMode} from '../shared/AcousticParticleOrb';
 import {useI18n} from '../../i18n/translations';
-import {PITCH_METHODS_FA, RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
+import {RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface VoiceConversionViewProps {
+  initialModelPath?: string;
+  initialIndexPath?: string;
+  selectionNonce?: number;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   orbMode: OrbOperationMode;
   onOrbModeChange: (mode: OrbOperationMode) => void;
   theme: 'dark' | 'light';
+  onSendToMix?: (vocalPath: string) => void;
 }
 
-const PITCH_MATRIX_OPTIONS = [
-  {value: 'rmvpe', label: 'RMVPE', sublabel: 'Vocal Standard'},
-  {value: 'fcpe', label: 'FCPE', sublabel: 'Low Latency'},
-  {value: 'pm', label: 'PM', sublabel: 'Fast Praat'},
-];
+function formatDuration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds - minutes * 60;
+  return `${String(minutes).padStart(2, '0')}:${rest.toFixed(2).padStart(5, '0')}`;
+}
+
+/** Real waveform + duration decoded from the actual audio file. */
+function RealWaveform({title, path, emptyReason, onTransportAction}: {
+  title: string;
+  path: string;
+  emptyReason: string;
+  onTransportAction: (action: 'play' | 'stop') => void;
+}) {
+  const {tr} = useI18n();
+  const [peaks, setPeaks] = useState<number[]>([]);
+  const [duration, setDuration] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setPeaks([]);
+    setDuration(null);
+    setFailed(false);
+    if (!path) return;
+    void (async () => {
+      try {
+        const url = await audioObjectUrl(path);
+        const buffer = await (await fetch(url)).arrayBuffer();
+        URL.revokeObjectURL(url);
+        const context = new AudioContext();
+        const decoded = await context.decodeAudioData(buffer);
+        await context.close();
+        if (!active) return;
+        const channel = decoded.getChannelData(0);
+        const bars = 72;
+        const step = Math.max(1, Math.floor(channel.length / bars));
+        const next: number[] = [];
+        for (let i = 0; i < bars; i++) {
+          let peak = 0;
+          for (let j = i * step; j < Math.min(channel.length, (i + 1) * step); j += 16) {
+            peak = Math.max(peak, Math.abs(channel[j]));
+          }
+          next.push(peak);
+        }
+        setPeaks(next);
+        setDuration(decoded.duration);
+      } catch {
+        if (active) setFailed(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [path]);
+  return (
+    <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-4">
+      <div className="flex items-center justify-between gap-3 mb-2.5">
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">{title}</p>
+          <p dir="ltr" className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 truncate text-start">
+            {path || emptyReason}
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span dir="ltr" className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {duration != null ? formatDuration(duration) : '--:--.--'}
+          </span>
+          <button type="button" onClick={() => onTransportAction('play')} aria-label={tr(`Play ${title}`, `پخش ${title}`)}
+            className="w-7 h-7 inline-flex items-center justify-center rounded border border-zinc-200 dark:border-[#27272D]">
+            <Play className="w-3 h-3" />
+          </button>
+          <button type="button" onClick={() => onTransportAction('stop')} aria-label={tr(`Stop ${title}`, `توقف ${title}`)}
+            className="w-7 h-7 inline-flex items-center justify-center rounded border border-zinc-200 dark:border-[#27272D]">
+            <Square className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+      <div dir="ltr" className="h-24 rounded-lg border border-zinc-200 dark:border-[#1E1E24] bg-zinc-50 dark:bg-[#070709] flex items-center justify-center px-3 overflow-hidden">
+        {peaks.length ? (
+          <div className="flex items-center gap-[2px] w-full h-full py-2">
+            {peaks.map((peak, index) => (
+              <div key={index} className="flex-1 bg-[#DC4433]/80 rounded-sm"
+                style={{height: `${Math.max(3, peak * 100)}%`}} />
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-zinc-500">
+            {failed
+              ? tr('Waveform could not be decoded for this file', 'موج‌نمای این فایل قابل خواندن نبود')
+              : path
+                ? tr('Decoding waveform…', 'در حال خواندن موج‌نما…')
+                : emptyReason}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function VoiceConversionView({
+  initialModelPath,
+  initialIndexPath,
+  selectionNonce,
   onBridgeReceipt,
   orbMode,
   onOrbModeChange,
   theme,
+  onSendToMix,
 }: VoiceConversionViewProps) {
   const {locale, tr} = useI18n();
   const [mode, setMode] = useState<'single' | 'batch'>('single');
@@ -54,6 +148,7 @@ export function VoiceConversionView({
   const [isConverting, setIsConverting] = useState(false);
   const [models, setModels] = useState<ModelInventoryEntry[]>([]);
   const batchTask = useTask('inference.batch');
+  const singleTask = useTask('inference.single');
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
 
@@ -61,14 +156,11 @@ export function VoiceConversionView({
     modelPath: '',
     speakerId: 0,
     inputAudioPath: '',
+    outputDir: '',
     indexPath: '',
     autoMatchIndex: true,
     f0UpKey: 0,
-    f0Method: 'rmvpe',
-    crepeHopLength: 128,
-    f0FilePath: '',
     indexRate: 0.75,
-    filterRadius: 3,
     resampleSr: 0,
     rmsMixRate: 0.25,
     protect: 0.33,
@@ -80,31 +172,30 @@ export function VoiceConversionView({
     speakerId: 0,
     inputDir: '',
     outputDir: 'opt',
+    recursive: true,
     indexPath: '',
     f0UpKey: 0,
-    f0Method: 'rmvpe',
     indexRate: 0.75,
-    filterRadius: 3,
     resampleSr: 0,
     rmsMixRate: 0.25,
     protect: 0.33,
     outputFormat: 'wav',
   });
 
-  const pitchMatrixOptions = PITCH_MATRIX_OPTIONS.map((opt) => ({
-    ...opt,
-    sublabel: locale === 'fa' ? PITCH_METHODS_FA[opt.value]?.sublabel ?? opt.sublabel : opt.sublabel,
-  }));
-
   const resampleOptions = RESAMPLE_RATES.map((r) => ({
     value: String(r.value),
     label: locale === 'fa' ? RESAMPLE_RATES_FA[r.value] ?? r.label : r.label,
   }));
 
-  const activePitchDesc =
-    locale === 'fa'
-      ? PITCH_METHODS_FA[single.f0Method]?.description
-      : PITCH_METHODS.find((m) => m.value === single.f0Method)?.description;
+  // Arriving from training with a finished clone selects it (and its fresh
+  // index) in both single and batch conversion.
+  useEffect(() => {
+    if (!selectionNonce || !initialModelPath) return;
+    setSingle((current) => ({...current, modelPath: initialModelPath, indexPath: initialIndexPath ?? ''}));
+    setBatch((current) => ({...current, modelPath: initialModelPath, indexPath: initialIndexPath ?? ''}));
+    void handleRefreshModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionNonce]);
 
   useEffect(() => () => {
     audioRef.current?.pause();
@@ -125,16 +216,22 @@ export function VoiceConversionView({
     onBridgeReceipt(res);
   };
 
-  const handleRunSingle = async () => {
-    setIsConverting(true);
-    try {
-      const res = await rvcBackendBridge.runSingleVoiceConversion(single);
-      const result = res.payloadPreview as {outputPath?: string} | undefined;
-      if (res.accepted && result?.outputPath) setOutputPath(result.outputPath);
-      onBridgeReceipt(res);
-    } finally {
-      setIsConverting(false);
+  useEffect(() => {
+    const result = singleTask?.result as {outputPath?: string} | undefined;
+    if (singleTask?.state === 'succeeded' && result?.outputPath) {
+      setOutputPath(result.outputPath);
     }
+    setIsConverting(singleTask?.state === 'running');
+  }, [singleTask?.state, singleTask?.result]);
+
+  const handleRunSingle = async () => {
+    const res = await rvcBackendBridge.runSingleVoiceConversion(single);
+    onBridgeReceipt(res);
+  };
+
+  const handleCancelSingle = async () => {
+    const res = await rvcBackendBridge.cancelSingleVoiceConversion();
+    onBridgeReceipt(res);
   };
 
   const handleRunBatch = async () => {
@@ -228,13 +325,23 @@ export function VoiceConversionView({
           value={mode === 'single' ? single.modelPath : batch.modelPath}
           options={[
             {value: '', label: '—'},
-            ...models.map((model) => ({value: model.filePath, label: model.name})),
+            ...models.map((model) => ({
+              value: model.filePath,
+              label: model.name === model.fileName.replace(/\.pth$/i, '')
+                ? model.name
+                : `${model.name} (${model.fileName})`,
+            })),
           ]}
-          onChange={(v) =>
-            mode === 'single'
-              ? setSingle((s) => ({...s, modelPath: v}))
-              : setBatch((b) => ({...b, modelPath: v}))
-          }
+          onChange={(v) => {
+            // Pair the .index found beside the model (same folder) so a
+            // folder-shaped download converts with retrieval immediately.
+            const paired = models.find((model) => model.filePath === v)?.associatedIndexPath ?? '';
+            if (mode === 'single') {
+              setSingle((s) => ({...s, modelPath: v, indexPath: paired || s.indexPath}));
+            } else {
+              setBatch((b) => ({...b, modelPath: v, indexPath: paired || b.indexPath}));
+            }
+          }}
         />
       )}
 
@@ -261,7 +368,7 @@ export function VoiceConversionView({
                     {tr('Voice Model & Input Routing', 'مسیر مدل صدا و فایل ورودی')}
                   </h2>
                   <span dir="ltr" className="font-mono text-[11px] text-zinc-500 dark:text-zinc-500">
-                    assets/weights/*.pth
+                    assets/weights/**/*.pth
                   </span>
                 </div>
 
@@ -331,6 +438,17 @@ export function VoiceConversionView({
                   />
                 </div>
 
+                <PathInputField
+                  id="vc-output-dir"
+                  label={tr('Output Folder (empty = app outputs)', 'پوشه‌ی خروجی (خالی = خروجی‌های برنامه)')}
+                  value={single.outputDir}
+                  placeholder={tr('Choose where the converted file is saved', 'محل ذخیره‌ی فایل تبدیل‌شده را انتخاب کنید')}
+                  onChange={(v) => setSingle((s) => ({...s, outputDir: v}))}
+                  onBrowseRequest={async () => {
+                    const path = await pickFolder();
+                    if (path) setSingle((s) => ({...s, outputDir: path}));
+                  }}
+                />
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center pt-1">
                   <ToggleParameter
                     id="vc-auto-index"
@@ -346,31 +464,32 @@ export function VoiceConversionView({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <WaveformSlot
+                <RealWaveform
                   title={tr('Source Input Deck', 'دک صوتی ورودی')}
-                  sourceLabel={single.inputAudioPath || tr('No audio file selected', 'فایلی انتخاب نشده')}
+                  path={single.inputAudioPath}
                   emptyReason={tr('Awaiting source audio', 'در انتظار فایل صوتی ورودی')}
-                  durationHint="00:00.00"
                   onTransportAction={(act) =>
                     handleTransportPreview('Source Input', 'ورودی اصلی', act)
                   }
                 />
-                <WaveformSlot
+                <RealWaveform
                   title={tr('Master Output Deck', 'دک خروجی نهایی')}
-                  sourceLabel={outputPath || `${single.outputFormat.toUpperCase()} · ${
-                    single.resampleSr === 0
-                      ? tr('Native Model SR', 'نرخ اصلی مدل')
-                      : `${single.resampleSr} Hz`
-                  }`}
-                  emptyReason={outputPath
-                    ? tr('Converted audio is ready to play', 'فایل تبدیل‌شده برای پخش آماده است')
-                    : tr('Awaiting voice conversion', 'در انتظار تبدیل صدا')}
-                  durationHint="00:00.00"
+                  path={outputPath}
+                  emptyReason={tr('Awaiting voice conversion', 'در انتظار تبدیل صدا')}
                   onTransportAction={(act) =>
                     handleTransportPreview('Master Output', 'خروجی مستر', act)
                   }
                 />
               </div>
+              {onSendToMix && outputPath && (
+                <button
+                  type="button"
+                  onClick={() => onSendToMix(outputPath)}
+                  className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  <span>{tr('Send converted vocal to Final Mix', 'ارسال وکال تبدیل‌شده به میکس نهایی')}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -443,14 +562,12 @@ export function VoiceConversionView({
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2 border-t border-zinc-100 dark:border-[#1E1E24] items-end">
               <div className="lg:col-span-6 space-y-3">
-                <StudioSegmentedControl
-                  label={tr('Pitch Extraction Engine (f0_method)', 'موتور استخراج گام صدا (f0_method)')}
-                  value={single.f0Method}
-                  options={pitchMatrixOptions}
-                  hint={activePitchDesc}
-                  onChange={(v) => setSingle((s) => ({...s, f0Method: v as PitchMethod}))}
+                <Phase1ReadinessNote
+                  message={tr(
+                    'Pitch extraction: AstraF0 (automatic, no method to choose). F0 models need astraf0.pt from System & Dependencies; no-F0 models convert without it.',
+                    'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود و روش دیگری برای انتخاب نیست. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند؛ مدل‌های بدون F0 بدون آن تبدیل می‌شوند.'
+                  )}
                 />
-
               </div>
 
               <div className="lg:col-span-3 space-y-3">
@@ -484,6 +601,17 @@ export function VoiceConversionView({
                   <Play className="w-4 h-4" />
                   <span>{isConverting ? tr('Converting…', 'در حال تبدیل…') : tr('Convert Voice', 'تبدیل صدا')}</span>
                 </button>
+                {isConverting && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelSingle()}
+                    className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    <span>{tr('Cancel conversion', 'لغو تبدیل')}</span>
+                  </button>
+                )}
+                <TaskStatus task={singleTask} />
                 <Phase1ReadinessNote
                   message={tr(
                     'Runs locally through the Python RVC engine. The output path appears after completion.',
@@ -601,6 +729,16 @@ export function VoiceConversionView({
                 </h3>
               </div>
               <div className="p-5">
+                <ToggleParameter
+                  id="batch-recursive"
+                  label={tr('Recursive (keep folder structure)', 'بازگشتی (حفظ ساختار پوشه‌ها)')}
+                  description={tr(
+                    'Convert audio in subfolders too and mirror the folder structure in the output, with a per-file result list.',
+                    'صداهای زیرپوشه‌ها هم تبدیل و ساختار پوشه‌ها در خروجی حفظ می‌شود، با فهرست نتیجه‌ی فایل‌به‌فایل.'
+                  )}
+                  checked={batch.recursive}
+                  onChange={(checked) => setBatch((b) => ({...b, recursive: checked}))}
+                />
                 <TaskStatus task={batchTask} />
               </div>
             </div>
@@ -660,11 +798,11 @@ export function VoiceConversionView({
               />
             </div>
 
-            <StudioSegmentedControl
-              label={tr('Pitch Extraction Algorithm', 'الگوریتم استخراج گام')}
-              value={batch.f0Method}
-              options={pitchMatrixOptions}
-              onChange={(v) => setBatch((b) => ({...b, f0Method: v as PitchMethod}))}
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch extraction: AstraF0 (automatic). F0 models need astraf0.pt from System & Dependencies.',
+                'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند.'
+              )}
             />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-zinc-100 dark:border-[#1E1E24]">

@@ -4,11 +4,13 @@ import {
   AudioWaveform,
   Cpu,
   FolderCog,
+  Home,
   Languages,
   Layers,
   Menu,
   Mic,
   Moon,
+  Music,
   Scissors,
   SlidersHorizontal,
   Sun,
@@ -26,33 +28,33 @@ import {
 } from '../../i18n/translations';
 
 interface NavGroup {
-  groupKey: 'inference' | 'training' | 'environment';
+  groupKey: 'main' | 'advanced';
   items: Array<{
     id: WorkspaceSectionId;
     icon: React.ComponentType<{className?: string}>;
   }>;
 }
 
+// The menu follows the song path itself, in order, so a new user can
+// just walk down it. Advanced tools sit in their own quieter group.
 const NAV_GROUPS: NavGroup[] = [
   {
-    groupKey: 'inference',
+    groupKey: 'main',
     items: [
-      {id: 'voice-conversion', icon: AudioWaveform},
-      {id: 'realtime', icon: Mic},
-      {id: 'audio-separation', icon: Scissors},
-    ],
-  },
-  {
-    groupKey: 'training',
-    items: [
-      {id: 'training-pipeline', icon: Activity},
-      {id: 'model-workshop', icon: Layers},
-    ],
-  },
-  {
-    groupKey: 'environment',
-    items: [
+      {id: 'start', icon: Home},
       {id: 'system-dependencies', icon: Cpu},
+      {id: 'recording-studio', icon: Mic},
+      {id: 'training-pipeline', icon: Activity},
+      {id: 'audio-separation', icon: Scissors},
+      {id: 'voice-conversion', icon: AudioWaveform},
+      {id: 'final-mix', icon: Music},
+    ],
+  },
+  {
+    groupKey: 'advanced',
+    items: [
+      {id: 'model-workshop', icon: Layers},
+      {id: 'realtime', icon: Mic},
       {id: 'global-settings', icon: SlidersHorizontal},
     ],
   },
@@ -94,7 +96,7 @@ export function WorkstationShell({
         <button
           type="button"
           onClick={() => {
-            onSelectSection('voice-conversion');
+            onSelectSection('start');
             setMobileNavOpen(false);
           }}
           className="font-display text-base font-bold tracking-tight text-zinc-900 dark:text-zinc-100 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#DC4433]"
@@ -132,7 +134,9 @@ export function WorkstationShell({
                       onSelectSection(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-md text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#DC4433] ${
+                    className={`w-full flex items-center justify-between gap-2.5 px-3 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#DC4433] ${
+                      group.groupKey === 'advanced' ? 'py-1.5 text-xs opacity-80' : 'py-2 text-[13px]'
+                    } ${
                       isActive
                         ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
                         : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-[#17171C] hover:text-zinc-900 dark:hover:text-zinc-100'

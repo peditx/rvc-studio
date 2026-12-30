@@ -12,17 +12,17 @@ import {
   DatasetPrepParams,
   FeatureExtractionParams,
   IndexBuildParams,
+  CheckpointEntry,
   IndexFileEntry,
+  ModelInventory,
+  ModelInventoryEntry,
+  PretrainedVariant,
   RvcSampleRate,
+  TrainingMode,
   RvcVersion,
-  TrainingPitchMethod,
+  VoiceProjectSummary,
 } from '../../types/rvc';
-import {
-  PRETRAINED_WEIGHT_OPTIONS,
-  RVC_VERSIONS,
-  SAMPLE_RATES,
-  TRAINING_PITCH_METHODS,
-} from '../../data/rvcOptions';
+import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
 import {
@@ -35,29 +35,33 @@ import {
 } from '../shared/AudioControls';
 import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {useI18n} from '../../i18n/translations';
-import {
-  RVC_VERSIONS_FA,
-  SAMPLE_RATES_FA,
-  TRAINING_PITCH_METHODS_FA,
-} from '../../i18n/catalogFa';
+import {RVC_VERSIONS_FA, SAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface TrainingPipelineViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
+  initialExpName?: string;
+  initialDatasetDir?: string;
+  handoffNonce?: number;
+  onUseClone?: (modelPath: string, indexPath: string) => void;
 }
 
 type TrainingStageTab = 'dataset' | 'features' | 'train' | 'index';
 
-export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProps) {
+export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
   const {locale, tr} = useI18n();
   const [stage, setStage] = useState<TrainingStageTab>('dataset');
 
-  const [expName, setExpName] = useState('my-voice-v2');
+  const [project, setProject] = useState<'singing' | 'speaking'>('singing');
+  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [voiceProjects, setVoiceProjects] = useState<VoiceProjectSummary[]>([]);
+  const [recordingsRoot, setRecordingsRoot] = useState('');
   const [sampleRate, setSampleRate] = useState<RvcSampleRate>('40k');
   const [version, setVersion] = useState<RvcVersion>('v2');
   const [ifF0, setIfF0] = useState(true);
+  const [trainingMode, setTrainingMode] = useState<TrainingMode>('single');
 
   const [dataset, setDataset] = useState<
-    Omit<DatasetPrepParams, 'expName' | 'sampleRate' | 'version' | 'ifF0'>
+    Omit<DatasetPrepParams, 'expName' | 'sampleRate' | 'version' | 'ifF0' | 'trainingMode'>
   >({
     trainsetDir: '',
     cpuProcesses: 8,
@@ -69,9 +73,6 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
     Omit<FeatureExtractionParams, 'expName' | 'version' | 'ifF0'>
   >({
     gpuIndices: '',
-    f0Method: 'rmvpe',
-    cpuThreads: 8,
-    rmvpeGpuMode: false,
   });
 
   const [totalEpoch, setTotalEpoch] = useState(200);
@@ -92,6 +93,14 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   const [indexAlgorithm, setIndexAlgorithm] = useState<'IndexIVFFlat' | 'IndexFlatL2'>(
     'IndexIVFFlat'
   );
+  const [baseMode, setBaseMode] = useState<'downloaded' | 'pretrained' | 'scratch'>('pretrained');
+  const [baseModelPath, setBaseModelPath] = useState('');
+  const [models, setModels] = useState<ModelInventoryEntry[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
+  const [pretrainedVariants, setPretrainedVariants] = useState<PretrainedVariant[]>([]);
+  const [resumeMode, setResumeMode] = useState<'' | 'resume' | 'fresh'>('');
+  const [resumePrompt, setResumePrompt] = useState(false);
+  const [buildIndexAfterTraining, setBuildIndexAfterTraining] = useState(true);
   const [customFeatureDir, setCustomFeatureDir] = useState('');
   const [indices, setIndices] = useState<IndexFileEntry[]>([]);
 
@@ -101,12 +110,97 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
     if (task?.state === 'succeeded') void handleScanIndices(false);
   }, [task?.state]);
 
+  // Changing version/rate/F0 must never silently erase a downloaded base
+  // model the user selected; only the official pretrained pair follows it.
   useEffect(() => {
     const f0Key = ifF0 ? 'f0' : 'noF0';
     const pair = PRETRAINED_WEIGHT_OPTIONS[version][sampleRate][f0Key];
-    setPretrainedGPath(pair.G);
-    setPretrainedDPath(pair.D);
-  }, [version, sampleRate, ifF0]);
+    if (baseMode === 'pretrained') setPretrainedGPath(pair.G);
+    if (baseMode !== 'scratch') setPretrainedDPath(pair.D);
+  }, [version, sampleRate, ifF0, baseMode]);
+
+  useEffect(() => {
+    if (!handoffNonce) return;
+    if (initialExpName) setExpName(initialExpName);
+    if (initialDatasetDir) setDataset((d) => ({...d, trainsetDir: initialDatasetDir}));
+    setStage('dataset');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handoffNonce]);
+
+  const handleScanInventory = async (notify = false) => {
+    const res = await rvcBackendBridge.refreshModelInventory();
+    const payload = res.payloadPreview as ModelInventory | undefined;
+    if (res.accepted && payload) {
+      setModels(payload.models ?? []);
+      setIndices(payload.indices ?? []);
+      setCheckpoints(payload.checkpoints ?? []);
+      setPretrainedVariants(payload.pretrained?.variants ?? []);
+    }
+    if (notify) onBridgeReceipt(res);
+    return payload;
+  };
+
+  const refreshVoiceProjects = async () => {
+    const res = await rvcBackendBridge.listRecordings();
+    const payload = res.payloadPreview as
+      | {projects?: VoiceProjectSummary[]; recordingsRoot?: string}
+      | undefined;
+    if (res.accepted && payload) {
+      setVoiceProjects(payload.projects ?? []);
+      setRecordingsRoot(payload.recordingsRoot ?? '');
+    }
+  };
+
+  useEffect(() => {
+    void refreshVoiceProjects();
+    void handleScanInventory(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectedBaseModel = models.find((model) => model.filePath === baseModelPath);
+  const baseMismatch = Boolean(
+    baseMode === 'downloaded' && selectedBaseModel?.metadataKnown &&
+    (selectedBaseModel.version !== version ||
+      selectedBaseModel.sampleRate !== sampleRate ||
+      selectedBaseModel.ifF0 !== ifF0)
+  );
+  const officialD = pretrainedVariants.find(
+    (variant) => variant.kind === 'D' && variant.version === version &&
+      variant.sampleRate === sampleRate && variant.ifF0 === ifF0
+  );
+  const existingCheckpoints = checkpoints.filter((checkpoint) => checkpoint.expName === expName);
+
+  const selectBaseModel = (path: string) => {
+    setBaseModelPath(path);
+    const model = models.find((item) => item.filePath === path);
+    if (model?.metadataKnown) {
+      if (model.version !== 'unknown') setVersion(model.version);
+      if (model.sampleRate !== 'unknown') setSampleRate(model.sampleRate);
+      if (model.ifF0 !== null) setIfF0(model.ifF0);
+    }
+  };
+
+  const handleUseClone = async () => {
+    const payload = await handleScanInventory(false);
+    const cloneModels = (payload?.models ?? []).filter((model) =>
+      model.name.startsWith(`${expName}_e`)
+    );
+    const clone = cloneModels[cloneModels.length - 1];
+    if (!clone) {
+      onBridgeReceipt({
+        accepted: false, implementedInPhase: 1, actionId: 'clone.ready',
+        endpointContract: 'GET /api/models/inventory',
+        summary: tr(
+          'No finished clone model for this experiment yet; finish training first.',
+          'هنوز مدل کلون آماده‌ای برای این آزمایش نیست؛ اول آموزش را تمام کنید.'
+        ),
+        timestampIso: new Date().toISOString(),
+      });
+      return;
+    }
+    const index = (payload?.indices ?? []).find((item) => item.expName === expName);
+    onUseClone?.(clone.filePath, clone.associatedIndexPath || index?.filePath || '');
+  };
 
   const featureDir = customFeatureDir || `logs/${expName || 'unnamed'}/${
     version === 'v2' ? '3_feature768' : '3_feature256'
@@ -118,6 +212,7 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
       sampleRate,
       version,
       ifF0,
+      trainingMode,
       ...dataset,
     });
     onBridgeReceipt(res);
@@ -133,7 +228,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
     onBridgeReceipt(res);
   };
 
-  const handleStartTraining = async () => {
+  const handleStartTraining = async (modeOverride?: '' | 'resume' | 'fresh') => {
+    const chosenResumeMode = modeOverride ?? resumeMode;
     const res = await rvcBackendBridge.startTraining({
       expName,
       sampleRate,
@@ -146,10 +242,49 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
       cacheDataInGpu,
       saveOnlyLatest,
       saveEveryWeights,
-      pretrainedGPath,
-      pretrainedDPath,
+      pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
+      pretrainedDPath: baseMode === 'scratch' ? '' : pretrainedDPath,
       gpus,
+      baseModelPath: baseMode === 'downloaded' ? baseModelPath : '',
+      resumeMode: chosenResumeMode,
+      buildIndexAfterTraining,
+      trainingMode,
     });
+    if (!res.accepted && res.summary.includes('RESUME_CONFIRMATION_REQUIRED')) {
+      setResumePrompt(true);
+    }
+    onBridgeReceipt(res);
+  };
+
+  const handleOneClick = async (modeOverride?: '' | 'resume' | 'fresh') => {
+    const res = await rvcBackendBridge.oneClickTraining({
+      expName,
+      sampleRate,
+      version,
+      ifF0,
+      trainsetDir: dataset.trainsetDir,
+      cpuProcesses: dataset.cpuProcesses,
+      normalizeLoudness: dataset.normalizeLoudness,
+      maxSliceSeconds: dataset.maxSliceSeconds,
+      gpuIndices: features.gpuIndices,
+      speakerId,
+      totalEpoch,
+      saveEveryEpoch,
+      batchSize,
+      cacheDataInGpu,
+      saveOnlyLatest,
+      saveEveryWeights,
+      pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
+      pretrainedDPath: baseMode === 'scratch' ? '' : pretrainedDPath,
+      gpus,
+      baseModelPath: baseMode === 'downloaded' ? baseModelPath : '',
+      resumeMode: modeOverride ?? resumeMode,
+      trainingMode,
+      indexAlgorithm,
+    });
+    if (!res.accepted && res.summary.includes('RESUME_CONFIRMATION_REQUIRED')) {
+      setResumePrompt(true);
+    }
     onBridgeReceipt(res);
   };
 
@@ -159,10 +294,7 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   };
 
   const handleScanIndices = async (notify = true) => {
-    const res = await rvcBackendBridge.refreshModelInventory();
-    const payload = res.payloadPreview as {indices?: IndexFileEntry[]} | undefined;
-    if (res.accepted && payload) setIndices(payload.indices ?? []);
-    if (notify) onBridgeReceipt(res);
+    await handleScanInventory(notify);
   };
 
   const handleBuildIndex = async () => {
@@ -171,10 +303,49 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
       version,
       featureDir,
       indexAlgorithm,
+      trainingMode,
     };
     const res = await rvcBackendBridge.buildFeatureIndex(payload);
     onBridgeReceipt(res);
   };
+
+  const activeVoiceProject = voiceProjects.find((item) => item.id === project);
+  const fallbackCategories = project === 'singing'
+    ? ['Natural','Low Register','Mid Register','High Register','Sustained Notes','Vibrato','Melisma & Runs','Falsetto','Chest Voice','Head Voice','Belt','Soft Singing','Breathiness','Vocal Fry','Rap','Emotional','Rock / Metal']
+    : ['Natural Speech','Narration','Documentary','Storytelling','Commercial','Neutral Dubbing','Emotional Dubbing','Angry','Sad','Happy','Whispering','Shouting','Deep Voice','Soft Voice','Character Voices','Laughing','Crying','Breathing'];
+  const fmtMin = (seconds?: number) => `${Math.round((seconds ?? 0) / 60)} ${tr('min','دقیقه')}`;
+  const selectVoiceProject = (next: 'singing' | 'speaking') => {
+    setProject(next);
+    setExpName(next === 'singing' ? 'PeDitX-Singing' : 'PeDitX-Speaking');
+    setDataset((d) => ({...d, trainsetDir: ''}));
+    setResumeMode('');
+  };
+  const buildDataset = async () => {
+    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true);
+    onBridgeReceipt(res);
+    const payload = res.payloadPreview as {datasetDir?: string} | undefined;
+    if (res.accepted && payload?.datasetDir) {
+      setDataset((d) => ({...d, trainsetDir: payload.datasetDir ?? d.trainsetDir}));
+    }
+    void refreshVoiceProjects();
+  };
+  const planSteps: Array<{label: string; done: boolean | null; detail: string}> = [
+    {label: tr('1. Record categories','۱. ضبط دسته‌ها'), done: (activeVoiceProject?.totalSeconds ?? 0) > 0,
+     detail: `${fmtMin(activeVoiceProject?.totalSeconds)} / ${tr('30-45 useful min','۳۰ تا ۴۵ دقیقه‌ی مفید')}`},
+    {label: tr('2. Approved takes','۲. برداشت‌های تأییدشده'), done: (activeVoiceProject?.selectedSeconds ?? 0) > 0,
+     detail: fmtMin(activeVoiceProject?.selectedSeconds)},
+    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: Boolean(dataset.trainsetDir),
+     detail: dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
+    {label: tr('4. Preprocess (slice/resample)','۴. آماده‌سازی (برش/نمونه‌برداری)'), done: task?.state === 'succeeded' ? true : null,
+     detail: task?.progress?.stageLabel ?? tr('Runs in one-click training','در آموزش یک‌کلیکه اجرا می‌شود')},
+    {label: tr('5. Pitch (AstraF0) + HuBERT features','۵. گام (AstraF0) + ویژگی HuBERT'), done: task?.state === 'succeeded' ? true : null,
+     detail: tr('Extracted automatically','خودکار استخراج می‌شود')},
+    {label: tr('6. Train model','۶. آموزش مدل'), done: existingCheckpoints.length > 0,
+     detail: existingCheckpoints.length ? `${existingCheckpoints.length} checkpoint` : tr('Not trained yet','هنوز آموزش ندیده')},
+    {label: tr('7. Index + final .pth','۷. ایندکس + مدل نهایی .pth'),
+     done: indices.some((i) => i.expName === expName) && models.some((m) => m.name.startsWith(`${expName}_e`)),
+     detail: `${expName}.pth + Index`},
+  ];
 
   const stageTabs: Array<{
     id: TrainingStageTab;
@@ -190,12 +361,98 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   return (
     <div className="space-y-6">
       <SectionHeader
-        title={tr('Training & Index Pipeline', 'پایپ‌لاین آموزش و ایندکس')}
+        title={tr('Train My Clone — Singing & Speaking', 'آموزش کلون من — خوانندگی و گفتار')}
         subtitle={tr(
           'Prepare sliced voice datasets, extract HuBERT embeddings and F0 contours, train RVC v1/v2 VITS models, and build Faiss retrieval indices.',
           'برش و نرمال‌سازی دیتاست صوتی، استخراج بردارهای HuBERT و منحنی گام F0، آموزش مدل‌های RVC v1/v2 و ساخت ایندکس Faiss.'
         )}
       />
+
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          {(['singing','speaking'] as const).map((id) => (
+            <button key={id} type="button" onClick={() => selectVoiceProject(id)}
+              className={`text-start rounded-xl border p-4 space-y-1 ${project === id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+              <span className="block text-base font-bold">
+                {id === 'singing'
+                  ? tr('🎤 PeDitX Singing — singing (priority)','🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)')
+                  : tr('🗣 PeDitX Speaking — speech & dubbing','🗣 PeDitX گفتار — صحبت و دوبله')}
+              </span>
+              <span className="block text-xs text-zinc-500 dark:text-zinc-400">
+                {id === 'singing'
+                  ? tr('All singing categories -> ONE dataset -> PeDitX-Singing.pth + Index','همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← PeDitX-Singing.pth + ایندکس')
+                  : tr('All speaking categories -> ONE dataset -> PeDitX-Speaking.pth + Index','همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← PeDitX-Speaking.pth + ایندکس')}
+              </span>
+              <span className="block text-xs font-semibold">
+                {tr('Recorded','ضبط‌شده')}: {fmtMin(voiceProjects.find((v) => v.id === id)?.totalSeconds)}
+                {project === id ? tr(' · selected now',' · الان انتخاب شده') : ''}
+              </span>
+            </button>
+          ))}
+        </div>
+
+        <div>
+          <h2 className="text-sm font-semibold mb-2">{tr('Planned training steps','مراحل برنامه‌ریزی‌شده‌ی آموزش')}</h2>
+          <ol className="space-y-1.5">
+            {planSteps.map((step) => (
+              <li key={step.label} className="flex flex-wrap items-center gap-2 text-xs">
+                <span className={step.done ? 'text-emerald-500 font-bold' : 'text-zinc-400'}>{step.done ? '✓' : '○'}</span>
+                <span className="w-64 font-medium">{step.label}</span>
+                <span dir="auto" className="text-zinc-500 dark:text-zinc-400">{step.detail}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+
+        <div>
+          <h2 className="text-sm font-semibold mb-2">
+            {project === 'singing' ? tr('Singing categories','دسته‌های خوانندگی') : tr('Speaking categories','دسته‌های گفتار')}
+          </h2>
+          <div className="flex flex-wrap gap-1.5">
+            {(activeVoiceProject?.categories?.length
+              ? activeVoiceProject.categories.map((c) => ({id: c.id, label: tr(c.labelEn, c.labelFa), seconds: c.seconds}))
+              : fallbackCategories.map((label) => ({id: label, label, seconds: 0}))
+            ).map((c) => (
+              <span key={c.id} className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] text-[11px]">
+                {c.label} · {fmtMin(c.seconds)}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          <h2 className="text-sm font-semibold">{tr('Training folders','پوشه‌های آموزش')}</h2>
+          {[
+            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
+            [tr('02 Approved takes','۰۲ برداشت‌های تأییدشده'), tr('selected takes in the recording studio','برداشت‌های انتخاب‌شده در استودیو ضبط')],
+            [tr('03 Training dataset (one combined)','۰۳ دیتاست آموزش (یک دیتاست واحد)'), dataset.trainsetDir || `datasets/${expName}`],
+            [tr('04 Trained model','۰۴ مدل آموزش‌دیده'), `assets/weights/${expName}_e*.pth + Index`],
+          ].map(([label, path]) => (
+            <p key={label} className="flex flex-wrap gap-2">
+              <span className="w-64 font-medium">{label}</span>
+              <span dir="ltr" className="font-mono text-zinc-500 dark:text-zinc-400">{path}</span>
+            </p>
+          ))}
+          <div className="flex flex-wrap gap-2 pt-2">
+            <button type="button" onClick={() => void buildDataset()}
+              className="h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold">
+              {tr('Build dataset from approved takes','ساخت دیتاست از برداشت‌های تأییدشده')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={async () => { const path = await pickFolder(); if (path) { onBridgeReceipt(await rvcBackendBridge.importRecordings([path], project, '', 'copy')); void refreshVoiceProjects(); } }}>
+              {tr('Import samples from elsewhere…','واردکردن سمپل از جای دیگر…')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={async () => { const path = await pickFolder(); if (path) { onBridgeReceipt(await rvcBackendBridge.changeRecordingsRoot(path, false)); void refreshVoiceProjects(); } }}>
+              {tr('Change samples folder…','تغییر پوشه‌ی سمپل‌ها…')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={() => void refreshVoiceProjects()}>
+              {tr('Refresh status','تازه‌سازی وضعیت')}
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
@@ -271,6 +528,61 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
         </div>
       </div>
 
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5">
+        <div className="flex flex-wrap items-end gap-4">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              {tr('Training mode', 'حالت آموزش')}
+            </span>
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-md bg-zinc-100 dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429]">
+              <button
+                type="button"
+                onClick={() => setTrainingMode('single')}
+                className={`h-7 px-3 rounded text-xs font-medium transition-colors ${trainingMode === 'single' ? 'bg-white dark:bg-[#1E1E24] text-zinc-900 dark:text-zinc-100' : 'text-zinc-600 dark:text-zinc-400'}`}
+              >
+                {tr('Single speaker', 'تک‌گوینده')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrainingMode('multi')}
+                className={`h-7 px-3 rounded text-xs font-medium transition-colors ${trainingMode === 'multi' ? 'bg-white dark:bg-[#1E1E24] text-zinc-900 dark:text-zinc-100' : 'text-zinc-600 dark:text-zinc-400'}`}
+              >
+                {tr('Multi-speaker', 'چندگوینده')}
+              </button>
+            </div>
+          </div>
+          <p className="flex-1 min-w-64 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+            {trainingMode === 'multi'
+              ? tr(
+                  'Multi-speaker: the dataset folder holds one subfolder per speaker named Name_ID_Repeat (ID 0–109, e.g. Sara_0_2, Reza_5_1). Repeat duplicates that speaker in training; a separate retrieval index is built per speaker.',
+                  'چندگوینده: پوشه‌ی دیتاست برای هر گوینده یک زیرپوشه به شکل Name_ID_Repeat دارد (شناسه ۰ تا ۱۰۹، مثل Sara_0_2 و Reza_5_1). عدد Repeat آن گوینده را در آموزش تکرار می‌کند و برای هر گوینده ایندکس بازیابی جدا ساخته می‌شود.'
+                )
+              : tr(
+                  'One-click runs preprocessing, feature extraction, training and index building as one chain with stage/epoch progress above; Stop cancels the whole chain. Set the dataset folder and training options in the steps below first.',
+                  'آموزش یک‌کلیکه پیش‌پردازش، استخراج ویژگی، آموزش و ساخت ایندکس را زنجیره‌ای با پیشرفت مرحله/ایپاک در بالا اجرا می‌کند؛ توقف کل زنجیره را لغو می‌کند. اول پوشه‌ی دیتاست و گزینه‌های آموزش را در گام‌های زیر تنظیم کنید.'
+                )}
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void handleOneClick()}
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{tr('One-click training', 'آموزش یک‌کلیکه')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStopTraining()}
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>{tr('Stop', 'توقف')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {stageTabs.map((tab) => {
           const Icon = tab.icon;
@@ -312,10 +624,15 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
               label={tr('Training Audio Folder Path', 'پوشه فایل‌های صوتی آموزش')}
               value={dataset.trainsetDir}
               placeholder="/path/to/clean_speaker_dataset"
-              hint={tr(
-                'Folder containing clean, dry mono/stereo recordings of the target voice (10–30 min recommended).',
-                'پوشه حاوی ضبط‌های خشک و بدون اکو از صدای گوینده هدف (۱۰ تا ۳۰ دقیقه صوت تمیز پیشنهاد می‌شود).'
-              )}
+              hint={trainingMode === 'multi'
+                ? tr(
+                    'Root folder with one Name_ID_Repeat subfolder per speaker (ID 0–109).',
+                    'پوشه‌ی اصلی با یک زیرپوشه‌ی Name_ID_Repeat برای هر گوینده (شناسه ۰ تا ۱۰۹).'
+                  )
+                : tr(
+                    'Folder containing clean, dry mono/stereo recordings of the target voice (10–30 min recommended).',
+                    'پوشه حاوی ضبط‌های خشک و بدون اکو از صدای گوینده هدف (۱۰ تا ۳۰ دقیقه صوت تمیز پیشنهاد می‌شود).'
+                  )}
               onChange={(v) => setDataset((d) => ({...d, trainsetDir: v}))}
               onBrowseRequest={async () => {
                 const path = await pickFolder();
@@ -430,43 +747,13 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                 />
               </div>
 
-              <SelectField
-                id="fe-pitch-method"
-                label={tr('Pitch Extraction Method', 'روش استخراج گام صدا')}
-                value={features.f0Method}
-                options={TRAINING_PITCH_METHODS.map((m) => ({
-                  value: m.value,
-                  label: locale === 'fa' ? TRAINING_PITCH_METHODS_FA[m.value] ?? m.label : m.label,
-                }))}
-                onChange={(v) =>
-                  setFeatures((f) => ({...f, f0Method: v as TrainingPitchMethod}))
-                }
-              />
             </div>
 
-            <SliderParameter
-              id="fe-threads"
-              label={tr(
-                'CPU Extraction Threads (for pm / harvest / dio)',
-                'تعداد رشته‌های CPU (برای pm / harvest / dio)'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch extraction: AstraF0 (automatic; CUDA when available, CPU otherwise). Re-running this step regenerates stale pre-AstraF0 pitch and skips current slices, so old experiments are repaired here before training.',
+                'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود (CUDA در صورت موجود بودن، وگرنه CPU). اجرای دوباره‌ی این گام، گام کهنه‌ی پیش از AstraF0 را بازسازی و برش‌های به‌روز را رد می‌کند؛ پس اکسپریمنت‌های قدیمی پیش از آموزش همین‌جا اصلاح می‌شوند.'
               )}
-              value={features.cpuThreads}
-              min={1}
-              max={32}
-              step={1}
-              defaultValue={8}
-              onChange={(v) => setFeatures((f) => ({...f, cpuThreads: v}))}
-            />
-
-            <ToggleParameter
-              id="fe-rmvpe-gpu"
-              label={tr('GPU-Accelerated RMVPE Extraction', 'استخراج شتاب‌یافته RMVPE روی GPU')}
-              description={tr(
-                'Run rmvpe.pt inference on selected CUDA/MPS devices for faster F0 extraction.',
-                'اجرای مدل rmvpe.pt روی کارت گرافیک CUDA/MPS برای استخراج بسیار سریع‌تر F0.'
-              )}
-              checked={features.rmvpeGpuMode}
-              onChange={(checked) => setFeatures((f) => ({...f, rmvpeGpuMode: checked}))}
             />
           </div>
 
@@ -511,8 +798,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
 
             <Phase1ReadinessNote
               message={tr(
-                'Requires hubert_base.pt and rmvpe.pt from System & Dependencies.',
-                'نیازمند فایل‌های hubert_base.pt و rmvpe.pt از بخش سیستم و وابستگی‌ها است.'
+                'Requires the hubert_base weights and, for F0 training, astraf0.pt from System & Dependencies.',
+                'نیازمند وزن‌های hubert_base و برای آموزش دارای F0، فایل astraf0.pt از بخش سیستم و وابستگی‌ها است.'
               )}
             />
           </div>
@@ -600,6 +887,89 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
             </div>
 
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] space-y-4">
+              <SelectField
+                id="tr-base-mode"
+                label={tr('Training base', 'پایه‌ی آموزش')}
+                value={baseMode}
+                options={[
+                  {value: 'downloaded', label: tr('Downloaded voice model → train with my voice (clone)', 'مدل دانلودشده ← آموزش با صدای من (کلون)')},
+                  {value: 'pretrained', label: tr('Official pretrained weights', 'وزن‌های پایه‌ی رسمی')},
+                  {value: 'scratch', label: tr('From scratch', 'از صفر')},
+                ]}
+                hint={tr(
+                  'Clone path: pick a downloaded model, train it on your recorded voice, and your voice replaces it.',
+                  'مسیر کلون: مدل دانلودشده را انتخاب کنید، با صدای ضبط‌شده‌ی خودتان آموزشش دهید تا صدای شما جایگزینش شود.'
+                )}
+                onChange={(v) => setBaseMode(v as 'downloaded' | 'pretrained' | 'scratch')}
+              />
+              {baseMode === 'downloaded' && (
+                <div className="space-y-2">
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1">
+                      <SelectField
+                        id="tr-base-model"
+                        label={tr('Downloaded base model', 'مدل پایه‌ی دانلودشده')}
+                        value={baseModelPath}
+                        options={[
+                          {value: '', label: tr('Select a downloaded model…', 'یک مدل دانلودشده انتخاب کنید…')},
+                          ...models.map((model) => ({
+                            value: model.filePath,
+                            label: `${model.name} · ${model.version} · ${model.sampleRate} · ${model.ifF0 === null ? 'F0 ?' : model.ifF0 ? 'F0' : 'no F0'}`,
+                          })),
+                        ]}
+                        onChange={selectBaseModel}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleScanInventory(true)}
+                      className="h-9 px-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-medium"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {tr('Refresh', 'تازه‌سازی')}
+                    </button>
+                  </div>
+                  {models.length === 0 && (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {tr(
+                        'No downloaded models found. Download one in Model Workshop first.',
+                        'مدل دانلودشده‌ای پیدا نشد؛ اول در کارگاه مدل یکی دانلود کنید.'
+                      )}
+                    </p>
+                  )}
+                  {selectedBaseModel && !selectedBaseModel.metadataKnown && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {tr(
+                        'Model metadata is unknown (PyTorch not installed); version/rate/F0 cannot be auto-applied and will be checked before training.',
+                        'متادیتای مدل نامعلوم است (PyTorch نصب نیست)؛ نسخه/نرخ/F0 خودکار تنظیم نمی‌شود و پیش از آموزش بررسی خواهد شد.'
+                      )}
+                    </p>
+                  )}
+                  {baseMismatch && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {tr(
+                        'Current version/rate/F0 settings differ from the selected model. Your model selection is kept; training will refuse to start until they match.',
+                        'تنظیمات فعلی نسخه/نرخ/F0 با مدل انتخابی فرق دارد. انتخاب مدل شما حفظ شده؛ آموزش تا هماهنگ شدنشان شروع نمی‌شود.'
+                      )}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr(
+                      'Downloaded models carry no discriminator, so the matching official pretrained D is paired automatically below.',
+                      'مدل‌های دانلودشده Discriminator ندارند؛ برای همین D رسمی متناظر در پایین خودکار جفت می‌شود.'
+                    )}
+                  </p>
+                  {officialD && !officialD.present && (
+                    <p className="text-[11px] text-red-500">
+                      {tr(
+                        `Official discriminator ${officialD.fileName} is missing. ${version === 'v2' && ifF0 ? 'Download pretrained-v2-f0 from System & Dependencies.' : 'Place it by hand in the pretrained folder; this variant has no in-app downloader.'}`,
+                        `Discriminator رسمی ${officialD.fileName} موجود نیست. ${version === 'v2' && ifF0 ? 'از بخش سیستم و وابستگی‌ها pretrained-v2-f0 را دانلود کنید.' : 'آن را دستی در پوشه‌ی pretrained بگذارید؛ این واریانت دانلودکننده‌ی داخل برنامه ندارد.'}`
+                      )}
+                    </p>
+                  )}
+                </div>
+              )}
+              {baseMode === 'pretrained' && (
               <PathInputField
                 id="tr-pre-g"
                 label={tr('Pretrained Generator Path (G)', 'مسیر مدل پایه Generator (G)')}
@@ -611,6 +981,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   if (path) setPretrainedGPath(path);
                 }}
               />
+              )}
+              {baseMode !== 'scratch' && (
               <PathInputField
                 id="tr-pre-d"
                 label={tr('Pretrained Discriminator Path (D)', 'مسیر مدل پایه Discriminator (D)')}
@@ -622,6 +994,7 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   if (path) setPretrainedDPath(path);
                 }}
               />
+              )}
             </div>
 
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] divide-y divide-zinc-100 dark:divide-[#1E1E24]">
@@ -658,15 +1031,51 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                 checked={saveEveryWeights}
                 onChange={setSaveEveryWeights}
               />
+              <ToggleParameter
+                id="tr-build-index"
+                label={tr('Build retrieval index right after training', 'ساخت ایندکس بازیابی بلافاصله بعد از آموزش')}
+                description={tr(
+                  'Builds a fresh index from your own extracted voice features; the downloaded model index is never reused for your clone.',
+                  'ایندکس تازه از ویژگی‌های صدای خودتان ساخته می‌شود؛ ایندکس مدل دانلودشده هرگز برای کلون شما استفاده نمی‌شود.'
+                )}
+                checked={buildIndexAfterTraining}
+                onChange={setBuildIndexAfterTraining}
+              />
             </div>
           </div>
 
           <div className="xl:col-span-6 space-y-5">
             <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+              {(resumePrompt || existingCheckpoints.length > 0) && (
+                <div className="rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+                  <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                    {tr(
+                      'This experiment already has training checkpoints.',
+                      'این آزمایش از قبل چک‌پوینت آموزشی دارد.'
+                    )}
+                  </p>
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {tr(
+                      'Resuming continues the previous training and ignores the newly selected base model. Starting fresh archives the old checkpoints (nothing is deleted) and trains from the selected base.',
+                      'ادامه دادن، آموزش قبلی را ادامه می‌دهد و مدل پایه‌ی تازه انتخاب‌شده نادیده گرفته می‌شود. شروع تازه چک‌پوینت‌های قبلی را بایگانی می‌کند (چیزی حذف نمی‌شود) و از پایه‌ی انتخابی آموزش می‌دهد.'
+                    )}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => { setResumeMode('resume'); setResumePrompt(false); void handleStartTraining('resume'); }}
+                      className="h-8 px-3 rounded-md border border-amber-400 text-xs font-semibold">
+                      {tr('Resume previous training', 'ادامه‌ی آموزش قبلی')}
+                    </button>
+                    <button type="button" onClick={() => { setResumeMode('fresh'); setResumePrompt(false); void handleStartTraining('fresh'); }}
+                      className="h-8 px-3 rounded-md bg-amber-600 text-white text-xs font-semibold">
+                      {tr('Archive & start fresh from selected base', 'بایگانی و شروع تازه از پایه‌ی انتخابی')}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={handleStartTraining}
+                  onClick={() => void handleStartTraining()}
                   className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors whitespace-nowrap"
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -681,6 +1090,19 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   <span>{tr('Stop', 'توقف')}</span>
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => void handleUseClone()}
+                className="w-full h-10 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              >
+                {tr('Use my finished clone in Voice Conversion', 'استفاده از کلون آماده‌ام در تبدیل صدا')}
+              </button>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  'Finished clone weights and the fresh index are copied into your chosen model folder and selected in Voice Conversion.',
+                  'وزن کلون آماده و ایندکس تازه به پوشه‌ی مدل انتخابی شما کپی و در تبدیل صدا انتخاب می‌شوند.'
+                )}
+              </p>
             </div>
           </div>
         </div>
@@ -741,6 +1163,13 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
             >
               <FolderTree className="w-3.5 h-3.5" />
               <span>{tr('Train Feature Index', 'ساخت ایندکس ویژگی')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleUseClone()}
+              className="w-full h-10 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+            >
+              {tr('Clone ready — convert with my voice', 'کلون آماده است — با صدای من تبدیل کن')}
             </button>
 
             <Phase1ReadinessNote

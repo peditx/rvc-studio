@@ -1,6 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {Mic, Play, RefreshCw, Square} from 'lucide-react';
-import {PitchMethod, RealtimeDeviceList, RealtimeParams, RealtimeSessionStatus} from '../../types/rvc';
+import {ModelInventoryEntry, RealtimeDeviceList, RealtimeParams, RealtimeSessionStatus} from '../../types/rvc';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {
   PathInputField,
@@ -9,12 +9,10 @@ import {
   SelectField,
   SliderParameter,
   StudioRotaryKnob,
-  StudioSegmentedControl,
   ToggleParameter,
 } from '../shared/AudioControls';
 import {AcousticParticleOrb, OrbOperationMode} from '../shared/AcousticParticleOrb';
 import {useI18n} from '../../i18n/translations';
-import {PITCH_METHODS_FA} from '../../i18n/catalogFa';
 
 interface RealtimeViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
@@ -23,20 +21,13 @@ interface RealtimeViewProps {
   theme: 'dark' | 'light';
 }
 
-// The upstream real-time engine (infer/rtrvc.py) supports pm, rmvpe and fcpe only.
-const LIVE_PITCH_OPTIONS = [
-  {value: 'fcpe', label: 'FCPE', sublabel: 'Ultra Low Latency'},
-  {value: 'rmvpe', label: 'RMVPE', sublabel: 'Clean Vocal'},
-  {value: 'pm', label: 'PM', sublabel: 'Minimal CPU'},
-];
-
 export function RealtimeView({
   onBridgeReceipt,
   orbMode,
   onOrbModeChange,
   theme,
 }: RealtimeViewProps) {
-  const {locale, tr} = useI18n();
+  const {tr} = useI18n();
   const [devices, setDevices] = useState<RealtimeDeviceList | null>(null);
   const [status, setStatus] = useState<RealtimeSessionStatus | null>(null);
   const [streamArmed, setStreamArmed] = useState(false);
@@ -52,7 +43,6 @@ export function RealtimeView({
     thresholdDb: -45,
     pitch: 0,
     formantShift: 0,
-    f0Method: 'fcpe',
     indexRate: 0.3,
     rmsMixRate: 0.25,
     blockTime: 0.25,
@@ -61,7 +51,9 @@ export function RealtimeView({
     cpuThreads: 4,
     inputNoiseReduce: false,
     outputNoiseReduce: false,
+    recordOutput: false,
   });
+  const [models, setModels] = useState<ModelInventoryEntry[]>([]);
 
   const fetchDevices = async (hostApi: string, selectDefaults: boolean) => {
     const res = await rvcBackendBridge.realtimeDevices(hostApi);
@@ -86,6 +78,10 @@ export function RealtimeView({
 
   useEffect(() => {
     void fetchDevices('', true);
+    void rvcBackendBridge.refreshModelInventory().then((res) => {
+      const payload = res.payloadPreview as {models?: ModelInventoryEntry[]} | undefined;
+      if (res.accepted && payload?.models) setModels(payload.models);
+    });
     // A stream started before this view was reopened keeps running.
     void rvcBackendBridge.realtimeStatus().then((res) => {
       if (res.accepted && (res.payloadPreview as RealtimeSessionStatus).running) setStreamArmed(true);
@@ -111,10 +107,35 @@ export function RealtimeView({
     };
   }, [streamArmed]);
 
-  const livePitchOptions = LIVE_PITCH_OPTIONS.map((opt) => ({
-    ...opt,
-    sublabel: locale === 'fa' ? PITCH_METHODS_FA[opt.value]?.sublabel ?? opt.sublabel : opt.sublabel,
-  }));
+  // Live parameters the engine can change mid-stream (pitch/formant/index
+  // rate via upstream change_*; gate/mix/noise read per block). Timing,
+  // model and speaker need a restart and are not sent here.
+  useEffect(() => {
+    if (!streamArmed) return;
+    const timer = window.setTimeout(() => {
+      void rvcBackendBridge.realtimeLiveParams({
+        pitch: params.pitch,
+        formantShift: params.formantShift,
+        indexRate: params.indexRate,
+        thresholdDb: params.thresholdDb,
+        rmsMixRate: params.rmsMixRate,
+        inputNoiseReduce: params.inputNoiseReduce,
+        outputNoiseReduce: params.outputNoiseReduce,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [
+    streamArmed,
+    params.pitch,
+    params.formantShift,
+    params.indexRate,
+    params.thresholdDb,
+    params.rmsMixRate,
+    params.inputNoiseReduce,
+    params.outputNoiseReduce,
+  ]);
+
+  const selectedModel = models.find((model) => model.filePath === params.modelPath);
 
   const handleStart = async () => {
     const res = await rvcBackendBridge.startRealtimeConversion(params);
@@ -134,7 +155,10 @@ export function RealtimeView({
     }
   };
 
-  const totalLatencyMs = Math.round((params.blockTime + params.crossfadeLength) * 1000);
+  const totalLatencyMs =
+    status?.estimatedLatencyMs != null
+      ? Math.round(status.estimatedLatencyMs)
+      : Math.round((params.blockTime + params.crossfadeLength) * 1000);
 
   return (
     <div className="space-y-6">
@@ -266,6 +290,23 @@ export function RealtimeView({
               onChange={(checked) => setParams((p) => ({...p, exclusiveMode: checked}))}
             />
 
+            {models.length > 0 && (
+              <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24]">
+                <SelectField
+                  id="rt-scanned-model"
+                  label={tr('Model from list', 'انتخاب مدل از فهرست')}
+                  value={params.modelPath}
+                  options={[
+                    {value: '', label: '—'},
+                    ...models.map((model) => ({value: model.filePath, label: model.name})),
+                  ]}
+                  onChange={(v) => {
+                    const paired = models.find((model) => model.filePath === v)?.associatedIndexPath ?? '';
+                    setParams((p) => ({...p, modelPath: v, indexPath: paired || p.indexPath, speakerId: 0}));
+                  }}
+                />
+              </div>
+            )}
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] grid grid-cols-1 sm:grid-cols-2 gap-4">
               <PathInputField
                 id="rt-model-path"
@@ -283,14 +324,63 @@ export function RealtimeView({
               />
             </div>
 
+            <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              {selectedModel?.speakerInfo?.length ? (
+                <SelectField
+                  id="rt-speaker"
+                  label={tr('Speaker', 'گوینده')}
+                  value={String(params.speakerId)}
+                  options={selectedModel.speakerInfo.map((speaker) => ({
+                    value: String(speaker.id),
+                    label: `${speaker.id} — ${speaker.name}`,
+                  }))}
+                  onChange={(v) => setParams((p) => ({...p, speakerId: Number(v)}))}
+                />
+              ) : (
+                <div className="space-y-1.5">
+                  <label htmlFor="rt-speaker-id" className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    {tr('Speaker ID (0–109)', 'شناسه‌ی گوینده (۰ تا ۱۰۹)')}
+                  </label>
+                  <input id="rt-speaker-id" dir="ltr" type="number" min={0} max={109}
+                    value={params.speakerId}
+                    onChange={(e) => setParams((p) => ({...p, speakerId: Math.min(109, Math.max(0, Number(e.target.value) || 0))}))}
+                    className="w-full h-9 px-3 font-mono text-xs rounded-md bg-white dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429] tabular-nums" />
+                </div>
+              )}
+              <ToggleParameter
+                id="rt-record"
+                label={tr('Record converted output', 'ضبط خروجی تبدیل‌شده')}
+                description={tr(
+                  'Saves the live converted voice to a WAV file in the app outputs folder.',
+                  'صدای تبدیل‌شده‌ی زنده را در فایل WAV در پوشه‌ی خروجی‌های برنامه ذخیره می‌کند.'
+                )}
+                checked={params.recordOutput}
+                onChange={(checked) => setParams((p) => ({...p, recordOutput: checked}))}
+              />
+            </div>
+            {status?.recordPath && (
+              <p dir="ltr" className="text-[11px] font-mono text-zinc-500">{status.recordPath}</p>
+            )}
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Pitch, formant, index rate, gate, mix and noise reduction apply live while streaming; model, speaker and block timing need a restart.',
+                'گام، فورمنت، نرخ ایندکس، گیت، میکس و کاهش نویز حین پخش زنده اعمال می‌شوند؛ مدل، گوینده و زمان‌بندی بلاک نیاز به شروع دوباره دارند.'
+              )}
+            </p>
+
             <div className="pt-2 grid grid-cols-3 gap-3 border-t border-zinc-100 dark:border-[#1E1E24]">
               <div>
                 <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {tr('Configured Buffer', 'بافر تنظیم‌شده')}
+                  {tr('Estimated Latency', 'تأخیر برآوردی')}
                 </div>
                 <div dir="ltr" className="mt-0.5 font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums text-start">
                   {totalLatencyMs} ms
                 </div>
+                {status?.blockMs != null && (
+                  <div dir="ltr" className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                    block {status.blockMs} + crossfade {status.crossfadeMs} + inference {status.inferenceMs ?? '--'} ms
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -392,15 +482,11 @@ export function RealtimeView({
               />
             </div>
 
-            <StudioSegmentedControl
-              label={tr('Pitch Detection Engine', 'موتور تشخیص گام')}
-              value={params.f0Method}
-              options={livePitchOptions}
-              hint={tr(
-                'FCPE or RMVPE recommended for live voice streams.',
-                'الگوریتم FCPE یا RMVPE برای استریم زنده پیشنهاد می‌شود.'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch detection: AstraF0 (automatic, streaming). F0 models need astraf0.pt from System & Dependencies; no-F0 models run without it.',
+                'تشخیص گام با AstraF0 به‌صورت خودکار و جریانی انجام می‌شود. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند؛ مدل‌های بدون F0 بدون آن اجرا می‌شوند.'
               )}
-              onChange={(v) => setParams((p) => ({...p, f0Method: v as PitchMethod}))}
             />
           </div>
 
@@ -452,7 +538,7 @@ export function RealtimeView({
 
             <SliderParameter
               id="rt-cpu-threads"
-              label={tr('I/O & Harvest CPU Threads', 'تعداد رشته‌های CPU')}
+              label={tr('CPU Threads', 'تعداد رشته‌های CPU')}
               value={params.cpuThreads}
               min={1}
               max={16}
@@ -486,8 +572,8 @@ export function RealtimeView({
 
             <Phase1ReadinessNote
               message={tr(
-                'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first (Linux also needs the system libportaudio2 package). The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
-                'تبدیل زنده در یک ورکر جداگانه روی sounddevice/PortAudio اجرا می‌شود. اول وابستگی sounddevice-portaudio را نصب کنید (روی لینوکس بسته سیستمی libportaudio2 هم لازم است). رسید شروع، مسیر لاگ ورکر را دارد و زمان‌بندی زنده از heartbeat ورکر می‌آید.'
+                'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first. The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
+                'تبدیل زنده در یک پردازش جداگانه با sounddevice/PortAudio اجرا می‌شود. ابتدا وابستگی sounddevice-portaudio را نصب کنید. رسید شروع، مسیر لاگ پردازش را نشان می‌دهد و زمان‌بندی زنده از ضربان همان پردازش می‌رسد.'
               )}
             />
           </div>

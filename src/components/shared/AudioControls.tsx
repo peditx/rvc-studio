@@ -1,5 +1,5 @@
-import React, {useRef} from 'react';
-import {AlertCircle, FolderOpen, Play, RotateCcw, Square, Terminal, X} from 'lucide-react';
+import React, {useRef, useState} from 'react';
+import {AlertCircle, Copy, FolderOpen, Play, RotateCcw, Square, Terminal, X} from 'lucide-react';
 import {BridgeDispatchResult} from '../../bridges/rvcBackendBridge';
 import {useI18n} from '../../i18n/translations';
 
@@ -603,7 +603,24 @@ interface ActionDispatchNoticeProps {
 
 export function ActionDispatchNotice({receipt, onDismiss}: ActionDispatchNoticeProps) {
   const {tr} = useI18n();
+  const [copied, setCopied] = useState(false);
   if (!receipt) return null;
+
+  // The full receipt text, copyable as-is so it can be sent for diagnosis
+  // together with logs/backend.log from the data folder.
+  const receiptText = [
+    `${receipt.endpointContract}`,
+    receipt.summary,
+    receipt.timestampIso,
+  ].join('\n');
+  const copyReceipt = async () => {
+    try {
+      await navigator.clipboard.writeText(receiptText);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  };
 
   return (
     <div
@@ -628,9 +645,29 @@ export function ActionDispatchNotice({receipt, onDismiss}: ActionDispatchNoticeP
               {receipt.endpointContract}
             </span>
           </div>
-          <p className="text-zinc-700 dark:text-zinc-300 leading-relaxed">{receipt.summary}</p>
+          <p className="text-zinc-700 dark:text-zinc-300 leading-relaxed select-text whitespace-pre-wrap break-words">
+            {receipt.summary}
+          </p>
+          {!receipt.accepted && (
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Details are recorded in logs/backend.log in the data folder.',
+                'جزئیات در فایل logs/backend.log در پوشه‌ی داده ثبت شده است.'
+              )}
+            </p>
+          )}
         </div>
       </div>
+      {!receipt.accepted && (
+        <button
+          type="button"
+          onClick={copyReceipt}
+          className="inline-flex items-center gap-1 h-7 px-2 rounded border border-zinc-200 dark:border-[#26262D] text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-[#1B1B21] shrink-0"
+        >
+          <Copy className="w-3.5 h-3.5" />
+          <span>{copied ? tr('Copied', 'کپی شد') : tr('Copy error', 'کپی خطا')}</span>
+        </button>
+      )}
       <button
         type="button"
         onClick={onDismiss}

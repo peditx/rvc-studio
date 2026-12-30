@@ -1,8 +1,11 @@
 export type WorkspaceSectionId =
+  | 'start'
   | 'voice-conversion'
   | 'realtime'
   | 'audio-separation'
+  | 'final-mix'
   | 'training-pipeline'
+  | 'recording-studio'
   | 'model-workshop'
   | 'system-dependencies'
   | 'global-settings';
@@ -19,8 +22,7 @@ export type RvcFeatureTag =
   | 'Index Creation'
   | 'Model Export & Conversion';
 
-export type PitchMethod = 'rmvpe' | 'fcpe' | 'crepe' | 'harvest' | 'pm';
-export type TrainingPitchMethod = 'rmvpe' | 'rmvpe_gpu' | 'harvest' | 'pm' | 'dio';
+// Pitch extraction is AstraF0 only upstream; there is no method type.
 export type RvcVersion = 'v1' | 'v2';
 export type RvcSampleRate = '32k' | '40k' | '48k';
 export type AudioOutputFormat = 'wav' | 'flac' | 'mp3' | 'm4a';
@@ -29,14 +31,11 @@ export interface VoiceConversionParams {
   modelPath: string;
   speakerId: number;
   inputAudioPath: string;
+  outputDir: string;
   indexPath: string;
   autoMatchIndex: boolean;
   f0UpKey: number;
-  f0Method: PitchMethod;
-  crepeHopLength: number;
-  f0FilePath: string;
   indexRate: number;
-  filterRadius: number;
   resampleSr: number;
   rmsMixRate: number;
   protect: number;
@@ -58,11 +57,10 @@ export interface BatchConversionParams {
   speakerId: number;
   inputDir: string;
   outputDir: string;
+  recursive: boolean;
   indexPath: string;
   f0UpKey: number;
-  f0Method: PitchMethod;
   indexRate: number;
-  filterRadius: number;
   resampleSr: number;
   rmsMixRate: number;
   protect: number;
@@ -81,7 +79,6 @@ export interface RealtimeParams {
   thresholdDb: number;
   pitch: number;
   formantShift: number;
-  f0Method: PitchMethod;
   indexRate: number;
   rmsMixRate: number;
   blockTime: number;
@@ -90,6 +87,7 @@ export interface RealtimeParams {
   cpuThreads: number;
   inputNoiseReduce: boolean;
   outputNoiseReduce: boolean;
+  recordOutput: boolean;
 }
 
 export interface RealtimeDeviceInfo {
@@ -116,6 +114,13 @@ export interface RealtimeSessionStatus {
   updatedAt: number | null;
   error: string | null;
   samplerate: number | null;
+  blockMs: number | null;
+  extraMs: number | null;
+  crossfadeMs: number | null;
+  estimatedLatencyMs: number | null;
+  recordPath: string;
+  speakerId: number | null;
+  liveParams: Record<string, unknown> | null;
 }
 
 export interface Uvr5Params {
@@ -124,8 +129,20 @@ export interface Uvr5Params {
   modelName: string;
   vocalsOutputDir: string;
   instrumentalOutputDir: string;
-  aggressiveness: number;
   outputFormat: AudioOutputFormat;
+}
+
+export type MixOutputFormat = 'wav' | 'mp3' | 'flac';
+
+export interface FinalMixParams {
+  vocalPath: string;
+  instrumentalPath: string;
+  outputDir: string;
+  outputName: string;
+  vocalGainDb: number;
+  instrumentalGainDb: number;
+  outputFormat: MixOutputFormat;
+  preventClipping: boolean;
 }
 
 export interface Uvr5ModelStatus {
@@ -133,6 +150,8 @@ export interface Uvr5ModelStatus {
   missingFiles: string[];
   downloadBytes: number;
 }
+
+export type TrainingMode = 'single' | 'multi';
 
 export interface DatasetPrepParams {
   expName: string;
@@ -143,6 +162,7 @@ export interface DatasetPrepParams {
   cpuProcesses: number;
   normalizeLoudness: boolean;
   maxSliceSeconds: number;
+  trainingMode: TrainingMode;
 }
 
 export interface FeatureExtractionParams {
@@ -150,9 +170,6 @@ export interface FeatureExtractionParams {
   version: RvcVersion;
   ifF0: boolean;
   gpuIndices: string;
-  f0Method: TrainingPitchMethod;
-  cpuThreads: number;
-  rmvpeGpuMode: boolean;
 }
 
 export interface TrainingParams {
@@ -170,6 +187,36 @@ export interface TrainingParams {
   pretrainedGPath: string;
   pretrainedDPath: string;
   gpus: string;
+  baseModelPath: string;
+  resumeMode: '' | 'resume' | 'fresh';
+  buildIndexAfterTraining: boolean;
+  trainingMode: TrainingMode;
+}
+
+export interface OneClickTrainingParams {
+  expName: string;
+  sampleRate: RvcSampleRate;
+  version: RvcVersion;
+  ifF0: boolean;
+  trainsetDir: string;
+  cpuProcesses: number;
+  normalizeLoudness: boolean;
+  maxSliceSeconds: number;
+  gpuIndices: string;
+  speakerId: number;
+  totalEpoch: number;
+  saveEveryEpoch: number;
+  batchSize: number;
+  cacheDataInGpu: boolean;
+  saveOnlyLatest: boolean;
+  saveEveryWeights: boolean;
+  pretrainedGPath: string;
+  pretrainedDPath: string;
+  gpus: string;
+  baseModelPath: string;
+  resumeMode: '' | 'resume' | 'fresh';
+  trainingMode: TrainingMode;
+  indexAlgorithm: 'IndexIVFFlat' | 'IndexFlatL2';
 }
 
 export interface IndexBuildParams {
@@ -177,6 +224,7 @@ export interface IndexBuildParams {
   version: RvcVersion;
   featureDir: string;
   indexAlgorithm: 'IndexIVFFlat' | 'IndexFlatL2';
+  trainingMode: TrainingMode;
 }
 
 export interface ModelInventoryEntry {
@@ -184,10 +232,15 @@ export interface ModelInventoryEntry {
   name: string;
   fileName: string;
   filePath: string;
-  version: RvcVersion;
-  sampleRate: RvcSampleRate;
-  ifF0: boolean;
+  relativePath: string;
+  // 'unknown' when the file is identified but PyTorch is not installed
+  // to read its metadata; never guessed.
+  version: RvcVersion | 'unknown';
+  sampleRate: RvcSampleRate | 'unknown';
+  ifF0: boolean | null;
+  metadataKnown: boolean;
   associatedIndexPath: string;
+  speakerInfo?: Array<{id: number; name: string}>;
   sizeLabel: string;
   modifiedLabel: string;
   note: string;
@@ -198,12 +251,30 @@ export interface CheckpointEntry {
   expName: string;
   generatorFile: string;
   discriminatorFile: string;
-  epoch: number;
+  epoch: number | null;
   step: number;
   sampleRate: RvcSampleRate;
   version: RvcVersion;
-  ifF0: boolean;
+  ifF0: boolean | null;
   sizeLabel: string;
+}
+
+export interface PretrainedVariant {
+  version: RvcVersion;
+  ifF0: boolean;
+  sampleRate: RvcSampleRate;
+  kind: 'G' | 'D';
+  fileName: string;
+  present: boolean;
+  filePath: string;
+}
+
+export interface ModelInventory {
+  models: ModelInventoryEntry[];
+  checkpoints: CheckpointEntry[];
+  indices: IndexFileEntry[];
+  pretrained?: {variants: PretrainedVariant[]; presentCount: number; totalCount: number};
+  syncedOutputs?: string[];
 }
 
 export interface IndexFileEntry {
@@ -211,7 +282,7 @@ export interface IndexFileEntry {
   fileName: string;
   filePath: string;
   expName: string;
-  version: RvcVersion;
+  version: RvcVersion | 'unknown';
   vectorCount: string;
   sizeLabel: string;
 }
@@ -222,7 +293,6 @@ export interface ModelMergeParams {
   alpha: number;
   saveName: string;
   sampleRate: RvcSampleRate;
-  ifF0: boolean;
   version: RvcVersion;
   info: string;
 }
@@ -231,7 +301,6 @@ export interface ModelExtractParams {
   checkpointPath: string;
   saveName: string;
   sampleRate: RvcSampleRate;
-  ifF0: boolean;
   version: RvcVersion;
   info: string;
 }
@@ -244,7 +313,7 @@ export interface ModelOnnxExportParams {
 }
 
 export interface GlobalConfigParams {
-  device: 'auto' | 'cuda:0' | 'cuda:1' | 'mps' | 'dml' | 'xpu' | 'cpu';
+  device: 'auto' | 'cuda:0' | 'cuda:1' | 'dml' | 'cpu';
   isHalf: boolean;
   xPad: number;
   xQuery: number;
@@ -253,18 +322,18 @@ export interface GlobalConfigParams {
   weightRoot: string;
   weightUvr5Root: string;
   indexRoot: string;
-  rmvpeRoot: string;
-  hubertPath: string;
+  downloadRoot: string;
+  recordingsRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
 }
 
 /* ---------- System & Dependency Center Types ---------- */
 
-export type OperatingSystem = 'windows' | 'linux' | 'macos' | 'unprobed';
+export type OperatingSystem = 'windows' | 'unprobed';
 export type CpuArch = 'x86_64' | 'arm64' | 'unprobed';
-export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'apple' | 'none' | 'unprobed';
-export type AcceleratorBackend = 'cuda' | 'rocm' | 'directml' | 'xpu' | 'mps' | 'cpu' | 'unprobed';
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unprobed';
+export type AcceleratorBackend = 'cuda' | 'directml' | 'cpu' | 'unprobed';
 
 export interface SystemProfile {
   id: string;
@@ -295,6 +364,7 @@ export type DependencyCategory =
   | 'Essential Runtime'
   | 'Voice Conversion'
   | 'Model Training'
+  | 'Model Export & Conversion'
   | 'GPU Acceleration'
   | 'Audio Processing'
   | 'Real-Time Voice Conversion'
@@ -327,7 +397,7 @@ export type DependencyLifecycleState =
 export type VerificationStatus =
   | 'Awaiting Backend'
   | 'Pending Verification'
-  | 'Verified (SHA-256 & Import OK)'
+  | 'Checked on Disk by Backend'
   | 'Verification Failed'
   | 'Incompatible Build';
 
@@ -354,6 +424,23 @@ export interface DependencyStatusEntry {
   active?: boolean;
   detectedVersion: string;
   detail: string;
+  // Real cause of the last failed download/install (host, HTTP reason,
+  // pip tail); empty when no attempt has failed yet.
+  lastError?: string;
+}
+
+export interface TaskProgress {
+  stageIndex: number | null;
+  stageCount: number | null;
+  stageLabel: string;
+  epoch: number | null;
+  epochPercent: number | null;
+  percent: number | null;
+  overallPercent?: number;
+  detail: string;
+  current?: number;
+  total?: number;
+  results?: Array<{input: string; relativePath: string; output: string; ok: boolean; error: string}>;
 }
 
 export interface TaskInfo {
@@ -361,9 +448,38 @@ export interface TaskInfo {
   exitCode: number | null;
   logPath: string;
   logTail: string;
+  outputs?: string[];
+  progress?: TaskProgress;
+  result?: Record<string, unknown> | null;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;
+
+// Live shape of GET /api/dependencies/progress: real backend state for the
+// install-all plan and the single active download/install operation.
+export interface DependencyOperationProgress {
+  file?: string;
+  percent?: number | null;
+  detail?: string;
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+}
+
+export interface InstallAllProgress {
+  state: 'idle' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
+  current: string;
+  completed: Array<{dependencyId: string; detail: string}>;
+  failed: Array<{dependencyId: string; error: string}>;
+  optionalFailed: Array<{dependencyId: string; error: string}>;
+  total: number;
+  detail: string;
+}
+
+export interface DependencyProgressPayload {
+  active: string[];
+  operations: Record<string, DependencyOperationProgress>;
+  installAll: InstallAllProgress;
+}
 
 export interface DependencyRuntimeView {
   item: DependencyCatalogItem;
@@ -372,8 +488,53 @@ export interface DependencyRuntimeView {
   detectedVersion: string;
   compatibilityNote: string;
   isRelevantToHardware: boolean;
-  downloadProgress: number;
-  installProgress: number;
   verificationStatus: VerificationStatus;
   errorDetails?: string;
+}
+
+export interface RecordingEntry {
+  path: string;
+  fileName: string;
+  category: string;
+  project: string;
+  tags: string[];
+  selected: boolean;
+  createdIso: string;
+  sizeLabel: string;
+  durationSeconds: number | null;
+  // True when the take is registered in place from the user's own folder;
+  // the backend always sends it (False for takes inside recordingsRoot).
+  external: boolean;
+}
+
+export interface VoiceProjectCategory {
+  id: string;
+  labelEn: string;
+  labelFa: string;
+  count: number;
+  seconds: number;
+  selectedSeconds: number;
+}
+
+export interface VoiceProjectPilotItem {
+  id: string;
+  labelEn: string;
+  labelFa: string;
+  targetSeconds: number;
+  seconds: number;
+  done: boolean;
+}
+
+export interface VoiceProjectSummary {
+  id: string;
+  expName: string;
+  titleEn: string;
+  titleFa: string;
+  count: number;
+  totalSeconds: number;
+  selectedSeconds: number;
+  fullTargetMinSeconds: number;
+  fullTargetMaxSeconds: number;
+  categories: VoiceProjectCategory[];
+  pilot: VoiceProjectPilotItem[];
 }

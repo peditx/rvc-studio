@@ -35,8 +35,8 @@ export function GlobalSettingsView({
     weightRoot: 'assets/weights',
     weightUvr5Root: 'assets/pymss_weights',
     indexRoot: 'logs',
-    rmvpeRoot: 'assets/rmvpe',
-    hubertPath: 'assets/hubert_base/pytorch_model.bin',
+    downloadRoot: '',
+    recordingsRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
   });
@@ -193,9 +193,7 @@ export function GlobalSettingsView({
               {value: 'auto', label: tr('Auto-Detect Best Accelerator', 'انتخاب خودکار بهترین شتاب‌دهنده')},
               {value: 'cuda:0', label: 'CUDA GPU 0 (cuda:0)'},
               {value: 'cuda:1', label: 'CUDA GPU 1 (cuda:1)'},
-              {value: 'mps', label: 'Apple Silicon Metal (mps)'},
               {value: 'dml', label: 'DirectML (dml)'},
-              {value: 'xpu', label: 'Intel XPU (xpu)'},
               {value: 'cpu', label: tr('CPU Only (cpu)', 'فقط پردازنده مرکزی (cpu)')},
             ]}
             onChange={(v) =>
@@ -210,8 +208,8 @@ export function GlobalSettingsView({
               'محاسبات نیم‌دقت (is_half / FP16)'
             )}
             description={tr(
-              'Reduces VRAM usage and accelerates inference on RTX/ROCm GPUs. Disable (FP32) on GTX 16xx, DirectML, or CPU-only systems.',
-              'مصرف VRAM را کاهش داده و سرعت پردازش را در کارت‌های RTX و ROCm افزایش می‌دهد. در GTX 16xx، DirectML یا CPU غیرفعال (FP32) شود.'
+              'Reduces VRAM usage and accelerates inference on RTX GPUs. Disable (FP32) on GTX 16xx, DirectML, or CPU-only systems.',
+              'مصرف VRAM را کاهش داده و سرعت پردازش را در کارت‌های RTX افزایش می‌دهد. در GTX 16xx، DirectML یا CPU غیرفعال (FP32) شود.'
             )}
             checked={config.isHalf}
             onChange={(checked) => setConfig((c) => ({...c, isHalf: checked}))}
@@ -308,16 +306,40 @@ export function GlobalSettingsView({
             />
 
             <PathInputField
-              id="cfg-rmvpe-root"
-              label={tr('RMVPE Weights Directory (rmvpe_root)', 'پوشه وزن RMVPE (rmvpe_root)')}
-              value={config.rmvpeRoot}
-              placeholder="assets/rmvpe"
-              onChange={(v) => setConfig((c) => ({...c, rmvpeRoot: v}))}
+              id="cfg-download-root"
+              label={tr('Download Folder (download_root)', 'پوشه‌ی دانلودها (download_root)')}
+              value={config.downloadRoot ?? ''}
+              placeholder="downloads"
+              onChange={(v) => setConfig((c) => ({...c, downloadRoot: v}))}
               onBrowseRequest={async () => {
                 const path = await pickFolder();
-                if (path) setConfig((c) => ({...c, rmvpeRoot: path}));
+                if (path) setConfig((c) => ({...c, downloadRoot: path}));
               }}
             />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Downloaded staging files go here; voice models download into the Voice Weights Directory above and are recognised from there. The choice is saved and used for later downloads.',
+                'فایل‌های دانلودشده اینجا ذخیره می‌شوند؛ مدل‌های صدا در پوشه‌ی مدل‌های صدا (بالا) دانلود و از همان‌جا شناسایی می‌شوند. این انتخاب ذخیره می‌شود و برای دانلودهای بعدی هم استفاده می‌شود.'
+              )}
+            </p>
+
+            <PathInputField
+              id="cfg-recordings-root"
+              label={tr('Samples & Recordings Folder (recordings_root)', 'پوشه‌ی سمپل‌ها و ضبط‌ها (recordings_root)')}
+              value={config.recordingsRoot ?? ''}
+              placeholder={tr('Empty = data folder / recordings', 'خالی = پوشه‌ی داده / recordings')}
+              onChange={(v) => setConfig((c) => ({...c, recordingsRoot: v}))}
+              onBrowseRequest={async () => {
+                const path = await pickFolder();
+                if (path) setConfig((c) => ({...c, recordingsRoot: path}));
+              }}
+            />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Changing it here only points new recordings at the new folder; existing takes are not moved. In the Recording Studio you can change the folder and explicitly choose to move existing takes there too.',
+                'تغییر اینجا فقط ضبط‌های تازه را به پوشه‌ی جدید می‌برد و ضبط‌های قبلی منتقل نمی‌شوند. در استودیو ضبط می‌توانی پوشه را عوض کنی و صریحاً انتخاب کنی ضبط‌های قبلی هم منتقل شوند.'
+              )}
+            </p>
 
             <PathInputField
               id="cfg-ffmpeg"

@@ -1,41 +1,4 @@
-import {
-  AudioOutputFormat,
-  PitchMethod,
-  RvcSampleRate,
-  RvcVersion,
-  TrainingPitchMethod,
-} from '../types/rvc';
-
-export const PITCH_METHODS: Array<{
-  value: PitchMethod;
-  label: string;
-  description: string;
-}> = [
-  {
-    value: 'rmvpe',
-    label: 'RMVPE (Recommended)',
-    description: 'Deep vocal pitch estimation; crisp speech and singing F0 with low artifacts.',
-  },
-  {
-    value: 'fcpe',
-    label: 'FCPE (Fast Context)',
-    description: 'Ultra-low-latency neural pitch estimation suited for real-time and fast batch runs.',
-  },
-  {
-    value: 'pm',
-    label: 'PM (Parselmouth)',
-    description: 'Fast CPU Praat autocorrelation estimator; lowest compute overhead.',
-  },
-];
-
-export const TRAINING_PITCH_METHODS: Array<{
-  value: TrainingPitchMethod;
-  label: string;
-}> = [
-  {value: 'rmvpe_gpu', label: 'rmvpe_gpu (Recommended on GPU)'},
-  {value: 'rmvpe', label: 'rmvpe (CPU/Single)'},
-  {value: 'pm', label: 'pm (Fast CPU)'},
-];
+import {AudioOutputFormat, RvcSampleRate, RvcVersion} from '../types/rvc';
 
 export const SAMPLE_RATES: Array<{value: RvcSampleRate; label: string}> = [
   {value: '32k', label: '32k (32,000 Hz)'},

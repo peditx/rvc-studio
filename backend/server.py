@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Local, authenticated FastAPI adapter for the bundled RVC engine."""
 
+import base64
 import copy
 import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 import platform
 import re
@@ -17,11 +19,12 @@ import sys
 import tarfile
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import wave
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -33,13 +36,56 @@ from fastapi.responses import FileResponse, JSONResponse
 BASE_DIR = Path(__file__).resolve().parent
 UPSTREAM_DIR = BASE_DIR / "rvc"
 PRODUCTION = bool(os.getenv("RVC_DATA_DIR"))
+def sanitize_python_env(environ=None):
+    """Pin child Python processes to this runtime.
+
+    A PYTHONHOME/PYTHONPATH inherited from the user's environment can
+    redirect the bundled interpreter (and every training/conversion child
+    it spawns) to an unrelated install folder without a Lib, which dies
+    in init_fs_encoding with "No module named 'encodings'".
+    """
+    env = os.environ if environ is None else environ
+    env["PYTHONHOME"] = sys.prefix
+    for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
+                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        env.pop(key, None)
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+sanitize_python_env()
+
 DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser().resolve()
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")
-AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma"}
+AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".webm"}
 OUTPUT_FORMATS = {"wav", "flac", "mp3", "m4a"}
 SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
+
+# Upstream 18fe9fc8 replaced every pitch extractor (pm/rmvpe/fcpe) with
+# AstraF0 0.1.0: bundled code in infer/astraf0, weights at
+# assets/astraf0.pt, F0 cache records stamped with this identifier
+# (train/feature_cache.py F0_CACHE_ID). The checkpoint is pinned to the
+# official KdaiP/AstraF0 commit the upstream README names; size and git
+# blob SHA-1 verify what this app downloads.
+ASTRAF0_DEPENDENCY_ID = "astraf0-weights"
+ASTRAF0_URL = "https://raw.githubusercontent.com/KdaiP/AstraF0/f1b4d62dc9e71cae825133b83aad1dfa58d81478/astraf0/astraf0.pt"
+ASTRAF0_SIZE = 4335412
+ASTRAF0_BLOB_SHA1 = "c55613ce55bdfd1416a8e6f77c69c46ecafb4c29"
+ASTRAF0_CACHE_ID = "astraf0-0.1.0"
+
+# The desktop shell redirects stderr to logs/backend.log in the data
+# folder. Everything a user might need to send for diagnosis — failed
+# operations with their cause, not just uvicorn access lines — goes
+# through this logger so it lands in that file.
+LOGGER = logging.getLogger("rvc-studio")
+if not LOGGER.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    LOGGER.addHandler(_handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
 
 
 def _copy_newer(source, destination):
@@ -71,10 +117,23 @@ if str(ENGINE_DIR) not in sys.path:
 os.chdir(ENGINE_DIR)
 
 
+def download_root():
+    """User-chosen folder for downloaded files (Settings > download folder).
+
+    Model downloads go to weightRoot and dependency weights to their asset
+    folders; staging archives such as mute.zip land here instead of a
+    hard-coded data/downloads path.
+    """
+    root = Path(CONFIG.get("downloadRoot") or (DATA_DIR / "downloads")).expanduser()
+    if not root.is_absolute():
+        root = DATA_DIR / root
+    return root.resolve()
+
+
 def ensure_dirs():
     for path in (DATA_DIR / "outputs", DATA_DIR / "logs", DATA_DIR / "tasks", DATA_DIR / "downloads"):
         path.mkdir(parents=True, exist_ok=True)
-    for path in ("assets/weights", "assets/indices", "assets/rmvpe", "assets/hubert_base", "assets/pretrained_v2", "logs"):
+    for path in ("assets/weights", "assets/indices", "assets/hubert_base", "assets/pretrained", "assets/pretrained_v2", "logs"):
         (ENGINE_DIR / path).mkdir(parents=True, exist_ok=True)
 
 
@@ -84,16 +143,19 @@ def default_config():
         "weightRoot": str(ENGINE_DIR / "assets/weights"),
         "weightUvr5Root": str(ENGINE_DIR / "assets/pymss_weights"),
         "indexRoot": str(ENGINE_DIR / "logs"),
-        "rmvpeRoot": str(ENGINE_DIR / "assets/rmvpe"),
-        "hubertPath": str(ENGINE_DIR / "assets/hubert_base"),
+        "downloadRoot": str(DATA_DIR / "downloads"),
+        # Empty means DATA_DIR/recordings; the user may point samples and
+        # recordings at any folder (see /api/recordings/root).
+        "recordingsRoot": "",
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
     }
 
 
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
-    "weightRoot": str, "weightUvr5Root": str, "indexRoot": str, "rmvpeRoot": str,
-    "hubertPath": str, "ffmpegBinaryPath": str, "language": str,
+    "weightRoot": str, "weightUvr5Root": str, "indexRoot": str,
+    "downloadRoot": str, "recordingsRoot": str,
+    "ffmpegBinaryPath": str, "language": str,
 }
 
 
@@ -130,7 +192,19 @@ def load_config(path=None):
     if config_path.is_file():
         with config_path.open(encoding="utf-8") as handle:
             saved = json.load(handle)
-        if type(saved) is not dict or set(saved) - set(CONFIG_SCHEMA):
+        if type(saved) is not dict:
+            raise ValueError("Config contains unknown fields or is not an object")
+        # rmvpeRoot belonged to the retired RMVPE extractor; an existing
+        # config carrying it must load (and drop it), not brick the app.
+        saved.pop("rmvpeRoot", None)
+        # hubertPath was never read by the engine (HuBERT loads from the
+        # fixed assets/hubert_base folder); drop it instead of bricking.
+        saved.pop("hubertPath", None)
+        # XPU/mps have no dependency pack in this Windows app; a config
+        # that selected one falls back to auto instead of failing saves.
+        if saved.get("device") in {"xpu", "mps"}:
+            saved["device"] = "auto"
+        if set(saved) - set(CONFIG_SCHEMA):
             raise ValueError("Config contains unknown fields or is not an object")
         parse_body({key: CONFIG_SCHEMA[key] for key in saved}, saved)
         result.update(saved)
@@ -142,7 +216,6 @@ def apply_config(value):
     os.environ["weight_pymss_root"] = value["weightUvr5Root"]
     os.environ["index_root"] = value["indexRoot"]
     os.environ["outside_index_root"] = str(ENGINE_DIR / "assets/indices")
-    os.environ["rmvpe_root"] = value["rmvpeRoot"]
     binary = Path(value["ffmpegBinaryPath"]).expanduser()
     extra_paths = [str(DATA_DIR / "bin")]
     if binary.parent != Path("."):
@@ -157,7 +230,7 @@ apply_config(CONFIG)
 
 def save_config(value, path=None):
     parse_body(CONFIG_SCHEMA, value)
-    if value["device"] not in {"auto", "cuda:0", "cuda:1", "mps", "dml", "xpu", "cpu"}:
+    if value["device"] not in {"auto", "cuda:0", "cuda:1", "dml", "cpu"}:
         raise HTTPException(400, "Unsupported device")
     if value["language"] not in {"en_US", "fa_IR"}:
         raise HTTPException(400, "Unsupported language")
@@ -257,6 +330,7 @@ app = FastAPI(title="PeDitX RVC Local Adapter", docs_url=None, redoc_url=None, o
 @app.middleware("http")
 async def authenticate(request: Request, call_next):
     if request.method != "OPTIONS" and not is_authorized(request.headers):
+        LOGGER.warning("Rejected unauthenticated %s %s", request.method, request.url.path)
         return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
     try:
         return await call_next(request)
@@ -264,8 +338,17 @@ async def authenticate(request: Request, call_next):
         # Handled here, inside CORS: a 500 without CORS headers is unreadable by the webview.
         while getattr(error, "exceptions", None):
             error = error.exceptions[0]
-        traceback.print_exc()
+        LOGGER.exception("Unhandled error during %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, error: HTTPException):
+    # Without this, a 409/404 left only an access-log line and the actual
+    # reason was lost; the user had no log to send.
+    log = LOGGER.error if error.status_code >= 500 else LOGGER.warning
+    log("HTTP %s %s %s: %s", error.status_code, request.method, request.url.path, error.detail)
+    return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
 
 
 # Added last so it is the outermost layer: 401 and 500 responses carry CORS headers too.
@@ -280,59 +363,86 @@ app.add_middleware(
 
 
 VOICE_SCHEMA = {
-    "modelPath": str, "speakerId": int, "inputAudioPath": str, "indexPath": str,
-    "autoMatchIndex": bool, "f0UpKey": int, "f0Method": str, "crepeHopLength": int,
-    "f0FilePath": str, "indexRate": (int, float), "filterRadius": int,
+    "modelPath": str, "speakerId": int, "inputAudioPath": str, "outputDir": str, "indexPath": str,
+    "autoMatchIndex": bool, "f0UpKey": int, "indexRate": (int, float),
     "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
 }
 BATCH_SCHEMA = {
-    "modelPath": str, "speakerId": int, "inputDir": str, "outputDir": str, "indexPath": str,
-    "f0UpKey": int, "f0Method": str, "indexRate": (int, float), "filterRadius": int,
+    "modelPath": str, "speakerId": int, "inputDir": str, "outputDir": str, "recursive": bool,
+    "indexPath": str,
+    "f0UpKey": int, "indexRate": (int, float),
     "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
 }
 REALTIME_SCHEMA = {
     "modelPath": str, "indexPath": str, "speakerId": int, "hostApi": str,
     "inputDevice": str, "outputDevice": str, "exclusiveMode": bool, "sampleRate": int,
-    "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float), "f0Method": str,
+    "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float),
     "indexRate": (int, float), "rmsMixRate": (int, float), "blockTime": (int, float),
     "crossfadeLength": (int, float), "extraTime": (int, float), "cpuThreads": int,
-    "inputNoiseReduce": bool, "outputNoiseReduce": bool,
+    "inputNoiseReduce": bool, "outputNoiseReduce": bool, "recordOutput": bool,
 }
+# No aggressiveness: the PyMSS engine has no such parameter, so the field
+# was removed instead of pretending to apply it.
 UVR_SCHEMA = {
     "inputDir": str, "inputFiles": list, "modelName": str, "vocalsOutputDir": str,
-    "instrumentalOutputDir": str, "aggressiveness": int, "outputFormat": str,
+    "instrumentalOutputDir": str, "outputFormat": str,
 }
+# Final mix: the converted (cloned) vocal laid over the instrumental stem,
+# so a finished song comes out of the app without a DAW. Gains are real
+# decibel offsets applied by ffmpeg; preventClipping adds a limiter.
+MIX_SCHEMA = {
+    "vocalPath": str, "instrumentalPath": str, "outputDir": str, "outputName": str,
+    "vocalGainDb": (int, float), "instrumentalGainDb": (int, float),
+    "outputFormat": str, "preventClipping": bool,
+}
+MIX_FORMATS = {"wav", "mp3", "flac"}
 PREPROCESS_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
+    "trainingMode": str,
 }
 EXTRACT_SCHEMA = {
-    "expName": str, "version": str, "ifF0": bool, "gpuIndices": str, "f0Method": str,
-    "cpuThreads": int, "rmvpeGpuMode": bool,
+    "expName": str, "version": str, "ifF0": bool, "gpuIndices": str,
 }
 TRAIN_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "speakerId": int,
     "totalEpoch": int, "saveEveryEpoch": int, "batchSize": int, "cacheDataInGpu": bool,
     "saveOnlyLatest": bool, "saveEveryWeights": bool, "pretrainedGPath": str,
     "pretrainedDPath": str, "gpus": str,
+    # Clone-voice path: a downloaded voice model as the training base,
+    # an explicit resume/fresh choice when checkpoints already exist, and
+    # building the retrieval index right after training.
+    "baseModelPath": str, "resumeMode": str, "buildIndexAfterTraining": bool,
+    "trainingMode": str,
 }
-INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str}
+INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str,
+                "trainingMode": str}
+# One-click training: every stage's fields in one request; the chain runs
+# preprocess -> extract -> train -> index in one cancellable task.
+ONE_CLICK_SCHEMA = {
+    "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
+    "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
+    "gpuIndices": str, "speakerId": int, "totalEpoch": int, "saveEveryEpoch": int,
+    "batchSize": int, "cacheDataInGpu": bool, "saveOnlyLatest": bool,
+    "saveEveryWeights": bool, "pretrainedGPath": str, "pretrainedDPath": str,
+    "gpus": str, "baseModelPath": str, "resumeMode": str, "trainingMode": str,
+    "indexAlgorithm": str,
+}
+# Merge/extract carry no ifF0: upstream process_ckpt derives it from the
+# pitch embedding present in the weights themselves.
 MERGE_SCHEMA = {
     "modelAPath": str, "modelBPath": str, "alpha": (int, float), "saveName": str,
-    "sampleRate": str, "ifF0": bool, "version": str, "info": str,
+    "sampleRate": str, "version": str, "info": str,
 }
 EXTRACT_MODEL_SCHEMA = {
-    "checkpointPath": str, "saveName": str, "sampleRate": str, "ifF0": bool,
+    "checkpointPath": str, "saveName": str, "sampleRate": str,
     "version": str, "info": str,
 }
 ONNX_SCHEMA = {"sourceModelPath": str, "outputOnnxPath": str, "sampleRate": str, "opsetVersion": int}
 
 
-def validate_inference(params, batch=False):
-    if params["f0Method"] not in {"pm", "rmvpe", "fcpe"}:
-        raise HTTPException(400, "This upstream supports only pm, rmvpe and fcpe for inference")
-    if not batch and params.get("f0FilePath"):
-        raise HTTPException(400, "f0FilePath is not supported by this upstream VC pipeline")
+def validate_inference(params):
+    # Pitch extraction is AstraF0 only; there is no method to validate.
     if params["outputFormat"] not in OUTPUT_FORMATS:
         raise HTTPException(400, "Unsupported output format")
     for key, maximum in (("indexRate", 1), ("rmsMixRate", 1), ("protect", 0.5)):
@@ -394,6 +504,10 @@ def _run_task(key, task):
     state = "failed"
     try:
         for index, command in enumerate(task["commands"]):
+            stages = task.get("stages") or []
+            if index < len(stages):
+                log_handle.write(f"\n[stage {index + 1}/{len(task['commands'])} {stages[index]}]\n".encode())
+                log_handle.flush()
             if index:
                 with TASKS_LOCK:
                     if task["cancelled"]:
@@ -414,17 +528,30 @@ def _run_task(key, task):
     except Exception as error:
         log_handle.write(f"\nAdapter task error: {type(error).__name__}: {error}\n".encode())
     finally:
-        log_handle.close()
         output = _log_tail(task["logPath"])
         # train.py exits 0 even when its worker process crashed.
         if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
             state = "failed"
+        outputs = []
+        if state == "succeeded" and not task["cancelled"] and task.get("onComplete"):
+            try:
+                outputs = task["onComplete"]() or []
+                log_handle.write(f"\nOutputs synced: {outputs!r}\n".encode())
+            except Exception as error:
+                state = "failed"
+                log_handle.write(
+                    f"\nOutput sync failed: {type(error).__name__}: {error}\n".encode())
+            output = _log_tail(task["logPath"])
+        log_handle.close()
         with TASKS_LOCK:
             if TASKS.get(key) is task:
                 TASKS.pop(key, None)
                 TASK_RESULTS[key] = {
                     "state": "cancelled" if task["cancelled"] else state, "exitCode": return_code,
                     "logPath": str(task["logPath"]), "logTail": output[-4000:],
+                    "outputs": outputs,
+                    "progress": _task_progress(output),
+                    "result": _task_result(output),
                 }
 
 
@@ -438,7 +565,61 @@ def _log_tail(path, limit=64 * 1024):
         return ""
 
 
-def launch_task(key, commands, log_path, extra_env=None):
+def _task_result(log_text):
+    """Last RESULT {json} line a worker printed, or None."""
+    result = None
+    for line in (log_text or "").splitlines():
+        if line.startswith("RESULT "):
+            try:
+                result = json.loads(line[7:])
+            except ValueError:
+                pass
+    return result
+
+
+def _task_progress(log_text):
+    """Real progress parsed from the task log, never simulated.
+
+    Stage markers come from launch_task/one-click worker, epoch lines
+    from upstream train.py (Chinese i18n keys, English fallback), and
+    PROGRESS {json} lines from the adapter's own workers.
+    """
+    progress = {"stageIndex": None, "stageCount": None, "stageLabel": "",
+                "epoch": None, "epochPercent": None, "percent": None, "detail": ""}
+    for line in (log_text or "").splitlines():
+        stage = re.match(r"\[stage (\d+)/(\d+) ([^\]]+)\]", line.strip())
+        if stage:
+            progress.update({"stageIndex": int(stage.group(1)),
+                             "stageCount": int(stage.group(2)),
+                             "stageLabel": stage.group(3)})
+            continue
+        epoch = re.search(r"(?:训练轮次|Training epoch|Epoch)[:：]?\s*(\d+)\s*\[(\d+(?:\.\d+)?)%\]", line)
+        if epoch:
+            progress.update({"epoch": int(epoch.group(1)),
+                             "epochPercent": float(epoch.group(2))})
+            continue
+        done = re.search(r"====>\s*(?:轮次|Epoch)[:：]?\s*(\d+)", line)
+        if done:
+            progress.update({"epoch": int(done.group(1)), "epochPercent": 100.0})
+            continue
+        if line.startswith("PROGRESS "):
+            try:
+                data = json.loads(line[9:])
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                for key in ("percent", "detail", "epoch", "epochPercent",
+                            "stageLabel", "current", "total", "results"):
+                    if key in data:
+                        progress[key] = data[key]
+    if progress["stageCount"]:
+        base = (progress["stageIndex"] - 1) / progress["stageCount"] * 100
+        within = progress["percent"] if progress["percent"] is not None else 0
+        progress["overallPercent"] = round(base + within / progress["stageCount"], 1)
+    return progress
+
+
+def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stages=None):
     if not commands or any(not isinstance(command, list) for command in commands):
         raise ValueError("commands must be a non-empty list of argv lists")
     # The engine scripts append to preprocess.log etc. themselves, so the captured output needs its own file.
@@ -456,6 +637,7 @@ def launch_task(key, commands, log_path, extra_env=None):
         task = {
             "process": process, "commands": commands, "log": log_handle,
             "cancelled": False, "env": extra_env, "logPath": log_path,
+            "onComplete": on_complete, "stages": stages or [],
         }
         TASKS[key] = task
         thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
@@ -469,9 +651,12 @@ def task_list():
     with TASKS_LOCK:
         tasks = dict(TASK_RESULTS)
         for key, task in TASKS.items():
+            log_text = _log_tail(task["logPath"])
             tasks[key] = {
                 "state": "running", "exitCode": None, "logPath": str(task["logPath"]),
-                "logTail": _log_tail(task["logPath"])[-4000:],
+                "logTail": log_text[-4000:], "outputs": [],
+                "progress": _task_progress(log_text),
+                "result": _task_result(log_text),
             }
     return envelope("tasks.list", "Background task states", {"tasks": tasks})
 
@@ -505,6 +690,28 @@ app.add_event_handler("shutdown", cleanup_tasks)
 
 
 INFERENCE_LOCK = threading.Lock()
+
+
+# The pinned runtime recipe is the torch 2.4.1 family (see
+# MODULE_DEPENDENCIES); other versions are not what this app installs or
+# verifies, so they are honestly reported as unsupported.
+SUPPORTED_TORCH_SPEC = "==2.4.1"
+
+
+def torch_import_version_is_supported(version=None):
+    """True only when an importable torch of the supported version exists.
+
+    With no argument the installed torch is imported; a missing or broken
+    torch is "not supported" (False), never silently OK — callers use this
+    to decide whether torch-dependent paths can run at all.
+    """
+    if version is None:
+        try:
+            import torch
+        except Exception:
+            return False
+        version = getattr(torch, "__version__", "")
+    return _spec_satisfied(str(version), SUPPORTED_TORCH_SPEC)
 
 
 def _torch_load(path):
@@ -556,10 +763,41 @@ def _prepare_vc(params):
     return vc, speaker_id, index_path
 
 
+def _model_uses_f0(model_path):
+    """True when the checkpoint carries a pitch embedding (F0 model).
+
+    Mirrors upstream has_pitch_embedding (any key ending
+    enc_p.emb_pitch.weight) by scanning the checkpoint zip's pickle
+    index — no torch import, so the dependency gate can run before the
+    engine loads. Anything unreadable counts as F0: requiring AstraF0
+    for a model that turns out not to need it is recoverable, starting
+    an F0 conversion without astraf0.pt is a mid-run crash.
+    """
+    try:
+        with zipfile.ZipFile(model_path) as bundle:
+            pickles = [name for name in bundle.namelist() if name.endswith("data.pkl")]
+            if not pickles:
+                return True
+            return b"enc_p.emb_pitch.weight" in bundle.read(pickles[0])
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+        return True
+
+
+def _astraf0_dependencies(model_path_value):
+    """[astraf0-weights] when the selected model needs pitch extraction."""
+    try:
+        model_path = existing_file(model_path_value, ".pth", CONFIG["weightRoot"])
+    except HTTPException:
+        return [ASTRAF0_DEPENDENCY_ID]
+    return [ASTRAF0_DEPENDENCY_ID] if _model_uses_f0(model_path) else []
+
+
 def _convert_one(vc, speaker_id, index_path, params, input_path, output_path):
     from infer.cli import write_audio
+    # Upstream vc_single has no f0_method argument anymore: AstraF0 is
+    # the only pitch extractor, loaded lazily by the pipeline.
     status, result = vc.vc_single(
-        speaker_id, str(input_path), params["f0UpKey"], params["f0Method"], index_path,
+        speaker_id, str(input_path), params["f0UpKey"], index_path,
         params["indexRate"], params["resampleSr"], params["rmsMixRate"], params["protect"],
     )
     if not result or result[0] is None or result[1] is None:
@@ -572,71 +810,132 @@ def _convert_one(vc, speaker_id, index_path, params, input_path, output_path):
 
 def single_conversion(params):
     validate_inference(params)
+    require_dependencies("voice conversion", _inference_dependencies(params))
     input_path = existing_file(params["inputAudioPath"])
     if input_path.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(415, "Unsupported input audio extension")
     ensure_dirs()
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", input_path.stem)[:60] or "audio"
-    output_path = DATA_DIR / "outputs" / f"{stem}_rvc_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    output_dir_value = str(params.get("outputDir") or "").strip()
+    if output_dir_value:
+        output_dir = Path(output_dir_value).expanduser()
+        output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"{stem}_rvc.{params['outputFormat']}"
+        if output_path.exists():
+            output_path = output_dir / f"{stem}_rvc_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    else:
+        output_path = DATA_DIR / "outputs" / f"{stem}_rvc_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    print("PROGRESS " + json.dumps({"percent": 10, "detail": "loading model"}), flush=True)
     with INFERENCE_LOCK:
         vc, speaker_id, index_path = _prepare_vc(params)
+        print("PROGRESS " + json.dumps({"percent": 40, "detail": "converting"}), flush=True)
         status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+    print("PROGRESS " + json.dumps({"percent": 100, "detail": "done"}), flush=True)
     return {"outputPath": str(output_path), "indexPath": index_path, "speakerId": speaker_id, "engineStatus": status}
+
+
+def single_worker(request_path):
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(VOICE_SCHEMA, params)
+    result = single_conversion(params)
+    print("RESULT " + json.dumps(result), flush=True)
+    return 0
+
+
+def _batch_inputs(input_dir, recursive):
+    """Audio files under input_dir, relative paths preserved when recursive."""
+    candidates = input_dir.rglob("*") if recursive else input_dir.iterdir()
+    return sorted(
+        path for path in candidates
+        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS
+        and not path.is_symlink()
+    )
 
 
 def batch_worker(request_path):
     with Path(request_path).open(encoding="utf-8") as handle:
         params = json.load(handle)
     parse_body(BATCH_SCHEMA, params)
-    validate_inference(params, batch=True)
+    validate_inference(params)
     input_dir = existing_dir(params["inputDir"])
     output_dir = Path(params["outputDir"]).expanduser()
     output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
-    if output_dir == input_dir:
-        raise ValueError("outputDir must differ from inputDir to protect source audio")
-    inputs = sorted(path for path in input_dir.iterdir() if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS)
+    if output_dir == input_dir or input_dir in output_dir.parents and params.get("recursive"):
+        raise ValueError("outputDir must differ from inputDir (and not nest inside it when recursive) to protect source audio")
+    inputs = _batch_inputs(input_dir, bool(params.get("recursive")))
     if not inputs:
         raise ValueError("No supported audio files found in inputDir")
     output_dir.mkdir(parents=True, exist_ok=True)
     vc, speaker_id, index_path = _prepare_vc(params)
-    failures = []
-    outputs = []
-    for input_path in inputs:
-        output_path = output_dir / f"{input_path.stem}_rvc.{params['outputFormat']}"
+    results = []
+    for position, input_path in enumerate(inputs, 1):
+        relative = input_path.relative_to(input_dir)
+        target_dir = output_dir / relative.parent
+        target_dir.mkdir(parents=True, exist_ok=True)
+        output_path = target_dir / f"{input_path.stem}_rvc.{params['outputFormat']}"
         if output_path.exists():
-            output_path = output_dir / f"{input_path.stem}_rvc_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+            output_path = target_dir / f"{input_path.stem}_rvc_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+        entry = {"input": str(input_path), "relativePath": str(relative),
+                 "output": str(output_path), "ok": False, "error": ""}
         try:
             status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
-            outputs.append(str(output_path))
+            entry.update({"ok": True, "engineStatus": status})
             print(f"OK {input_path} -> {output_path}\n{status}", flush=True)
         except Exception as error:
-            failures.append(str(input_path))
-            print(f"FAILED {input_path}: {type(error).__name__}: {error}", flush=True)
-    print(json.dumps({"processed": len(inputs), "succeeded": len(outputs), "failed": len(failures), "outputs": outputs}), flush=True)
-    if failures:
-        raise RuntimeError(f"Batch failed for {len(failures)} file(s): {failures}")
+            entry["error"] = f"{type(error).__name__}: {error}"
+            print(f"FAILED {input_path}: {entry['error']}", flush=True)
+        results.append(entry)
+        print("PROGRESS " + json.dumps({
+            "percent": round(position / len(inputs) * 100, 1),
+            "current": position, "total": len(inputs),
+            "detail": str(relative), "results": results,
+        }), flush=True)
+    succeeded = sum(1 for entry in results if entry["ok"])
+    summary = {"processed": len(inputs), "succeeded": succeeded,
+               "failed": len(inputs) - succeeded, "results": results,
+               "outputs": [entry["output"] for entry in results if entry["ok"]]}
+    print("RESULT " + json.dumps(summary), flush=True)
+    if summary["failed"]:
+        raise RuntimeError(f"Batch failed for {summary['failed']} file(s)")
     return 0
 
 
 @app.post("/api/inference/convert")
 def inference_convert(body: dict):
     params = parse_body(VOICE_SCHEMA, body)
-    result = single_conversion(params)
-    summary = "Voice conversion completed"
-    if params["indexRate"] and not result["indexPath"]:
-        summary += " without index retrieval (no matching .index found)"
-    return envelope("inference.single", summary, result)
+    validate_inference(params)
+    require_dependencies("voice conversion", _inference_dependencies(params))
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"single-{task_suffix}.json"
+    request_path.write_text(json.dumps(params), encoding="utf-8")
+    log_path = DATA_DIR / "logs" / f"inference-single-{task_suffix}.log"
+    payload = launch_task(
+        "inference.single",
+        [[sys.executable, str(Path(__file__).resolve()), "--single-worker", str(request_path)]],
+        log_path, {"RVC_WORKER": "1"}, stages=["convert"],
+    )
+    return envelope("inference.single", "Voice conversion started; progress and result arrive via /api/tasks", payload)
+
+
+@app.post("/api/inference/convert/cancel")
+def inference_convert_cancel(body: dict):
+    parse_body({}, body)
+    return envelope("inference.single.cancel", "Conversion process tree cancellation requested", stop_task("inference.single"))
 
 
 @app.post("/api/inference/batch")
 def inference_batch(body: dict):
     params = parse_body(BATCH_SCHEMA, body)
-    validate_inference(params, batch=True)
+    validate_inference(params)
     input_dir = existing_dir(params["inputDir"])
     output_dir = Path(params["outputDir"]).expanduser()
     output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
     if output_dir == input_dir:
         raise HTTPException(400, "outputDir must differ from inputDir")
+    require_dependencies("batch voice conversion", _inference_dependencies(params))
     ensure_dirs()
     task_suffix = uuid.uuid4().hex
     request_path = DATA_DIR / "tasks" / f"batch-{task_suffix}.json"
@@ -644,7 +943,7 @@ def inference_batch(body: dict):
     log_path = DATA_DIR / "logs" / f"inference-batch-{task_suffix}.log"
     payload = launch_task(
         "inference.batch", [[sys.executable, str(Path(__file__).resolve()), "--batch-worker", str(request_path)]],
-        log_path, {"RVC_WORKER": "1"},
+        log_path, {"RVC_WORKER": "1"}, stages=["batch-convert"],
     )
     payload.update({"inputDir": str(input_dir), "outputDir": str(output_dir), "requestPath": str(request_path)})
     return envelope("inference.batch", "Batch conversion started; completion is recorded in logPath", payload)
@@ -658,14 +957,11 @@ def inference_batch_cancel(body: dict):
 
 REALTIME_WORKER = Path(__file__).resolve().parent / "realtime_worker.py"
 REALTIME_STATUS_PATH = DATA_DIR / "tasks" / "realtime-status.json"
-REALTIME_F0_METHODS = {"pm", "rmvpe", "fcpe"}
 
 
 def validate_realtime(params):
-    if params["f0Method"] not in REALTIME_F0_METHODS:
-        raise HTTPException(400, "The upstream real-time engine supports only pm, rmvpe and fcpe")
-    if params["speakerId"] != 0:
-        raise HTTPException(400, "The upstream real-time engine converts speaker 0 only; use a single-speaker model or speaker 0")
+    if not 0 <= params["speakerId"] <= 109:
+        raise HTTPException(400, "speakerId must be 0..109")
     if params["sampleRate"] not in (40000, 48000):
         raise HTTPException(400, "sampleRate must be 40000 (model native) or 48000 (device sync)")
     if not -60 <= params["thresholdDb"] <= 0:
@@ -747,6 +1043,11 @@ def realtime_devices(hostApi: str = ""):
 def realtime_start(body: dict):
     params = parse_body(REALTIME_SCHEMA, body)
     validate_realtime(params)
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile", "sounddevice-portaudio"]
+    required += _astraf0_dependencies(params["modelPath"])
+    if params["indexRate"]:
+        required.append("faiss-index")
+    require_dependencies("real-time conversion", required)
     if not REALTIME_WORKER.is_file():
         raise HTTPException(500, f"Real-time worker not found: {REALTIME_WORKER}")
     snapshot = _realtime_audio_snapshot(params["hostApi"])
@@ -755,6 +1056,18 @@ def realtime_start(body: dict):
     if params["outputDevice"] not in {entry["name"] for entry in snapshot["outputDevices"]}:
         raise HTTPException(400, f"Unknown output device for host API {snapshot['selectedHostApi']}: {params['outputDevice']}")
     model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    summary = _checkpoint_summary(model_path)
+    declared = [item["id"] for item in summary["speakerInfo"]
+                if isinstance(item, dict) and "id" in item]
+    rows = summary["shapes"].get("emb_g.weight", (0,))[0]
+    if declared and params["speakerId"] not in declared:
+        raise HTTPException(
+            400, f"Speaker {params['speakerId']} is not declared by this model; "
+                 f"available speaker ids: {declared}")
+    if rows and params["speakerId"] >= rows:
+        raise HTTPException(
+            400, f"Speaker {params['speakerId']} is outside this model's "
+                 f"speaker embedding ({rows} rows)")
     index_path = ""
     if params["indexPath"]:
         index_path = str(existing_file(params["indexPath"], ".index", CONFIG["indexRoot"]))
@@ -766,7 +1079,12 @@ def realtime_start(body: dict):
         "modelPath": str(model_path),
         "indexPath": index_path,
     }
-    request.update({key: value for key, value in params.items() if key not in {"modelPath", "indexPath", "speakerId"}})
+    request.update({key: value for key, value in params.items() if key not in {"modelPath", "indexPath"}})
+    ensure_dirs()
+    request["controlPath"] = str(DATA_DIR / "tasks" / "realtime-control.json")
+    request["recordPath"] = (
+        str(DATA_DIR / "outputs" / f"realtime_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.wav")
+        if params.get("recordOutput") else "")
     request["hostApi"] = snapshot["selectedHostApi"]
     if not index_path:
         request["indexRate"] = 0  # the engine cannot load a model with a rate but no index
@@ -783,7 +1101,8 @@ def realtime_start(body: dict):
     # so a rejected 409 (session already running) keeps the old status intact.
     if REALTIME_STATUS_PATH.is_file():
         REALTIME_STATUS_PATH.unlink()
-    payload.update({"logPath": str(log_path), "hostApi": snapshot["selectedHostApi"]})
+    payload.update({"logPath": str(log_path), "hostApi": snapshot["selectedHostApi"],
+                    "recordPath": request["recordPath"]})
     return envelope("realtime.start", "Real-time stream worker launched; live state and inference timing arrive from /api/realtime/status", payload)
 
 
@@ -794,6 +1113,38 @@ def realtime_stop(body: dict):
     return envelope("realtime.stop", "Real-time stream cancellation requested", payload)
 
 
+REALTIME_LIVE_SCHEMA = {
+    "pitch": int, "formantShift": (int, float), "indexRate": (int, float),
+    "thresholdDb": (int, float), "rmsMixRate": (int, float),
+    "inputNoiseReduce": bool, "outputNoiseReduce": bool,
+}
+
+
+@app.post("/api/realtime/params")
+def realtime_params(body: dict):
+    """Live parameter change while streaming.
+
+    The worker polls the control file and applies pitch/formant/index
+    rate through the engine's own change_* methods and the gate/mix/
+    noise toggles in its callback. Block/extra/crossfade timing and
+    the model/speaker need a restart and are not accepted here.
+    """
+    params = parse_body(REALTIME_LIVE_SCHEMA, body)
+    probe = {"speakerId": 0, "sampleRate": 40000, "blockTime": 0.25,
+             "crossfadeLength": 0.05, "extraTime": 1.0, "cpuThreads": 4, **params}
+    validate_realtime(probe)
+    with TASKS_LOCK:
+        running = "realtime" in TASKS
+    if not running:
+        raise HTTPException(409, "No real-time session is running")
+    ensure_dirs()
+    control_path = DATA_DIR / "tasks" / "realtime-control.json"
+    temporary = control_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(params), encoding="utf-8")
+    os.replace(temporary, control_path)
+    return envelope("realtime.params", "Live parameters sent to the real-time worker", params)
+
+
 @app.get("/api/realtime/status")
 def realtime_status():
     with TASKS_LOCK:
@@ -801,6 +1152,9 @@ def realtime_status():
     payload = {
         "running": running, "state": "idle", "inferenceMs": None,
         "blocks": 0, "updatedAt": None, "error": None, "samplerate": None,
+        "blockMs": None, "extraMs": None, "crossfadeMs": None,
+        "estimatedLatencyMs": None, "recordPath": "", "speakerId": None,
+        "liveParams": None,
     }
     if REALTIME_STATUS_PATH.is_file():
         try:
@@ -819,6 +1173,494 @@ def realtime_status():
     return envelope("realtime.status", "Real-time session status", payload)
 
 
+DEPENDENCY_DISPLAY_NAMES = {
+    "pytorch-core": "PyTorch Core", "fairseq-core": "Transformers (HuBERT loader)",
+    "hubert-base": "HuBERT Base weights", "astraf0-weights": "AstraF0 pitch weights (astraf0.pt)",
+    "faiss-index": "Faiss",
+    "training-toolkit": "TensorBoard, SciPy, scikit-learn & Matplotlib",
+    "librosa-soundfile": "Librosa & SoundFile",
+    "sounddevice-portaudio": "SoundDevice / PortAudio",
+    "uvr5-weights-pack": "PyMSS separation weights",
+    "pretrained-all": "All pretrained variants (v1/v2, F0/no-F0)",
+    "onnx-export": "ONNX Export (onnx)",
+    "cuda-pytorch-wheel": "CUDA PyTorch wheel",
+    "directml-runtime": "DirectML runtime",
+}
+
+
+def _inference_dependencies(params):
+    """Heavy modules/weights conversion imports, checked before any work.
+
+    An F0 model runs AstraF0 pitch extraction, so astraf0.pt is gated
+    here; a no-F0 model never touches it and is not blocked on it.
+    """
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
+    required += _astraf0_dependencies(params["modelPath"])
+    if params["indexRate"]:
+        required.append("faiss-index")
+    return required
+
+
+def require_dependencies(stage, dependency_ids):
+    """Fail before launch with a readable message, not an engine traceback.
+
+    Presence check only (load=False), the same truth the dependencies page
+    shows; importing here would lock DLLs against a later pip install.
+    """
+    missing = []
+    for dependency_id in dependency_ids:
+        try:
+            verify_dependency(dependency_id, load=False)
+        except Exception as error:
+            name = DEPENDENCY_DISPLAY_NAMES.get(dependency_id, dependency_id)
+            missing.append(f"'{name}' ({dependency_id}): {error}")
+    if missing:
+        detail = (
+            f"Cannot start {stage}: missing dependencies — " + "; ".join(missing)
+            + ". Install them from System & Dependencies, then try again."
+        )
+        LOGGER.warning("Dependency gate blocked %s: %s", stage, detail)
+        raise HTTPException(409, detail)
+
+
+# --- Clone-voice path -------------------------------------------------------
+# A downloaded voice model is an inference checkpoint (weight/config/f0/
+# version/sr); upstream train/train.py loads a training checkpoint and reads
+# torch.load(path)["model"] with a strict state dict. The helpers below adapt
+# the downloaded generator onto the official pretrained generator template of
+# the same version/rate/F0 (which also restores layers inference weights drop,
+# such as enc_q), validate everything before training starts, and pair the
+# official discriminator because downloaded models do not carry one.
+
+RESUME_CONFIRMATION_MARKER = "RESUME_CONFIRMATION_REQUIRED"
+_BROWSER_RECORDING_EXTENSIONS = {".webm", ".opus", ".ogg", ".m4a", ".mp3"}
+
+
+def _ffmpeg_executable():
+    configured = str(CONFIG.get("ffmpegBinaryPath") or "ffmpeg")
+    candidate = Path(configured).expanduser()
+    if candidate.is_file():
+        return str(candidate)
+    bundled = DATA_DIR / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if bundled.is_file():
+        return str(bundled)
+    return shutil.which(configured) or shutil.which("ffmpeg")
+
+
+def _convert_audio_to_wav(source, target):
+    """Convert one recording to mono PCM wav with the app's ffmpeg."""
+    source, target = Path(source), Path(target)
+    ffmpeg = _ffmpeg_executable()
+    if not ffmpeg:
+        raise HTTPException(
+            409,
+            f"Cannot convert {source.name} to WAV: FFmpeg is not installed. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [ffmpeg, "-y", "-i", str(source), "-ac", "1", "-ar", "48000",
+         "-c:a", "pcm_s16le", str(target)],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    if result.returncode or not target.is_file() or not target.stat().st_size:
+        target.unlink(missing_ok=True)
+        tail = (result.stderr or result.stdout or "").strip()[-500:]
+        raise HTTPException(
+            409,
+            f"FFmpeg could not convert {source.name} to WAV for training. {tail}",
+        )
+    return target
+
+
+def _prepare_trainset_for_preprocess(trainset, exp_name):
+    """Browser recordings (webm/opus/...) become wav before preprocess.
+
+    Upstream preprocess is never assumed to read browser formats: when any
+    are present the whole top-level dataset is staged as wav under the
+    experiment folder and that staging folder is what preprocess receives.
+    """
+    trainset = Path(trainset)
+    audio = [path for path in sorted(trainset.iterdir())
+             if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS]
+    if not any(path.suffix.lower() in _BROWSER_RECORDING_EXTENSIONS for path in audio):
+        return trainset
+    staging = ENGINE_DIR / "logs" / exp_name / "dataset_wav"
+    staging.mkdir(parents=True, exist_ok=True)
+    for path in audio:
+        target = staging / f"{path.stem}.wav"
+        if path.suffix.lower() == ".wav":
+            if not target.exists() or target.stat().st_size != path.stat().st_size:
+                shutil.copy2(path, target)
+        elif not target.exists():
+            _convert_audio_to_wav(path, target)
+    LOGGER.info("Dataset for %s staged as WAV in %s", exp_name, staging)
+    return staging
+
+
+def _existing_training_checkpoints(exp_dir):
+    exp_dir = Path(exp_dir)
+    if not exp_dir.is_dir():
+        return []
+    found = []
+    for path in sorted(exp_dir.glob("[GD]_*.pth")):
+        step = path.stem[2:]
+        if step.isdigit() and step != "2333333":
+            found.append(path)
+    return found
+
+
+def _archive_training_checkpoints(exp_dir, checkpoints):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    archive = Path(exp_dir) / f"archived-checkpoints-{stamp}"
+    archive.mkdir(parents=True, exist_ok=True)
+    for path in checkpoints:
+        shutil.move(str(path), str(archive / path.name))
+    LOGGER.info("Archived %d previous checkpoints to %s", len(checkpoints), archive)
+    return archive
+
+
+def _base_model_metadata(checkpoint):
+    config = checkpoint.get("config") or []
+    version = checkpoint.get("version", "v1")
+    sample_rate = checkpoint.get("sr")
+    if sample_rate is None and config:
+        sample_rate = config[-1]
+    return {
+        "version": version,
+        "sampleRate": _sr_label(sample_rate) if sample_rate is not None else "unknown",
+        "ifF0": bool(checkpoint.get("f0", 1)),
+    }
+
+
+def _validate_base_metadata(metadata, params, path):
+    mismatches = []
+    if metadata["version"] != params["version"]:
+        mismatches.append(f"version is {metadata['version']}, training is set to {params['version']}")
+    if metadata["sampleRate"] != params["sampleRate"]:
+        mismatches.append(
+            f"sample rate is {metadata['sampleRate']}, training is set to {params['sampleRate']}")
+    if metadata["ifF0"] != bool(params["ifF0"]):
+        mismatches.append(
+            f"F0 is {'on' if metadata['ifF0'] else 'off'} in the model, "
+            f"training is set to {'on' if params['ifF0'] else 'off'}")
+    if mismatches:
+        raise HTTPException(
+            409,
+            f"Base model {Path(path).name} does not match the training settings: "
+            + "; ".join(mismatches)
+            + ". Select the model again so its settings are applied, or change the settings to match.",
+        )
+
+
+def _adapt_generator_state(weight, template, torch_module=None):
+    """Overlay inference generator weights onto the training template.
+
+    Layers the inference file dropped keep the official pretrained values;
+    emb_g is resized across speakers; any other shape mismatch is an
+    architecture incompatibility reported before training, not inside it.
+    """
+    adapted, mismatches, kept_from_template = {}, [], []
+    for key, template_value in template.items():
+        if key not in weight:
+            adapted[key] = template_value
+            kept_from_template.append(key)
+            continue
+        value = weight[key]
+        if tuple(getattr(value, "shape", ())) == tuple(getattr(template_value, "shape", ())):
+            adapted[key] = value
+        elif key == "emb_g.weight" and len(getattr(value, "shape", ())) == 2 \
+                and value.shape[1] == template_value.shape[1]:
+            rows = template_value.shape[0]
+            if value.shape[0] > rows:
+                adapted[key] = value[:rows]
+            elif torch_module is not None:
+                extra = value[:1].repeat(rows - value.shape[0], 1)
+                adapted[key] = torch_module.cat([value, extra], dim=0)
+            else:
+                mismatches.append(key)
+        else:
+            mismatches.append(
+                f"{key} {tuple(getattr(value, 'shape', ()))} != "
+                f"{tuple(getattr(template_value, 'shape', ()))}")
+    if mismatches:
+        raise HTTPException(
+            409,
+            "Base model architecture is incompatible with the selected "
+            "version/sample-rate/F0 training template: " + "; ".join(mismatches[:8]),
+        )
+    return adapted, kept_from_template
+
+
+def _load_checkpoint_for_base(path, label):
+    try:
+        checkpoint = _torch_load(path)
+    except ModuleNotFoundError as error:
+        raise HTTPException(
+            409,
+            f"Cannot read {label} {Path(path).name}: PyTorch Core is not installed. "
+            "Install it from System & Dependencies, then try again.",
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            409, f"Cannot read {label} {Path(path).name}: {type(error).__name__}: {error}"
+        ) from error
+    if not isinstance(checkpoint, dict):
+        raise HTTPException(409, f"{label} {Path(path).name} is not an RVC checkpoint")
+    return checkpoint
+
+
+def _official_pretrained_or_readable(params, kind):
+    found = _pretrained_path(params["version"], params["ifF0"], params["sampleRate"], kind)
+    if found is not None:
+        return found
+    name = f"{'f0' if params['ifF0'] else ''}{kind}{params['sampleRate']}.pth"
+    hint = "download 'pretrained-all' from System & Dependencies"
+    raise HTTPException(
+        409,
+        f"Official pretrained {kind} weights {name} are required to train a "
+        f"downloaded model with your voice and were not found; {hint}.",
+    )
+
+
+def _resolve_training_base(params, exp_dir):
+    """Return (generator_path, discriminator_path, info) for training.
+
+    With no downloaded base model this is the previous pretrained/scratch
+    behaviour. With one, the generator is adapted to a training checkpoint
+    and the discriminator is the official matching pair, because downloaded
+    voice models carry no discriminator.
+    """
+    base_value = str(params.get("baseModelPath") or "").strip()
+    if not base_value:
+        return (
+            _resolve_pretrained(params, "pretrainedGPath", "G"),
+            _resolve_pretrained(params, "pretrainedDPath", "D"),
+            {"mode": "pretrained"},
+        )
+    base_path = existing_file(base_value, ".pth", CONFIG["weightRoot"])
+    checkpoint = _load_checkpoint_for_base(base_path, "base model")
+    discriminator_value = str(params.get("pretrainedDPath") or "").strip()
+    if discriminator_value:
+        discriminator = _resolve_pretrained(params, "pretrainedDPath", "D")
+    else:
+        discriminator = _official_pretrained_or_readable(params, "D")
+    discriminator_checkpoint = _load_checkpoint_for_base(discriminator, "discriminator")
+    if not isinstance(discriminator_checkpoint.get("model"), dict):
+        raise HTTPException(
+            409,
+            f"Discriminator {discriminator.name} is not a training checkpoint "
+            "(no 'model' weights); use the official pretrained D file for this "
+            "version/sample-rate/F0.",
+        )
+    if isinstance(checkpoint.get("model"), dict):
+        if "version" in checkpoint or "sr" in checkpoint or "f0" in checkpoint:
+            _validate_base_metadata(_base_model_metadata(checkpoint), params, base_path)
+        return base_path, discriminator, {
+            "mode": "downloaded-checkpoint", "baseModelPath": str(base_path),
+            "discriminatorPath": str(discriminator),
+        }
+    weight = checkpoint.get("weight")
+    if not isinstance(weight, dict) or "emb_g.weight" not in weight:
+        raise HTTPException(
+            409,
+            f"Base model {base_path.name} is neither an RVC inference model "
+            "(weight/config) nor a training checkpoint (model); it cannot be "
+            "used as the training base.",
+        )
+    metadata = _base_model_metadata(checkpoint)
+    _validate_base_metadata(metadata, params, base_path)
+    template_path = _official_pretrained_or_readable(params, "G")
+    template_checkpoint = _load_checkpoint_for_base(template_path, "pretrained generator template")
+    template = template_checkpoint.get("model")
+    if not isinstance(template, dict):
+        raise HTTPException(
+            409,
+            f"Pretrained generator template {template_path.name} has no 'model' "
+            "weights; replace it with the official pretrained G file.",
+        )
+    import torch
+    adapted, kept = _adapt_generator_state(weight, template, torch)
+    exp_dir = Path(exp_dir)
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    adapted_path = exp_dir / "base_model_G.pth"
+    torch.save({"model": adapted, "iteration": 0}, str(adapted_path))
+    LOGGER.info(
+        "Adapted downloaded base model %s to %s (%d layers kept from %s)",
+        base_path, adapted_path, len(kept), template_path.name)
+    return adapted_path, discriminator, {
+        "mode": "downloaded-inference", "baseModelPath": str(base_path),
+        "adaptedGeneratorPath": str(adapted_path),
+        "discriminatorPath": str(discriminator),
+        "templatePath": str(template_path), "metadata": metadata,
+    }
+
+
+def _sync_training_outputs(exp_name=None):
+    """Copy finished clone weights/index into the user's chosen folders.
+
+    Upstream training writes small weights to assets/weights and indices to
+    assets/indices; when weightRoot/indexRoot are custom the clone must still
+    land where the user chose and where conversion looks.
+    """
+    copied = []
+    weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
+    index_root = Path(CONFIG["indexRoot"]).expanduser().resolve()
+    engine_weights = ENGINE_DIR / "assets/weights"
+    engine_indices = ENGINE_DIR / "assets/indices"
+    weight_pattern = f"{exp_name}_e*_s*.pth" if exp_name else "*_e*_s*.pth"
+    index_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
+    jobs = []
+    if engine_weights.is_dir():
+        jobs += [(path, weight_root / path.name)
+                 for path in sorted(engine_weights.glob(weight_pattern))
+                 if re.search(r"_e\d+_s\d+\.pth$", path.name)]
+    if engine_indices.is_dir():
+        for path in sorted(engine_indices.glob(index_pattern)):
+            jobs.append((path, weight_root / path.name))
+            if index_root != weight_root:
+                jobs.append((path, index_root / path.name))
+    for source, target in jobs:
+        if source.resolve() == target.resolve():
+            continue
+        if target.is_file() and target.stat().st_size == source.stat().st_size \
+                and target.stat().st_mtime >= source.stat().st_mtime:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied.append(str(target))
+    if copied:
+        LOGGER.info("Synced training outputs to user folders: %s", copied)
+    return copied
+
+
+SPEAKER_DIR_RE = re.compile(r"^(.+)_(\d+)_(\d+)$")
+MANIFEST_AUDIO_EXTENSIONS = AUDIO_EXTENSIONS | {".mp4", ".mkv"}
+
+
+def _training_mode(params):
+    mode = str(params.get("trainingMode") or "single").strip()
+    if mode not in {"single", "multi"}:
+        raise HTTPException(400, "trainingMode must be 'single' or 'multi'")
+    return mode
+
+
+def build_multispeaker_manifest(root):
+    """Manifest from Name_ID_Repeat subfolders, upstream format exactly.
+
+    Speaker ids 0..109, repeat >= 1, one name per id, every folder must
+    hold audio; anything else is named in the error instead of being
+    silently skipped. output_key matches upstream so preprocess slice
+    names, index grouping and filelist speaker mapping all line up.
+    """
+    root = Path(root)
+    # Entries follow speaker-id order (the manifest speakers list is
+    # id-sorted too), not folder-name order, so repeat/filelist grouping
+    # is deterministic regardless of speaker names.
+    def _speaker_order(path):
+        match = SPEAKER_DIR_RE.match(path.name)
+        return (0, int(match.group(2)), path.name) if match else (1, 0, path.name)
+    child_dirs = (sorted((path for path in root.iterdir() if path.is_dir()),
+                         key=_speaker_order) if root.is_dir() else [])
+    if not child_dirs:
+        raise HTTPException(400, f"Multi-speaker dataset folder has no subfolders: {root}. "
+                                 "Create one subfolder per speaker named Name_ID_Repeat (e.g. Sara_0_2).")
+    entries, invalid, names_by_id = [], [], {}
+    for child in child_dirs:
+        match = SPEAKER_DIR_RE.match(child.name)
+        if not match:
+            invalid.append(child.name)
+            continue
+        speaker_name = match.group(1).strip()
+        speaker_id, repeat = int(match.group(2)), int(match.group(3))
+        files = sorted(
+            path for path in child.rglob("*")
+            if path.is_file() and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS
+            and not path.is_symlink()
+        )
+        if (not speaker_name or "|" in speaker_name or speaker_id > 109 or repeat < 1
+                or not files or names_by_id.get(speaker_id, speaker_name) != speaker_name):
+            invalid.append(child.name)
+            continue
+        names_by_id[speaker_id] = speaker_name
+        for path in files:
+            digest = hashlib.sha1(
+                os.path.normcase(str(path.resolve())).encode("utf8")).hexdigest()[:10]
+            entries.append({
+                "path": str(path.resolve()), "speaker_name": speaker_name,
+                "speaker_id": speaker_id, "repeat": repeat,
+                "output_key": "ms%04d_s%03d_%s" % (len(entries), speaker_id, digest),
+            })
+    if invalid:
+        raise HTTPException(
+            400,
+            "Invalid multi-speaker subfolder(s): " + ", ".join(invalid)
+            + ". Format is Name_ID_Repeat with ID 0..109, repeat a positive "
+              "integer, one name per ID, and audio inside each folder.")
+    if not entries:
+        raise HTTPException(400, "Multi-speaker dataset folder contains no usable audio")
+    return {
+        "version": 1, "source": "folder_scan", "root": str(root.resolve()),
+        "speakers": [{"id": speaker_id, "name": names_by_id[speaker_id]}
+                     for speaker_id in sorted(names_by_id)],
+        "entries": entries,
+    }
+
+
+def _load_multispeaker_manifest(exp_dir):
+    path = Path(exp_dir) / "multispeaker_manifest.json"
+    if not path.is_file():
+        raise HTTPException(
+            409,
+            "Multi-speaker manifest not found for this experiment; run Step 1 "
+            "preprocessing in multi-speaker mode first so the Name_ID_Repeat "
+            "folders are recorded.")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+        entries = manifest["entries"]
+        assert isinstance(entries, list) and entries
+        for entry in entries:
+            assert 0 <= int(entry["speaker_id"]) <= 109 and int(entry["repeat"]) >= 1
+            assert str(entry["speaker_name"]).strip() and "|" not in str(entry["speaker_name"])
+            assert str(entry["output_key"])
+    except (OSError, ValueError, KeyError, TypeError, AssertionError) as error:
+        raise HTTPException(409, f"Multi-speaker manifest is unreadable ({error}); "
+                                 "run Step 1 preprocessing again") from error
+    names = {}
+    for entry in entries:
+        names[int(entry["speaker_id"])] = str(entry["speaker_name"])
+    manifest["speakers"] = [{"id": speaker_id, "name": names[speaker_id]}
+                             for speaker_id in sorted(names)]
+    return manifest
+
+
+def _stage_multispeaker_dataset(root, exp_name):
+    """Browser-format takes become WAV, speaker folder structure kept."""
+    root = Path(root)
+    audio = [path for path in sorted(root.rglob("*"))
+             if path.is_file() and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS]
+    if not any(path.suffix.lower() in _BROWSER_RECORDING_EXTENSIONS for path in audio):
+        return root
+    staging = ENGINE_DIR / "logs" / exp_name / "dataset_wav"
+    used = set()
+    for path in audio:
+        relative = path.relative_to(root)
+        target = staging / relative.parent / f"{path.stem}.wav"
+        counter = 2
+        while str(target) in used:
+            target = staging / relative.parent / f"{path.stem}-{counter}.wav"
+            counter += 1
+        used.add(str(target))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix.lower() == ".wav":
+            if not target.exists() or target.stat().st_size != path.stat().st_size:
+                shutil.copy2(path, target)
+        elif not target.exists():
+            _convert_audio_to_wav(path, target)
+    LOGGER.info("Multi-speaker dataset for %s staged as WAV in %s", exp_name, staging)
+    return staging
+
+
 def preprocess_command(params):
     exp_name = valid_name(params["expName"], "expName")
     if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
@@ -830,6 +1672,26 @@ def preprocess_command(params):
     trainset = existing_dir(params["trainsetDir"])
     exp_dir = ENGINE_DIR / "logs" / exp_name
     exp_dir.mkdir(parents=True, exist_ok=True)
+    if _training_mode(params) == "multi":
+        trainset = _stage_multispeaker_dataset(trainset, exp_name)
+        manifest = build_multispeaker_manifest(trainset)
+        manifest_path = exp_dir / "multispeaker_manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        LOGGER.info("Multi-speaker manifest for %s: %d speakers, %d files",
+                    exp_name, len(manifest["speakers"]), len(manifest["entries"]))
+        return [
+            sys.executable, "-m", "train.preprocess",
+            "--sr", str(SAMPLE_RATES[params["sampleRate"]]),
+            "--workers", str(params["cpuProcesses"]),
+            "--exp-dir", str(exp_dir),
+            "--seconds", str(params["maxSliceSeconds"]),
+            "--manifest", str(manifest_path),
+        ]
+    # A stale manifest would make index building group a single-speaker
+    # run by speakers that no longer exist.
+    (exp_dir / "multispeaker_manifest.json").unlink(missing_ok=True)
+    trainset = _prepare_trainset_for_preprocess(trainset, exp_name)
     return [
         sys.executable, "train/preprocess.py", str(trainset), str(SAMPLE_RATES[params["sampleRate"]]),
         str(params["cpuProcesses"]), str(exp_dir), "False", str(params["maxSliceSeconds"]),
@@ -849,14 +1711,12 @@ def _training_device():
         return "cpu"
 
 
-def feature_commands(params):
+def feature_commands(params, require_slices=True):
     exp_name = valid_name(params["expName"], "expName")
-    if params["version"] not in {"v1", "v2"} or params["cpuThreads"] < 1:
-        raise HTTPException(400, "Unsupported version or cpuThreads")
-    if params["ifF0"] and params["f0Method"] not in {"pm", "rmvpe", "rmvpe_gpu"}:
-        raise HTTPException(400, "This upstream training extractor supports only pm, rmvpe and rmvpe_gpu; harvest/dio are unavailable")
+    if params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported version")
     exp_dir = ENGINE_DIR / "logs" / exp_name
-    if not (exp_dir / "1_16k_wavs").is_dir():
+    if require_slices and not (exp_dir / "1_16k_wavs").is_dir():
         raise HTTPException(409, "Run dataset preprocessing before feature extraction")
     exp_dir.mkdir(parents=True, exist_ok=True)
     gpus = gpu_list(params["gpuIndices"])
@@ -864,21 +1724,13 @@ def feature_commands(params):
     device = _training_device()
     commands = []
     if params["ifF0"]:
-        use_gpu = params["f0Method"] == "rmvpe_gpu" or (params["f0Method"] == "rmvpe" and params["rmvpeGpuMode"])
-        if use_gpu:
-            if not gpus or not device.startswith("cuda"):
-                raise HTTPException(400, "rmvpe_gpu requires gpuIndices and a CUDA training device")
-            count = len(gpus)
-            for index, gpu in enumerate(gpus):
-                commands.append([
-                    sys.executable, "train/dataset/extract_f0.py", "cuda", str(count), str(index), gpu,
-                    str(exp_dir), str(bool(CONFIG["isHalf"])).lower(),
-                ])
-        else:
-            commands.append([
-                sys.executable, "train/dataset/extract_f0.py", "cpu", str(exp_dir),
-                str(params["cpuThreads"]), "rmvpe" if params["f0Method"] == "rmvpe_gpu" else params["f0Method"],
-            ])
+        # AstraF0 extraction is one cache-aware pass over the active
+        # slices: CUDA when available, CPU otherwise, chosen upstream.
+        # Legacy F0 without an astraf0 cache record is regenerated;
+        # current records are skipped, so re-running is cheap and safe.
+        commands.append([
+            sys.executable, "train/dataset/extract_f0.py", "--exp-dir", str(exp_dir),
+        ])
     if gpus:
         if not device.startswith("cuda"):
             raise HTTPException(400, "gpuIndices requires a CUDA device; leave it empty for CPU/DML")
@@ -897,22 +1749,102 @@ def feature_commands(params):
     return commands
 
 
-def _training_paths(exp_dir, version, if_f0):
+def _active_slice_names(exp_dir):
+    """Slice filenames from the latest preprocessing run, or None.
+
+    Upstream preprocess records the slices it wrote in
+    .rvc_cache/slices.json; older slices left on disk from a previous
+    dataset must never leak into a new filelist.
+    """
+    record = exp_dir / ".rvc_cache" / "slices.json"
+    if not record.is_file():
+        return None
+    try:
+        names = json.loads(record.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        names = None
+    if type(names) is not list or not all(type(name) is str for name in names):
+        raise HTTPException(
+            409,
+            "The experiment slice record (.rvc_cache/slices.json) is unreadable; "
+            "run dataset preprocessing again before training",
+        )
+    return set(names)
+
+
+def _f0_cache_is_current(exp_dir, name):
+    """True only for an AstraF0-stamped F0 pair matching its source slice.
+
+    Mirrors upstream FeatureCache.matches_source for the f0 stage: the
+    completion record must name the AstraF0 cache id and the exact
+    size/mtime of the 16 kHz slice and both pitch files. F0 extracted
+    by the retired pm/rmvpe/fcpe extractors has no such record, so an
+    old experiment is detected here instead of silently training on
+    stale pitch (upstream would drop those rows one by one).
+    """
+    record = exp_dir / ".rvc_cache" / "f0" / f"{name}.wav.json"
+    source = exp_dir / "1_16k_wavs" / f"{name}.wav"
+    outputs = [exp_dir / "2a_f0" / f"{name}.wav.npy",
+               exp_dir / "2b-f0nsf" / f"{name}.wav.npy"]
+    try:
+        meta = json.loads(record.read_text(encoding="utf-8-sig"))
+        stamp = lambda path: [path.stat().st_size, path.stat().st_mtime_ns]
+        return (
+            type(meta) is dict
+            and meta.get("method") == ASTRAF0_CACHE_ID
+            and meta.get("source") == stamp(source)
+            and meta.get("outputs") == [stamp(path) for path in outputs]
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _training_paths(exp_dir, version, if_f0, speaker_id=0, manifest=None):
     gt_dir = exp_dir / "0_gt_wavs"
     feature_dir = exp_dir / ("3_feature256" if version == "v1" else "3_feature768")
-    names = {path.name.split(".")[0] for path in gt_dir.glob("*.wav")}
+    active = _active_slice_names(exp_dir)
+    names = {path.name.split(".")[0] for path in gt_dir.glob("*.wav")
+             if active is None or path.name in active}
     names &= {path.stem.split(".")[0] for path in feature_dir.glob("*.npy")}
     if if_f0:
         names &= {path.name.split(".")[0] for path in (exp_dir / "2a_f0").glob("*.npy")}
         names &= {path.name.split(".")[0] for path in (exp_dir / "2b-f0nsf").glob("*.npy")}
     if not names:
         raise HTTPException(409, "No complete preprocessed feature/F0 records are available for training")
+    if if_f0:
+        stale = sorted(name for name in names if not _f0_cache_is_current(exp_dir, name))
+        if stale:
+            raise HTTPException(
+                409,
+                f"F0 pitch for {len(stale)} of {len(names)} slices is stale "
+                f"(extracted before AstraF0, or the dataset changed since): "
+                f"{', '.join(stale[:5])}{'...' if len(stale) > 5 else ''}. "
+                "Run Step 2 feature extraction again so AstraF0 regenerates "
+                "the pitch, then start training.",
+            )
+    by_key = {}
+    if manifest:
+        by_key = {entry["output_key"]: entry for entry in manifest["entries"]}
+        names = {name for name in names if name.rsplit("_", 1)[0] in by_key}
+        if not names:
+            raise HTTPException(
+                409, "No slices match the multi-speaker manifest; run Step 1 "
+                     "preprocessing and Step 2 extraction in multi-speaker mode")
     lines = []
     for name in sorted(names):
+        # Upstream loaders require the speaker column: 5 fields with
+        # pitch, 3 without; the column count also selects the model
+        # architecture now that train.py has no -f0 flag. Multi-speaker
+        # rows add the speaker name as a trailing field (upstream
+        # webui form) and repeat by the manifest repeat count.
+        entry = by_key.get(name.rsplit("_", 1)[0]) if manifest else None
         parts = [str(gt_dir / f"{name}.wav"), str(feature_dir / f"{name}.npy")]
         if if_f0:
             parts += [str(exp_dir / "2a_f0" / f"{name}.wav.npy"), str(exp_dir / "2b-f0nsf" / f"{name}.wav.npy")]
-        lines.append("|".join(parts))
+        parts.append(str(int(entry["speaker_id"]) if entry else speaker_id))
+        if entry:
+            parts.append(str(entry["speaker_name"]))
+        lines.extend(["|".join(parts)] * (int(entry["repeat"]) if entry else 1))
     mute = ENGINE_DIR / "logs/mute"
     return lines, mute
 
@@ -926,22 +1858,32 @@ def prepare_training(params):
     if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or params["batchSize"] < 1:
         raise HTTPException(400, "Invalid saveEveryEpoch or batchSize")
     gpu_list(params["gpus"], "gpus")
+    mode = _training_mode(params)
     exp_dir = ENGINE_DIR / "logs" / exp_name
-    lines, mute = _training_paths(exp_dir, params["version"], params["ifF0"])
+    manifest = _load_multispeaker_manifest(exp_dir) if mode == "multi" else None
+    lines, mute = _training_paths(exp_dir, params["version"], params["ifF0"],
+                                  params["speakerId"], manifest)
     sample_rate = params["sampleRate"]
     mute_wav = mute / "0_gt_wavs" / f"mute{sample_rate}.wav"
     mute_feature = mute / ("3_feature256" if params["version"] == "v1" else "3_feature768") / "mute.npy"
     if not mute_wav.is_file() or not mute_feature.is_file():
         raise HTTPException(409, "logs/mute is incomplete; download pretrained-v2-f0 (which also installs the upstream mute bundle)")
-    for _ in range(2):
-        parts = [str(mute_wav), str(mute_feature)]
-        if params["ifF0"]:
-            f0, f0nsf = mute / "2a_f0/mute.wav.npy", mute / "2b-f0nsf/mute.wav.npy"
-            if not f0.is_file() or not f0nsf.is_file():
-                raise HTTPException(409, "logs/mute F0 files are missing")
-            parts += [str(f0), str(f0nsf)]
-        parts.append(str(params["speakerId"]))
-        lines.append("|".join(parts))
+    mute_speakers = (
+        [(speaker["id"], speaker["name"]) for speaker in manifest["speakers"]]
+        if manifest else [(params["speakerId"], None)]
+    )
+    for mute_speaker_id, mute_speaker_name in mute_speakers:
+        for _ in range(2):
+            parts = [str(mute_wav), str(mute_feature)]
+            if params["ifF0"]:
+                f0, f0nsf = mute / "2a_f0/mute.wav.npy", mute / "2b-f0nsf/mute.wav.npy"
+                if not f0.is_file() or not f0nsf.is_file():
+                    raise HTTPException(409, "logs/mute F0 files are missing")
+                parts += [str(f0), str(f0nsf)]
+            parts.append(str(mute_speaker_id))
+            if mute_speaker_name is not None:
+                parts.append(str(mute_speaker_name))
+            lines.append("|".join(parts))
     (exp_dir / "filelist.txt").write_text("\n".join(lines), encoding="utf-8")
     config_name = f"v1/{sample_rate}.json" if params["version"] == "v1" or sample_rate == "40k" else f"v2/{sample_rate}.json"
     config_path = exp_dir / "config.json"
@@ -950,49 +1892,114 @@ def prepare_training(params):
     # A config written for another rate or version must not be reused.
     if previous is not None and previous.get("adapter", stamp) == stamp:
         training_config = previous
-        if training_config.get("speaker_info"):
-            raise HTTPException(400, "This adapter supports single-speaker training only; the experiment config is multi-speaker")
     else:
         training_config = json.loads((ENGINE_DIR / "configs" / config_name).read_text(encoding="utf-8"))
+    if manifest:
+        # Upstream multi-speaker form: embedding covers all 110 ids and
+        # speaker_info is carried into the saved model by savee().
+        training_config.setdefault("model", {})["spk_embed_dim"] = 110
+        training_config["speaker_info"] = manifest["speakers"]
+    else:
+        training_config.pop("speaker_info", None)
+        template = json.loads((ENGINE_DIR / "configs" / config_name).read_text(encoding="utf-8"))
+        training_config.setdefault("model", {})["spk_embed_dim"] = \
+            template.get("model", {}).get("spk_embed_dim", 109)
     training_config["adapter"] = stamp
     config_path.write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
     return exp_dir
 
 
-def training_command(params):
+def training_commands(params):
+    """Training argv list(s), with the clone-voice base/resume rules.
+
+    Existing checkpoints mean upstream would silently resume and ignore a
+    newly selected base model, so that choice must be explicit: resumeMode
+    'resume' continues them, 'fresh' archives them (never deletes) and
+    starts from the selected base, anything else is refused with a marker
+    the UI turns into the choice prompt.
+    """
+    exp_name = valid_name(params["expName"], "expName")
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    checkpoints = _existing_training_checkpoints(exp_dir)
+    resume_mode = str(params.get("resumeMode") or "").strip()
+    if resume_mode not in {"", "resume", "fresh"}:
+        raise HTTPException(400, "resumeMode must be 'resume', 'fresh' or empty")
+    if checkpoints and not resume_mode:
+        names = ", ".join(path.name for path in checkpoints)
+        raise HTTPException(
+            409,
+            f"{RESUME_CONFIRMATION_MARKER}: experiment '{exp_name}' already has "
+            f"training checkpoints ({names}). Continuing would resume that "
+            "training and ignore the newly selected base model. Choose "
+            "'resume' to continue it or 'fresh' to archive those checkpoints "
+            "and start again from the selected base model.",
+        )
+    if checkpoints and resume_mode == "resume":
+        generator = discriminator = None
+        params["_cloneBase"] = {"mode": "resume",
+                                 "checkpoints": [str(path) for path in checkpoints]}
+    else:
+        generator, discriminator, info = _resolve_training_base(params, exp_dir)
+        params["_cloneBase"] = info
     prepare_training(params)
+    if checkpoints and resume_mode == "fresh":
+        archive = _archive_training_checkpoints(exp_dir, checkpoints)
+        params["_cloneBase"]["archivedCheckpoints"] = str(archive)
     gpus = params["gpus"]
     device = _training_device()
     if not gpus and device.startswith("cuda"):
         gpus = device.partition(":")[2] or "0"  # an empty -g hides every GPU from train.py
+    # No -f0 flag: upstream train.py reads pitch use from the filelist
+    # column count written by prepare_training.
     command = [
         sys.executable, "train/train.py", "-e", params["expName"], "-sr", params["sampleRate"],
-        "-f0", str(int(params["ifF0"])), "-bs", str(params["batchSize"]), "-g", gpus,
+        "-bs", str(params["batchSize"]), "-g", gpus,
         "-te", str(params["totalEpoch"]), "-se", str(params["saveEveryEpoch"]),
         "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
         "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
     ]
-    for flag, key in (("-pg", "pretrainedGPath"), ("-pd", "pretrainedDPath")):
-        if params[key]:
-            command += [flag, str(existing_file(params[key], ".pth"))]
-    return command
+    if generator is not None:
+        command += ["-pg", str(generator)]
+    if discriminator is not None:
+        command += ["-pd", str(discriminator)]
+    commands = [command]
+    if params.get("buildIndexAfterTraining"):
+        # The retrieval index is built from the user's own extracted
+        # features, never reused from the downloaded model.
+        commands.append([
+            sys.executable, "train/train_index.py", exp_name, params["version"],
+            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1),
+            "multi" if _training_mode(params) == "multi" else "single",
+        ])
+    return commands
+
+
+def training_command(params):
+    return training_commands(params)[0]
 
 
 @app.post("/api/training/preprocess")
 def training_preprocess(body: dict):
     params = parse_body(PREPROCESS_SCHEMA, body)
+    # preprocess.py imports scipy.signal and librosa at module load.
+    require_dependencies("dataset preprocessing", ["training-toolkit", "librosa-soundfile"])
     command = preprocess_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
-    payload = launch_task(f"train:{params['expName']}", [command], log_path)
+    payload = launch_task(f"train:{params['expName']}", [command], log_path, stages=["preprocess"])
     return envelope("train.preprocess", "Dataset preprocessing started", payload)
 
 
 @app.post("/api/training/extract")
 def training_extract(body: dict):
     params = parse_body(EXTRACT_SCHEMA, body)
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
+    if params["ifF0"]:
+        required.append(ASTRAF0_DEPENDENCY_ID)
+    require_dependencies("F0/HuBERT feature extraction", required)
     commands = feature_commands(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "extract_f0_feature.log"
-    payload = launch_task(f"train:{params['expName']}", commands, log_path)
+    payload = launch_task(f"train:{params['expName']}", commands, log_path,
+                          stages=["extract"] * len(commands))
     payload["commandCount"] = len(commands)
     return envelope("train.extract", "F0/HuBERT feature extraction started", payload)
 
@@ -1000,10 +2007,130 @@ def training_extract(body: dict):
 @app.post("/api/training/start")
 def training_start(body: dict):
     params = parse_body(TRAIN_SCHEMA, body)
-    command = training_command(params)
+    # train.py needs torch, the toolkit (tensorboard/scipy/sklearn) and
+    # librosa. Pretrained paths are checked as files in training_command,
+    # and an empty path (train from scratch) stays allowed.
+    required = ["pytorch-core", "training-toolkit", "librosa-soundfile"]
+    if params.get("buildIndexAfterTraining"):
+        required.append("faiss-index")
+    require_dependencies("model training", required)
+    commands = training_commands(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
-    payload = launch_task(f"train:{params['expName']}", [command], log_path, {"RVC_CUDA_GRAPH": "0"})
+    payload = launch_task(
+        f"train:{params['expName']}", commands, log_path, {"RVC_CUDA_GRAPH": "0"},
+        on_complete=lambda: _sync_training_outputs(params["expName"]),
+        stages=["train", "index"][:len(commands)],
+    )
+    payload["cloneBase"] = params.get("_cloneBase", {})
+    payload["commandCount"] = len(commands)
     return envelope("train.start", "Model training started", payload)
+
+
+def _one_click_stage(label, index, total, commands):
+    print(f"[stage {index}/{total} {label}]", flush=True)
+    for command in commands:
+        print(f"$ {command!r}", flush=True)
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
+        environment.update({"PYTHONSAFEPATH": "1", "PYTHONUTF8": "1",
+                            "PYTHONUNBUFFERED": "1", "RVC_CUDA_GRAPH": "0"})
+        result = subprocess.run(command, cwd=str(ENGINE_DIR), env=environment)
+        if result.returncode:
+            raise RuntimeError(f"One-click stage '{label}' failed with exit code {result.returncode}")
+    print(f"[stage {index}/{total} {label} done]", flush=True)
+
+
+def one_click_worker(request_path):
+    """Preprocess -> extract -> train -> index, one cancellable chain.
+
+    Each stage's command is built only when the previous stage has
+    produced its inputs (training filelist needs extracted features),
+    which is why this runs as a worker instead of a prebuilt argv list.
+    """
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(ONE_CLICK_SCHEMA, params)
+    exp_name = params["expName"]
+    train_params = {key: params[key] for key in TRAIN_SCHEMA if key in params}
+    train_params["buildIndexAfterTraining"] = False
+    _one_click_stage("preprocess", 1, 4, [preprocess_command(params)])
+    _one_click_stage("extract", 2, 4, feature_commands(params, require_slices=False))
+    _one_click_stage("train", 3, 4, training_commands(train_params))
+    if params["indexAlgorithm"] == "IndexFlatL2":
+        feature_dir = ENGINE_DIR / "logs" / exp_name / (
+            "3_feature256" if params["version"] == "v1" else "3_feature768")
+        index_request = DATA_DIR / "tasks" / f"flat-index-{uuid.uuid4().hex}.json"
+        ensure_dirs()
+        index_request.write_text(json.dumps({
+            "expName": exp_name, "version": params["version"],
+            "featureDir": str(feature_dir), "indexAlgorithm": "IndexFlatL2",
+            "trainingMode": _training_mode(params),
+        }), encoding="utf-8")
+        _one_click_stage("index", 4, 4, [[
+            sys.executable, str(Path(__file__).resolve()),
+            "--flat-index-worker", str(index_request)]])
+    else:
+        _one_click_stage("index", 4, 4, [[
+            sys.executable, "train/train_index.py", exp_name, params["version"],
+            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1),
+            "multi" if _training_mode(params) == "multi" else "single",
+        ]])
+    print("RESULT " + json.dumps({"expName": exp_name, "stages": 4}), flush=True)
+    return 0
+
+
+@app.post("/api/training/one-click")
+def training_one_click(body: dict):
+    params = parse_body(ONE_CLICK_SCHEMA, body)
+    exp_name = valid_name(params["expName"], "expName")
+    _training_mode(params)
+    if params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
+        raise HTTPException(400, "Unsupported indexAlgorithm")
+    required = ["training-toolkit", "librosa-soundfile", "pytorch-core",
+                "fairseq-core", "hubert-base", "faiss-index"]
+    if params["ifF0"]:
+        required.append(ASTRAF0_DEPENDENCY_ID)
+    require_dependencies("one-click training", required)
+    # Fail fast on the choices that would otherwise surface after hours
+    # of preprocessing: resume ambiguity and base-model mismatch.
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    checkpoints = _existing_training_checkpoints(exp_dir)
+    resume_mode = str(params.get("resumeMode") or "").strip()
+    if resume_mode not in {"", "resume", "fresh"}:
+        raise HTTPException(400, "resumeMode must be 'resume', 'fresh' or empty")
+    if checkpoints and not resume_mode:
+        names = ", ".join(path.name for path in checkpoints)
+        raise HTTPException(
+            409,
+            f"{RESUME_CONFIRMATION_MARKER}: experiment '{exp_name}' already has "
+            f"training checkpoints ({names}). Choose 'resume' to continue it or "
+            "'fresh' to archive those checkpoints and start again.")
+    if str(params.get("baseModelPath") or "").strip() and resume_mode != "resume":
+        _resolve_training_base(params, exp_dir)
+    elif str(params.get("pretrainedGPath") or "").strip() or str(params.get("pretrainedDPath") or "").strip():
+        if resume_mode != "resume":
+            _resolve_pretrained(params, "pretrainedGPath", "G")
+            _resolve_pretrained(params, "pretrainedDPath", "D")
+    # Validate the dataset shape now (multi-speaker folders, readable
+    # trainset) instead of inside the worker.
+    preprocess_command(params)
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"one-click-{task_suffix}.json"
+    request_path.write_text(json.dumps(params), encoding="utf-8")
+    log_path = ENGINE_DIR / "logs" / exp_name / "one_click.log"
+    payload = launch_task(
+        f"train:{exp_name}",
+        [[sys.executable, str(Path(__file__).resolve()), "--one-click-worker", str(request_path)]],
+        log_path, {"RVC_WORKER": "1"},
+        on_complete=lambda: _sync_training_outputs(exp_name),
+        stages=["one-click"],
+    )
+    payload["commandCount"] = 4
+    return envelope("train.one_click",
+                    "One-click training started (preprocess, extract, train, index); "
+                    "stage and epoch progress arrive via /api/tasks", payload)
 
 
 @app.post("/api/training/stop")
@@ -1026,17 +2153,31 @@ def flat_index_worker(request_path):
         raise ValueError("No .npy features found")
     import faiss
     import numpy as np
-    features = [np.load(path, allow_pickle=False) for path in paths]
     expected_dim = 256 if params["version"] == "v1" else 768
-    if any(array.ndim != 2 or array.shape[1] != expected_dim for array in features):
-        raise ValueError(f"All features must be frames x {expected_dim}")
-    matrix = np.ascontiguousarray(np.concatenate(features, axis=0), dtype=np.float32)
-    index = faiss.IndexFlatL2(expected_dim)
-    index.add(matrix)
-    output_path = ENGINE_DIR / "assets/indices" / f"{exp_name}_added_FlatL2_{params['version']}.index"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(output_path))
-    print(f"IndexFlatL2 vectors={index.ntotal} dimension={expected_dim} output={output_path}", flush=True)
+    groups = {None: paths}
+    if _training_mode(params) == "multi":
+        manifest = _load_multispeaker_manifest(ENGINE_DIR / "logs" / exp_name)
+        by_key = {entry["output_key"]: int(entry["speaker_id"])
+                  for entry in manifest["entries"]}
+        groups = {}
+        for path in paths:
+            speaker_id = by_key.get(path.stem.rsplit("_", 1)[0])
+            if speaker_id is not None:
+                groups.setdefault(speaker_id, []).append(path)
+        if not groups:
+            raise ValueError("No features match the multi-speaker manifest")
+    for speaker_id in sorted(groups, key=lambda value: -1 if value is None else value):
+        features = [np.load(path, allow_pickle=False) for path in groups[speaker_id]]
+        if any(array.ndim != 2 or array.shape[1] != expected_dim for array in features):
+            raise ValueError(f"All features must be frames x {expected_dim}")
+        matrix = np.ascontiguousarray(np.concatenate(features, axis=0), dtype=np.float32)
+        index = faiss.IndexFlatL2(expected_dim)
+        index.add(matrix)
+        suffix = "" if speaker_id is None else f"_spkid{speaker_id}"
+        output_path = ENGINE_DIR / "assets/indices" / f"{exp_name}_added_FlatL2_{params['version']}{suffix}.index"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        faiss.write_index(index, str(output_path))
+        print(f"IndexFlatL2 speaker={speaker_id} vectors={index.ntotal} dimension={expected_dim} output={output_path}", flush=True)
     return 0
 
 
@@ -1046,6 +2187,12 @@ def training_index(body: dict):
     exp_name = valid_name(params["expName"], "expName")
     if params["version"] not in {"v1", "v2"} or params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
         raise HTTPException(400, "Unsupported version or indexAlgorithm")
+    # Both builders import faiss; upstream train_index.py also uses
+    # scikit-learn KMeans, the flat worker only numpy (pytorch-core bundle).
+    require_dependencies(
+        "index build",
+        ["faiss-index", "training-toolkit" if params["indexAlgorithm"] == "IndexIVFFlat" else "pytorch-core"],
+    )
     default_feature = ENGINE_DIR / "logs" / exp_name / ("3_feature256" if params["version"] == "v1" else "3_feature768")
     feature_dir = existing_dir(params["featureDir"] or str(default_feature))
     if params["indexAlgorithm"] == "IndexIVFFlat" and feature_dir != default_feature.resolve():
@@ -1062,10 +2209,14 @@ def training_index(body: dict):
     else:
         command = [
             sys.executable, "train/train_index.py", exp_name, params["version"],
-            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1), "auto",
+            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1),
+            "multi" if _training_mode(params) == "multi" else "single",
         ]
         extra_env = None
-    payload = launch_task(f"train:{exp_name}", [command], log_path, extra_env)
+    payload = launch_task(
+        f"train:{exp_name}", [command], log_path, extra_env,
+        on_complete=lambda: _sync_training_outputs(exp_name), stages=["index"],
+    )
     payload["featureDir"] = str(feature_dir)
     return envelope("train.index", f"{params['indexAlgorithm']} index build started", payload)
 
@@ -1078,10 +2229,6 @@ UVR_MODEL_MAP = {
     "VR-DeEcho-Aggressive": "dereverb-anvuew-19.1729",
     "VR-DeEcho-DeReverb": "dereverb-anvuew-19.1729",
     "onnx_dereverb_By_FoxJoy": "dereverb-anvuew-19.1729",
-}
-CURRENT_UVR_MODELS = {
-    "dereverb-less-aggressive-18.8050", "dereverb-anvuew-19.1729",
-    "vocals-bs-roformer-368", "vocals-bs-roformer-317", "karaoke-mel-roformer-10.1956",
 }
 
 # PyMSS weight sources: the upstream's own catalog repository
@@ -1124,6 +2271,14 @@ PYMSS_MODEL_DOWNLOADS = {
     ],
 }
 PYMSS_REQUIRED_FILES = sorted({dest for entries in PYMSS_MODEL_DOWNLOADS.values() for _, dest, _ in entries})
+PYMSS_MODEL_DISPLAY_NAMES = {
+    "vocals-bs-roformer-368": "BS Roformer 368",
+    "vocals-bs-roformer-317": "BS Roformer 317",
+    "karaoke-mel-roformer-10.1956": "Mel Roformer Karaoke",
+    "dereverb-less-aggressive-18.8050": "Mel Roformer Gentle De-Reverb",
+    "dereverb-anvuew-19.1729": "Mel Roformer Aggressive De-Reverb",
+}
+CURRENT_UVR_MODELS = set(PYMSS_MODEL_DOWNLOADS)
 
 UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
 
@@ -1132,8 +2287,10 @@ def pymss_root():
     return (ENGINE_DIR / Path(CONFIG["weightUvr5Root"]).expanduser()).resolve()
 
 
-def rmvpe_path():
-    return (ENGINE_DIR / Path(CONFIG["rmvpeRoot"]).expanduser()).resolve() / "rmvpe.pt"
+def astraf0_path():
+    # Fixed upstream location: infer/astraf0/model.py resolves
+    # assets/astraf0.pt relative to the engine tree.
+    return ENGINE_DIR / "assets" / "astraf0.pt"
 
 
 def _pymss_entries(model_ids):
@@ -1148,7 +2305,7 @@ def _pymss_entries(model_ids):
 
 
 def _download_pymss(entries, event, force=False):
-    downloaded, skipped = _download_files([(url, dest) for url, dest, _ in entries], event, force)
+    downloaded, skipped = _download_files(entries, event, force)
     downloaded_paths = set(downloaded)
     for url, dest, size in entries:
         # Pinned sizes are an integrity check for files THIS app downloaded.
@@ -1164,8 +2321,13 @@ def _download_pymss(entries, event, force=False):
 def download_pymss_weights(model_ids, force=False):
     ensure_dirs()
     with DOWNLOADS_LOCK:
-        if "uvr5-weights-pack" in DOWNLOADS:
-            raise HTTPException(409, "A PyMSS weight download is already running")
+        if DOWNLOADS:
+            active = next(iter(DOWNLOADS))
+            raise HTTPException(
+                409,
+                f"{active} is already downloading/installing; dependency "
+                "operations run one at a time, wait for it or cancel it first.",
+            )
         event = threading.Event()
         DOWNLOADS["uvr5-weights-pack"] = event
     try:
@@ -1178,6 +2340,35 @@ def download_pymss_weights(model_ids, force=False):
             DOWNLOADS.pop("uvr5-weights-pack", None)
 
 
+def require_pymss_model(model_name):
+    """Gate separation on the selected model only, not the full pack.
+
+    Legacy UVR names resolve to their mapped PyMSS model first. The full
+    five-model pack remains available as an optional dependency, but a
+    user who downloaded just the model they selected can separate with it.
+    """
+    model_id = UVR_MODEL_MAP.get(model_name, model_name)
+    if model_id not in PYMSS_MODEL_DOWNLOADS:
+        raise HTTPException(400, f"Unknown current PyMSS model ID: {model_name}")
+    missing = [
+        dest.name for _, dest, _ in _pymss_entries([model_id])
+        if not _file_looks_complete(dest)
+    ]
+    if missing:
+        display_name = PYMSS_MODEL_DISPLAY_NAMES.get(model_id, model_id)
+        requested = f"; requested as {model_name}" if model_name != model_id else ""
+        detail = (
+            f"Cannot start audio separation: the selected PyMSS model "
+            f"'{display_name}' ({model_id}{requested}) is not downloaded yet "
+            f"(missing or incomplete: {', '.join(missing)}). Download this "
+            "model from the Audio Separation page, then try again. "
+            "The other separation models are not required."
+        )
+        LOGGER.warning("Separation model gate blocked %s: %s", model_id, detail)
+        raise HTTPException(409, detail)
+    return model_id
+
+
 @app.get("/api/uvr5/models")
 def uvr5_models():
     models = {}
@@ -1186,7 +2377,7 @@ def uvr5_models():
         for url, dest, size in _pymss_entries([model_id]):
             # Readiness is existence-based on purpose: weights the user placed
             # themselves may differ in size from the catalog originals.
-            ready = dest.is_file() and dest.stat().st_size > 0
+            ready = _file_looks_complete(dest)
             if not ready:
                 missing.append(dest.name)
                 download_bytes += size or 0
@@ -1207,47 +2398,250 @@ def uvr5_download_model(body: dict):
     return envelope("uvr5.download_model", "PyMSS separation model downloaded and byte-verified", result)
 
 
+SEPARATION_STATE = {"state": "idle", "percent": None, "detail": "",
+                    "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0}
+SEPARATION_LOCK = threading.Lock()
+SEPARATION_THREAD = None
+
+
+def _separation_snapshot():
+    with SEPARATION_LOCK:
+        return dict(SEPARATION_STATE)
+
+
+def _run_separation(params, model_id):
+    def on_event(event):
+        if not isinstance(event, dict):
+            return
+        with SEPARATION_LOCK:
+            kind = event.get("event")
+            if kind == "progress":
+                done, total = event.get("done"), event.get("total")
+                if isinstance(done, (int, float)) and isinstance(total, (int, float)) and total:
+                    SEPARATION_STATE["percent"] = round(done / total * 100, 1)
+                SEPARATION_STATE["detail"] = str(event.get("message") or event.get("path") or "")
+            elif kind in {"file_start", "status", "preparing"}:
+                SEPARATION_STATE["detail"] = str(event.get("message") or event.get("path") or "")
+            elif kind == "file":
+                SEPARATION_STATE["results"].append({
+                    "path": str(event.get("path") or ""),
+                    "ok": bool(event.get("ok")),
+                    "message": str(event.get("message") or ""),
+                })
+    try:
+        from tools import pymss_webui
+        _apply_runtime_config(pymss_webui.config)
+        pymss_webui.weight_pymss_root = pymss_root()
+        spec = pymss_webui.resolve_model(model_id)
+        events = []
+        def collect(event):
+            events.append(event)
+            on_event(event)
+        messages = list(pymss_webui.pymss_separate(
+            model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
+            params["instrumentalOutputDir"], params["outputFormat"], collect,
+        ))
+        done = next((event for event in reversed(events) if event.get("event") == "done"), None)
+        cancelled = any(event.get("event") == "cancelled" for event in events)
+        busy_or_failed = [event for event in events if event.get("event") in {"fatal", "busy"}]
+        if cancelled:
+            with SEPARATION_LOCK:
+                SEPARATION_STATE.update({"state": "cancelled", "detail": messages[-1] if messages else ""})
+            return
+        if done is None or done.get("failed") or busy_or_failed:
+            raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
+        input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
+        outputs = []
+        pairs = []
+        for input_path in input_paths:
+            stem = Path(input_path).stem
+            vocals = str(Path(params["vocalsOutputDir"]).resolve() / f"{stem}_{spec.desired_suffix}.{params['outputFormat']}")
+            instrumental = str(Path(params["instrumentalOutputDir"]).resolve() / f"{stem}_{spec.secondary_suffix}.{params['outputFormat']}")
+            outputs += [vocals, instrumental]
+            # Structured pair so the UI can hand the instrumental to the
+            # final mix (and the vocal to conversion) without guessing
+            # which output file is which stem.
+            pairs.append({"input": str(input_path), "vocals": vocals, "instrumental": instrumental})
+        missing = [path for path in outputs if not Path(path).is_file() or Path(path).stat().st_size == 0]
+        if missing:
+            raise RuntimeError(f"PyMSS reported success but outputs are missing or empty: {missing}")
+        with SEPARATION_LOCK:
+            SEPARATION_STATE.update({
+                "state": "succeeded", "percent": 100, "outputs": outputs, "pairs": pairs,
+                "processed": done.get("processed", 0),
+                "detail": messages[-1] if messages else "",
+            })
+    except Exception as error:
+        LOGGER.exception("Audio separation failed")
+        with SEPARATION_LOCK:
+            SEPARATION_STATE.update({"state": "failed",
+                                     "error": f"{type(error).__name__}: {error}"})
+
+
 @app.post("/api/uvr5/separate")
 def uvr5_separate(body: dict):
+    global SEPARATION_THREAD
     params = parse_body(UVR_SCHEMA, body)
     if params["outputFormat"] not in OUTPUT_FORMATS or any(type(path) is not str for path in params["inputFiles"]):
         raise HTTPException(400, "Invalid outputFormat or inputFiles")
     if not params["inputDir"] and not params["inputFiles"]:
         raise HTTPException(400, "inputDir or inputFiles is required")
-    model_id = UVR_MODEL_MAP.get(params["modelName"], params["modelName"])
-    if model_id not in CURRENT_UVR_MODELS:
-        raise HTTPException(400, f"Unknown current PyMSS model ID: {params['modelName']}")
-    if not 0 <= params["aggressiveness"] <= 20:
-        raise HTTPException(400, "aggressiveness must be 0..20")
-    from tools import pymss_webui
-    _apply_runtime_config(pymss_webui.config)
-    pymss_webui.weight_pymss_root = pymss_root()
-    spec = pymss_webui.resolve_model(model_id)
-    events = []
-    messages = list(pymss_webui.pymss_separate(
-        model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
-        params["instrumentalOutputDir"], params["outputFormat"], events.append,
-    ))
-    done = next((event for event in reversed(events) if event.get("event") == "done"), None)
-    busy_or_failed = [event for event in events if event.get("event") in {"fatal", "busy", "cancelled"}]
-    if done is None or done.get("failed") or busy_or_failed:
-        raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
-    input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
-    outputs = []
-    for input_path in input_paths:
-        stem = Path(input_path).stem
-        outputs += [
-            str(Path(params["vocalsOutputDir"]).resolve() / f"{stem}_{spec.desired_suffix}.{params['outputFormat']}"),
-            str(Path(params["instrumentalOutputDir"]).resolve() / f"{stem}_{spec.secondary_suffix}.{params['outputFormat']}"),
-        ]
-    missing = [path for path in outputs if not Path(path).is_file() or Path(path).stat().st_size == 0]
-    if missing:
-        raise RuntimeError(f"PyMSS reported success but outputs are missing or empty: {missing}")
-    return envelope("uvr5.separate", "PyMSS separation completed", {
-        "modelId": model_id, "requestedModelName": params["modelName"], "outputs": outputs,
-        "processed": done.get("processed", 0), "aggressivenessApplied": False,
-        "detail": messages[-1] if messages else "", "inputCount": len(input_paths),
-    })
+    model_id = require_pymss_model(params["modelName"])
+    require_dependencies("audio separation", ["pytorch-core", "librosa-soundfile"])
+    with SEPARATION_LOCK:
+        if SEPARATION_STATE["state"] == "running":
+            raise HTTPException(409, "Audio separation is already running; wait for it or cancel it first")
+        SEPARATION_STATE.update({"state": "running", "percent": None, "detail": "",
+                                 "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0,
+                                 "modelId": model_id})
+    SEPARATION_THREAD = threading.Thread(
+        target=_run_separation, args=(params, model_id), daemon=True, name="rvc-separation")
+    SEPARATION_THREAD.start()
+    return envelope("uvr5.separate", "PyMSS separation started; progress arrives via /api/uvr5/status",
+                    _separation_snapshot())
+
+
+@app.get("/api/uvr5/status")
+def uvr5_status():
+    return envelope("uvr5.status", "PyMSS separation state", _separation_snapshot())
+
+
+@app.post("/api/uvr5/cancel")
+def uvr5_cancel(body: dict):
+    parse_body({}, body)
+    module = sys.modules.get("tools.pymss_webui")
+    stopped = _separation_snapshot()["state"] == "running"
+    if module:
+        module.stop_pymss_separation()
+    return envelope("uvr5.cancel", "PyMSS separation cancellation requested",
+                    {"cancellationRequested": stopped, **_separation_snapshot()})
+
+
+def validate_mix(params):
+    """Readable 400/404/409s before any ffmpeg process starts."""
+    if params["outputFormat"] not in MIX_FORMATS:
+        raise HTTPException(400, "Final mix output format must be wav, mp3 or flac")
+    for key in ("vocalGainDb", "instrumentalGainDb"):
+        if not -24 <= params[key] <= 12:
+            raise HTTPException(400, f"{key} must be between -24 and +12 dB")
+    paths = {}
+    for key, label in (("vocalPath", "Converted vocal"), ("instrumentalPath", "Instrumental")):
+        if not str(params[key]).strip():
+            raise HTTPException(400, f"{label} file is required for the final mix")
+        path = existing_file(params[key])
+        if path.suffix.lower() not in AUDIO_EXTENSIONS:
+            raise HTTPException(415, f"{label} file has an unsupported audio extension: {path.name}")
+        paths[key] = path
+    if paths["vocalPath"] == paths["instrumentalPath"]:
+        raise HTTPException(400, "Converted vocal and instrumental must be two different files")
+    if not _ffmpeg_executable():
+        raise HTTPException(
+            409,
+            "FFmpeg is not installed, so the final mix cannot run. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    return paths
+
+
+def _mix_output_path(params, vocal_path, instrumental_path):
+    output_dir_value = str(params.get("outputDir") or "").strip()
+    if output_dir_value:
+        output_dir = Path(output_dir_value).expanduser()
+        output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
+    else:
+        ensure_dirs()
+        output_dir = DATA_DIR / "outputs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Keep a user-chosen name (Persian included); only strip characters a
+    # Windows filename cannot carry. Empty means derive from the vocal.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(params.get("outputName") or "").strip()).strip(" .")
+    if not name:
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", vocal_path.stem)[:60] or "song"
+        name = f"{stem}_final_mix"
+    output_path = output_dir / f"{name}.{params['outputFormat']}"
+    # Never overwrite an input stem or an earlier mix.
+    if output_path.exists() or output_path in (vocal_path, instrumental_path):
+        output_path = output_dir / f"{name}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    return output_path
+
+
+def mix_command(params, vocal_path, instrumental_path, output_path):
+    """ffmpeg argv: align rate/channels, apply gains, longest length wins."""
+    ffmpeg = _ffmpeg_executable()
+    if not ffmpeg:
+        raise HTTPException(
+            409,
+            "FFmpeg is not installed, so the final mix cannot run. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    def chain(index, gain_db, label):
+        return (f"[{index}:a]aresample=48000,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={float(gain_db):.2f}dB[{label}]")
+    graph = ";".join([
+        chain(0, params["vocalGainDb"], "vocal"),
+        chain(1, params["instrumentalGainDb"], "music"),
+        "[vocal][music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0"
+        + (",alimiter=limit=0.95:level=false" if params["preventClipping"] else "")
+        + "[mix]",
+    ])
+    codec = {"wav": ["-c:a", "pcm_s16le"], "flac": ["-c:a", "flac"],
+             "mp3": ["-c:a", "libmp3lame", "-b:a", "320k"]}[params["outputFormat"]]
+    return [ffmpeg, "-y", "-i", str(vocal_path), "-i", str(instrumental_path),
+            "-filter_complex", graph, "-map", "[mix]", "-ar", "48000", "-ac", "2",
+            *codec, str(output_path)]
+
+
+def mix_audio(params):
+    paths = validate_mix(params)
+    vocal_path, instrumental_path = paths["vocalPath"], paths["instrumentalPath"]
+    output_path = _mix_output_path(params, vocal_path, instrumental_path)
+    command = mix_command(params, vocal_path, instrumental_path, output_path)
+    print("PROGRESS " + json.dumps({"detail": "mixing vocal over instrumental"}), flush=True)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
+    if result.returncode or not output_path.is_file() or not output_path.stat().st_size:
+        output_path.unlink(missing_ok=True)
+        tail = (result.stderr or result.stdout or "").strip()[-800:]
+        raise RuntimeError(f"FFmpeg could not build the final mix. {tail}")
+    LOGGER.info("Final mix written: %s (vocal=%s instrumental=%s)",
+                output_path, vocal_path, instrumental_path)
+    return {"outputPath": str(output_path), "vocalPath": str(vocal_path),
+            "instrumentalPath": str(instrumental_path),
+            "vocalGainDb": params["vocalGainDb"],
+            "instrumentalGainDb": params["instrumentalGainDb"],
+            "preventClipping": params["preventClipping"]}
+
+
+def mix_worker(request_path):
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(MIX_SCHEMA, params)
+    result = mix_audio(params)
+    print("RESULT " + json.dumps(result), flush=True)
+    return 0
+
+
+@app.post("/api/mix")
+def final_mix(body: dict):
+    params = parse_body(MIX_SCHEMA, body)
+    validate_mix(params)
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"mix-{task_suffix}.json"
+    request_path.write_text(json.dumps(params), encoding="utf-8")
+    log_path = DATA_DIR / "logs" / f"final-mix-{task_suffix}.log"
+    payload = launch_task(
+        "mix.final",
+        [[sys.executable, str(Path(__file__).resolve()), "--mix-worker", str(request_path)]],
+        log_path, {"RVC_WORKER": "1"}, stages=["final-mix"],
+    )
+    return envelope("mix.final", "Final mix started; progress and result arrive via /api/tasks", payload)
+
+
+@app.post("/api/mix/cancel")
+def final_mix_cancel(body: dict):
+    parse_body({}, body)
+    return envelope("mix.final.cancel", "Final mix process tree cancellation requested", stop_task("mix.final"))
 
 
 CKPT_LOCK = threading.Lock()
@@ -1277,6 +2671,68 @@ def _move_ckpt_output(name):
     return target
 
 
+def _checkpoint_summary(path):
+    checkpoint = _load_checkpoint_for_base(path, "model")
+    weight = checkpoint.get("weight") if isinstance(checkpoint.get("weight"), dict) else checkpoint.get("model")
+    if not isinstance(weight, dict):
+        raise HTTPException(409, f"{Path(path).name} has no weight/model tensors")
+    metadata = _base_model_metadata(checkpoint)
+    return {
+        "path": str(path), "version": metadata["version"],
+        "sampleRate": metadata["sampleRate"],
+        "ifF0": any("emb_pitch" in key for key in weight),
+        "info": str(checkpoint.get("info", "")),
+        "speakerInfo": checkpoint.get("speaker_info", []),
+        "config": checkpoint.get("config", []),
+        "shapes": {key: tuple(getattr(value, "shape", ())) for key, value in weight.items()},
+    }
+
+
+def merge_compatibility(model_a, model_b):
+    """Real A/B check before merging: metadata, config and tensor shapes.
+
+    Upstream merge() only compares key sets and silently truncates
+    emb_g; a version/rate/F0 mismatch would produce a broken model, so
+    it is refused here with the exact reasons.
+    """
+    a, b = _checkpoint_summary(model_a), _checkpoint_summary(model_b)
+    reasons = []
+    for field, label in (("version", "version"), ("sampleRate", "sample rate"), ("ifF0", "F0")):
+        if a[field] != b[field]:
+            reasons.append(f"{label} differs: A is {a[field]}, B is {b[field]}")
+    if a["config"] and b["config"] and list(a["config"])[:-3] != list(b["config"])[:-3]:
+        reasons.append("model config differs (architecture parameters)")
+    keys_a, keys_b = set(a["shapes"]), set(b["shapes"])
+    if keys_a != keys_b:
+        reasons.append(
+            f"tensor sets differ: {len(keys_a - keys_b)} only in A, "
+            f"{len(keys_b - keys_a)} only in B")
+    shape_diffs = [
+        key for key in sorted(keys_a & keys_b)
+        if a["shapes"][key] != b["shapes"][key] and key != "emb_g.weight"
+    ]
+    if shape_diffs:
+        reasons.append("tensor shapes differ: " + ", ".join(shape_diffs[:8]))
+    public = lambda summary: {key: summary[key] for key in
+                              ("path", "version", "sampleRate", "ifF0", "info", "speakerInfo")}
+    return {"compatible": not reasons, "reasons": reasons,
+            "modelA": public(a), "modelB": public(b),
+            "speakerRowsA": a["shapes"].get("emb_g.weight", (0,))[0],
+            "speakerRowsB": b["shapes"].get("emb_g.weight", (0,))[0]}
+
+
+@app.post("/api/models/merge-check")
+def model_merge_check(body: dict):
+    params = parse_body({"modelAPath": str, "modelBPath": str}, body)
+    model_a = existing_file(params["modelAPath"], ".pth", CONFIG["weightRoot"])
+    model_b = existing_file(params["modelBPath"], ".pth", CONFIG["weightRoot"])
+    require_dependencies("model compatibility check", ["pytorch-core"])
+    result = merge_compatibility(model_a, model_b)
+    summary = ("Models are compatible for merging" if result["compatible"]
+               else "Models are NOT compatible: " + "; ".join(result["reasons"]))
+    return envelope("ckpt.merge_check", summary, result)
+
+
 @app.post("/api/models/merge")
 def model_merge(body: dict):
     params = parse_body(MERGE_SCHEMA, body)
@@ -1289,17 +2745,28 @@ def model_merge(body: dict):
     upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
     if target.exists() or upstream_target.exists():
         raise HTTPException(409, f"Output model already exists: {target}")
+    require_dependencies("model merging", ["pytorch-core"])
+    compatibility = merge_compatibility(model_a, model_b)
+    if not compatibility["compatible"]:
+        raise HTTPException(409, "Models cannot be merged: " + "; ".join(compatibility["reasons"]))
+    if (compatibility["modelA"]["version"] != params["version"]
+            or compatibility["modelA"]["sampleRate"] != params["sampleRate"]):
+        raise HTTPException(
+            409,
+            f"Output version/sampleRate must match the models "
+            f"({compatibility['modelA']['version']} {compatibility['modelA']['sampleRate']}), "
+            f"not {params['version']} {params['sampleRate']}")
     with CKPT_LOCK:
         from train import process_ckpt
-        # Upstream compares f0 with i18n("是"), not with a bool.
-        localized_f0 = process_ckpt.i18n("是") if params["ifF0"] else process_ckpt.i18n("否")
+        # New upstream merge() takes no f0 argument; it derives pitch
+        # use from the merged weights' pitch embedding.
         result = process_ckpt.merge(
-            str(model_a), str(model_b), params["alpha"], params["sampleRate"], localized_f0,
+            str(model_a), str(model_b), params["alpha"], params["sampleRate"],
             params["info"], name, params["version"],
         )
         _checkpoint_success(result)
         output = _move_ckpt_output(name)
-    return envelope("ckpt.merge", "Models merged", {"outputPath": str(output), "ifF0": params["ifF0"]})
+    return envelope("ckpt.merge", "Models merged", {"outputPath": str(output)})
 
 
 @app.post("/api/models/extract")
@@ -1313,25 +2780,110 @@ def model_extract(body: dict):
     upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
     if target.exists() or upstream_target.exists():
         raise HTTPException(409, f"Output model already exists: {target}")
+    require_dependencies("model extraction", ["pytorch-core"])
     with CKPT_LOCK:
         from train.process_ckpt import extract_small_model
         result = extract_small_model(
-            str(checkpoint), name, params["sampleRate"], int(params["ifF0"]), params["info"], params["version"],
+            str(checkpoint), name, params["sampleRate"], params["info"], params["version"],
         )
         _checkpoint_success(result)
         output = _move_ckpt_output(name)
-    return envelope("ckpt.extract", "Inference model extracted", {"outputPath": str(output), "ifF0": params["ifF0"]})
+    return envelope("ckpt.extract", "Inference model extracted", {"outputPath": str(output)})
 
 
 @app.post("/api/models/inspect")
 def model_inspect(body: dict):
     params = parse_body({"modelPath": str}, body)
     model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    require_dependencies("model inspection", ["pytorch-core"])
     from train.process_ckpt import show_info
     info = show_info(str(model_path))
     if "Traceback (most recent call last)" in info:
         raise RuntimeError(info)
-    return envelope("ckpt.inspect", "Model metadata read", {"modelPath": str(model_path), "info": info})
+    summary = _checkpoint_summary(model_path)
+    metadata = {key: summary[key] for key in
+                ("version", "sampleRate", "ifF0", "info", "speakerInfo")}
+    return envelope("ckpt.inspect", "Model metadata read",
+                    {"modelPath": str(model_path), "info": info, "metadata": metadata})
+
+
+def _model_in_weight_root(model_path):
+    root = Path(CONFIG["weightRoot"]).expanduser().resolve()
+    if root not in model_path.parents and model_path.parent != root:
+        raise HTTPException(403, "Only models inside the configured model root can be changed here")
+    return root
+
+
+@app.post("/api/models/info")
+def model_info_update(body: dict):
+    """Edit the embedded info note in place (upstream change_info, atomic)."""
+    params = parse_body({"modelPath": str, "info": str}, body)
+    if len(params["info"]) > 500:
+        raise HTTPException(400, "info must be at most 500 characters")
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    _model_in_weight_root(model_path)
+    require_dependencies("model info edit", ["pytorch-core"])
+    import torch
+    with CKPT_LOCK:
+        checkpoint = _load_checkpoint_for_base(model_path, "model")
+        checkpoint["info"] = params["info"]
+        temporary = model_path.with_suffix(".tmp.pth")
+        torch.save(checkpoint, str(temporary))
+        os.replace(temporary, model_path)
+    LOGGER.info("Model info updated: %s", model_path)
+    return envelope("ckpt.info", "Model info updated",
+                    {"modelPath": str(model_path), "info": params["info"]})
+
+
+@app.post("/api/models/delete")
+def model_delete(body: dict):
+    params = parse_body({"modelPath": str}, body)
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    _model_in_weight_root(model_path)
+    model_path.unlink()
+    LOGGER.info("Model deleted: %s", model_path)
+    return envelope("ckpt.delete", "Model file deleted (its .index was left untouched)",
+                    {"modelPath": str(model_path), "deleted": True})
+
+
+@app.post("/api/models/rename")
+def model_rename(body: dict):
+    params = parse_body({"modelPath": str, "newName": str}, body)
+    model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    _model_in_weight_root(model_path)
+    name = _model_output_name(params["newName"])
+    target = model_path.parent / f"{name}.pth"
+    if target.exists():
+        raise HTTPException(409, f"A model already exists there: {target}")
+    model_path.rename(target)
+    LOGGER.info("Model renamed: %s -> %s", model_path, target)
+    return envelope("ckpt.rename", "Model renamed",
+                    {"modelPath": str(target), "previousPath": str(model_path)})
+
+
+@app.post("/api/models/import")
+def model_import(body: dict):
+    """Copy a local .pth (and optional .index) into the model root."""
+    params = parse_body({"sourcePath": str, "name": str, "indexPath": str}, body)
+    source = existing_file(params["sourcePath"], ".pth")
+    name = valid_name(params["name"].strip() or source.stem, "model name")
+    destination_dir = Path(CONFIG["weightRoot"]).expanduser().resolve() / name
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    target = destination_dir / source.name
+    if target.exists():
+        raise HTTPException(409, f"Model already imported there: {target}")
+    shutil.copy2(source, target)
+    imported = [str(target)]
+    if params["indexPath"].strip():
+        index_source = existing_file(params["indexPath"], ".index")
+        index_target = destination_dir / index_source.name
+        if not index_target.exists():
+            shutil.copy2(index_source, index_target)
+        imported.append(str(index_target))
+    LOGGER.info("Model imported: %s -> %s", source, target)
+    return envelope("ckpt.import", "Local model imported into the model root",
+                    {"modelPath": str(target), "destinationDir": str(destination_dir),
+                     "imported": imported})
 
 
 ONNX_OPSETS = {16, 17}
@@ -1419,6 +2971,14 @@ def _export_model_onnx(model_path, output, expected_sr, opset):
         input_names = ["features", "features_length", "speaker_id"]
         dynamic_axes = {"features": {1: "frames"}, "audio": {2: "samples"}}
 
+    try:
+        import onnx
+    except ImportError as error:
+        raise HTTPException(
+            409,
+            "ONNX export needs the 'onnx' package, which is not installed. "
+            "Install 'ONNX Export (onnx)' from System & Dependencies, then try again.",
+        ) from error
     wrapper = ExportWrapper(net_g) if if_f0 == 1 else ExportWrapperNoF0(net_g)
     torch.onnx.export(
         wrapper, inputs, str(output),
@@ -1427,6 +2987,9 @@ def _export_model_onnx(model_path, output, expected_sr, opset):
     )
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("ONNX export produced no output file")
+    # Verify the graph we just wrote; an unverified export is not success.
+    graph = onnx.load(str(output))
+    onnx.checker.check_model(graph)
     return {
         "outputPath": str(output),
         "version": version,
@@ -1452,6 +3015,7 @@ def model_export_onnx(body: dict):
     if output.exists():
         raise HTTPException(409, f"Output file already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
+    require_dependencies("ONNX export", ["pytorch-core", "onnx-export"])
     with CKPT_LOCK:
         result = _export_model_onnx(model_path, output, SAMPLE_RATES[params["sampleRate"]], int(params["opsetVersion"]))
     return envelope("ckpt.export_onnx", "ONNX graph exported", result)
@@ -1475,27 +3039,193 @@ def _sr_label(value):
         raise ValueError(f"Unknown model sample rate: {value}")
 
 
+# Official pretrained base weights: assets/pretrained is v1, assets/pretrained_v2
+# is v2; each holds f0/no-f0 x G/D x 32k/40k/48k (12 files, 24 in total).
+PRETRAINED_NAME = re.compile(r"^(f0)?([GD])(32k|40k|48k)\.pth$", re.IGNORECASE)
+PRETRAINED_DIRS = {"v1": "assets/pretrained", "v2": "assets/pretrained_v2"}
+# Training checkpoints (G_2333333.pth) and pretrained files are never voice models.
+_TRAINING_CKPT_NAME = re.compile(r"^[GD]_\d+\.pth$", re.IGNORECASE)
+_MODEL_SCAN_SKIP_DIRS = {"pretrained", "pretrained_v2", "logs", "mute", "__pycache__", ".git"}
+
+
+def _walk_limited(root, max_depth):
+    """Yield files under root up to max_depth directory levels; no symlinks."""
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.relative_to(root).parts) if current != root else 0
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if depth < max_depth and not (current / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            yield current / name
+
+
+def pretrained_inventory():
+    """Map every standard pretrained variant to the user's file, if present.
+
+    Files the user downloaded by hand are recognised in assets/pretrained
+    (v1) and assets/pretrained_v2 (v2), including nested copies such as
+    pretrained_v2/pretrained_v2/... from an extracted archive. The nearest
+    pretrained/pretrained_v2 ancestor decides the version.
+    """
+    found = {}
+    legacy_roots = _legacy_data_roots() if "_legacy_data_roots" in globals() else []
+    for version, relative in PRETRAINED_DIRS.items():
+        roots = [ENGINE_DIR / relative] + [
+            legacy / "engine" / relative for legacy in legacy_roots]
+        for root in roots:
+            for path in _walk_limited(root, 3):
+                match = PRETRAINED_NAME.match(path.name)
+                if not match or not _file_looks_complete(path):
+                    continue
+                file_version = version
+                for ancestor in path.parents:
+                    if ancestor.name == "pretrained_v2":
+                        file_version = "v2"
+                        break
+                    if ancestor.name == "pretrained":
+                        file_version = "v1"
+                        break
+                    if ancestor == root:
+                        break
+                key = (file_version, bool(match.group(1)), match.group(3).lower(), match.group(2).upper())
+                # Prefer the canonical location over a nested/legacy duplicate.
+                canonical = ENGINE_DIR / PRETRAINED_DIRS[file_version] / path.name
+                if key not in found or path == canonical:
+                    found[key] = path
+    variants = []
+    for version in ("v1", "v2"):
+        for if_f0 in (True, False):
+            for rate in ("32k", "40k", "48k"):
+                for kind in ("G", "D"):
+                    path = found.get((version, if_f0, rate, kind))
+                    variants.append({
+                        "version": version, "ifF0": if_f0, "sampleRate": rate, "kind": kind,
+                        "fileName": f"{'f0' if if_f0 else ''}{kind}{rate}.pth",
+                        "present": path is not None,
+                        "filePath": str(path) if path else "",
+                    })
+    present = sum(1 for variant in variants if variant["present"])
+    return {
+        "variants": variants, "presentCount": present, "totalCount": len(variants),
+        "downloadable": "all 24 variants (v1/v2, F0/no-F0) from the official "
+                        "lj1995/VoiceConversionWebUI repository; hand-placed "
+                        "files are recognised and never re-downloaded",
+    }
+
+
+def _pretrained_path(version, if_f0, sample_rate, kind):
+    for variant in pretrained_inventory()["variants"]:
+        if (variant["version"], variant["ifF0"], variant["sampleRate"], variant["kind"]) == (version, if_f0, sample_rate, kind):
+            return Path(variant["filePath"]) if variant["present"] else None
+    return None
+
+
+def _resolve_pretrained(params, key, kind):
+    """Use the user's existing pretrained file; never demand a re-download."""
+    value = params[key]
+    if not value:
+        return None  # explicit train-from-scratch stays allowed
+    try:
+        return existing_file(value, ".pth")
+    except HTTPException:
+        pass
+    found = _pretrained_path(params["version"], params["ifF0"], params["sampleRate"], kind)
+    if found is not None:
+        return found
+    name = f"{'f0' if params['ifF0'] else ''}{kind}{params['sampleRate']}.pth"
+    folder = PRETRAINED_DIRS[params["version"]]
+    hint = ("download 'pretrained-all' (or pretrained-v2-f0) from System & Dependencies")
+    raise HTTPException(
+        409,
+        f"Pretrained {kind} weights not found: {value}. Expected {name} for "
+        f"{params['version']} {'F0' if params['ifF0'] else 'no-F0'} {params['sampleRate']}; {hint}, "
+        "or clear the path to train from scratch.",
+    )
+
+
+def _model_files(weight_root):
+    """Voice-model .pth files, recursive to a bounded depth.
+
+    Downloaded voice models commonly arrive as a folder (model .pth plus
+    .index and extras), so a top-level-only scan misses them entirely.
+    Pretrained folders, training logs and G_/D_ checkpoints are excluded.
+    """
+    files = []
+    if not weight_root.is_dir():
+        return files
+    for dirpath, dirnames, filenames in os.walk(weight_root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.relative_to(weight_root).parts) if current != weight_root else 0
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if depth < 4 and name.lower() not in _MODEL_SCAN_SKIP_DIRS
+            and not (current / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            if not name.lower().endswith(".pth"):
+                continue
+            if _TRAINING_CKPT_NAME.match(name) or PRETRAINED_NAME.match(name):
+                continue
+            files.append(current / name)
+    return sorted(files)
+
+
 def model_inventory():
+    # Finished clone weights/indices belong in the user's chosen folders
+    # even when training finished while the app was closed.
+    synced_outputs = _sync_training_outputs()
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
-    for path in sorted(weight_root.glob("*.pth")) if weight_root.is_dir() else []:
+    model_files = _model_files(weight_root)
+    per_folder = {}
+    for path in model_files:
+        per_folder[path.parent] = per_folder.get(path.parent, 0) + 1
+    for path in model_files:
+        relative = path.relative_to(weight_root)
+        if path.parent == weight_root:
+            name = path.stem
+        elif per_folder[path.parent] == 1:
+            name = str(relative.parent)
+        else:
+            # Several .pth in one folder: each is listed, folder + file.
+            name = f"{relative.parent} / {path.stem}"
+        model = {
+            "id": hashlib.sha1(str(path).encode()).hexdigest()[:16], "name": name,
+            "fileName": path.name, "filePath": str(path), "relativePath": str(relative),
+            "version": "unknown", "sampleRate": "unknown", "ifF0": None,
+            "metadataKnown": False, "associatedIndexPath": "", "speakerInfo": [],
+            "sizeLabel": _size_label(path.stat().st_size), "modifiedLabel": _modified_label(path),
+            "note": "",
+        }
         try:
             checkpoint = _torch_load(path)
             version = checkpoint.get("version", "v1")
             if version not in {"v1", "v2"}:
                 raise ValueError(f"Unknown model version: {version}")
             model_config = checkpoint.get("config") or [None]
-            sample_rate = _sr_label(checkpoint.get("sr") if checkpoint.get("sr") is not None else model_config[-1])
-            model = {
-                "id": hashlib.sha1(str(path).encode()).hexdigest()[:16], "name": path.stem,
-                "fileName": path.name, "filePath": str(path), "version": version, "sampleRate": sample_rate,
-                "ifF0": bool(checkpoint.get("f0", 1)), "associatedIndexPath": "",
-                "sizeLabel": _size_label(path.stat().st_size), "modifiedLabel": _modified_label(path),
+            model.update({
+                "version": version,
+                "sampleRate": _sr_label(checkpoint.get("sr") if checkpoint.get("sr") is not None else model_config[-1]),
+                "ifF0": bool(checkpoint.get("f0", 1)), "metadataKnown": True,
                 "note": str(checkpoint.get("info", "")),
-            }
-            models.append(model)
+                "speakerInfo": [
+                    {"id": int(item["id"]), "name": str(item["name"])}
+                    for item in checkpoint.get("speaker_info", [])
+                    if isinstance(item, dict) and "id" in item and "name" in item
+                ],
+            })
+        except ModuleNotFoundError:
+            # Without torch the file is still identified; metadata is
+            # honestly unknown instead of the model vanishing from the list.
+            model["note"] = "Metadata unread: PyTorch Core is not installed (System & Dependencies)"
         except Exception as error:
             errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+            continue
+        models.append(model)
     logs_root = ENGINE_DIR / "logs"
     for exp_dir in sorted(path for path in logs_root.iterdir() if path.is_dir()) if logs_root.is_dir() else []:
         try:
@@ -1507,15 +3237,20 @@ def model_inventory():
                 step_text = generator.stem[2:]
                 if not step_text.isdigit():
                     continue
-                data = _torch_load(generator)
-                epoch = int(data.get("iteration", 0))
-                weights = data.get("model", {})
-                if_f0 = bool(adapter["ifF0"]) if "ifF0" in adapter else any("emb_pitch" in key for key in weights)
                 step = int(step_text)
-                if step == 2333333:
-                    extracted = sorted(weight_root.glob(f"{exp_dir.name}_e{epoch}_s*.pth"))
-                    match = re.search(r"_s(\d+)\.pth$", extracted[-1].name) if extracted else None
-                    step = int(match.group(1)) if match else -1
+                epoch, if_f0 = None, bool(adapter["ifF0"]) if "ifF0" in adapter else None
+                try:
+                    data = _torch_load(generator)
+                    epoch = int(data.get("iteration", 0))
+                    weights = data.get("model", {})
+                    if if_f0 is None:
+                        if_f0 = any("emb_pitch" in key for key in weights)
+                    if step == 2333333:
+                        extracted = sorted(weight_root.glob(f"{exp_dir.name}_e{epoch}_s*.pth"))
+                        match = re.search(r"_s(\d+)\.pth$", extracted[-1].name) if extracted else None
+                        step = int(match.group(1)) if match else -1
+                except ModuleNotFoundError:
+                    pass  # checkpoint still listed; epoch/F0 honestly unknown
                 discriminator = exp_dir / f"D_{step_text}.pth"
                 checkpoints.append({
                     "id": hashlib.sha1(str(generator).encode()).hexdigest()[:16], "expName": exp_dir.name,
@@ -1526,7 +3261,7 @@ def model_inventory():
         except Exception as error:
             errors.append({"filePath": str(exp_dir), "error": f"{type(error).__name__}: {error}"})
     index_roots = []
-    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root):
+    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root):
         root = root.resolve()
         if root.is_dir() and root not in index_roots:
             index_roots.append(root)
@@ -1537,32 +3272,247 @@ def model_inventory():
             if resolved in seen_indices:
                 continue
             seen_indices.add(resolved)
+            version = "v2" if "v2" in path.name else "v1" if "v1" in path.name else "unknown"
+            vector_count = "unknown"
             try:
                 import faiss
                 index = faiss.read_index(str(path))
-                version = {256: "v1", 768: "v2"}.get(index.d) or ("v2" if "v2" in path.name else "v1" if "v1" in path.name else None)
-                if not version:
+                version = {256: "v1", 768: "v2"}.get(index.d) or version
+                if version == "unknown":
                     raise ValueError(f"Unknown index dimension: {index.d}")
                 vector_count = str(index.ntotal)
-                exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
-                indices.append({
-                    "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
-                    "filePath": str(resolved), "expName": exp_name, "version": version,
-                    "vectorCount": vector_count, "sizeLabel": _size_label(path.stat().st_size),
-                })
+            except ModuleNotFoundError:
+                pass  # identified by file; dimension unread without Faiss
             except Exception as error:
                 errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+                continue
+            exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
+            indices.append({
+                "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
+                "filePath": str(resolved), "expName": exp_name, "version": version,
+                "vectorCount": vector_count, "sizeLabel": _size_label(path.stat().st_size),
+            })
     for model in models:
+        folder = Path(model["filePath"]).parent
+        same_folder = [item for item in indices if Path(item["filePath"]).parent == folder]
         model_stem = Path(model["fileName"]).stem
+        ranked = sorted(same_folder, key=lambda item: (
+            0 if model_stem in item["fileName"] else 1 if "_added_" in item["fileName"] else 2,
+            item["fileName"],
+        ))
+        if ranked:
+            model["associatedIndexPath"] = ranked[0]["filePath"]
+            continue
         matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
         if matches:
             model["associatedIndexPath"] = matches[0]["filePath"]
-    return {"models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors}
+    pretrained = pretrained_inventory()
+    LOGGER.info(
+        "Model scan: %d models, %d checkpoints, %d indices, %d errors, "
+        "pretrained %d/%d recognised (weight root %s)",
+        len(models), len(checkpoints), len(indices), len(errors),
+        pretrained["presentCount"], pretrained["totalCount"], weight_root,
+    )
+    for entry in errors:
+        LOGGER.warning("Model scan could not read %s: %s", entry["filePath"], entry["error"])
+    return {
+        "models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors,
+        "pretrained": pretrained, "syncedOutputs": synced_outputs,
+    }
 
 
 @app.get("/api/models/inventory")
 def models_inventory():
     return envelope("models.scan", "Model, checkpoint and index files scanned", model_inventory())
+
+
+MODEL_DOWNLOAD_EXTENSIONS = {".pth", ".index", ".zip"}
+
+
+def _hf_repo_file_entries(repo_id):
+    """Downloadable files in a Hugging Face repo, with sizes when known."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo_id or ""):
+        raise HTTPException(400, "Invalid Hugging Face repository id; use owner/name")
+    url = f"https://huggingface.co/api/models/{repo_id}?blobs=true"
+    request = urllib.request.Request(url, headers={"User-Agent": "PeDitX-RVC-Studio/0.1.14"})
+    try:
+        with DOWNLOAD_OPENER.open(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        raise _download_error(url, error) from error
+    files = []
+    for sibling in data.get("siblings", []):
+        name = sibling.get("rfilename", "")
+        if Path(name).suffix.lower() in MODEL_DOWNLOAD_EXTENSIONS:
+            size = sibling.get("size")
+            files.append({"path": name,
+                          "sizeBytes": size if isinstance(size, int) else None,
+                          "sizeLabel": _size_label(size) if isinstance(size, int) else "unknown size"})
+    if not files:
+        raise HTTPException(404, f"No .pth, .index or .zip model files in Hugging Face repo {repo_id}")
+    return files
+
+
+def _hf_repo_files(repo_id):
+    return [entry["path"] for entry in _hf_repo_file_entries(repo_id)]
+
+
+def _extract_model_zip(archive, destination_dir):
+    """Extract a downloaded model zip, refusing traversal and huge packs."""
+    extracted = []
+    with zipfile.ZipFile(archive) as bundle:
+        members = [m for m in bundle.infolist() if not m.is_dir()]
+        if sum(m.file_size for m in members) > 4 * 1024**3:
+            raise RuntimeError("Model archive exceeds the extraction safety limit")
+        for member in members:
+            name = _safe_archive_name(member.filename)
+            if Path(name).suffix.lower() not in {".pth", ".index"}:
+                continue
+            target = destination_dir.joinpath(*PurePosixPath(name).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(member) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output, 1024 * 1024)
+            extracted.append(str(target))
+    if not extracted:
+        raise RuntimeError("Model archive contains no .pth or .index files")
+    return extracted
+
+
+def download_voice_model(body):
+    """Download a voice model from a direct link or a Hugging Face repo.
+
+    Files land in a folder named by the user inside the configured model
+    root (weightRoot), downloads resume through _stream_download, zips are
+    extracted in place, and the refreshed inventory is returned so the new
+    folder model (with its .index) is recognised immediately.
+    """
+    params = parse_body({"source": str, "name": str, "files": list}, body)
+    source = params["source"].strip()
+    name = valid_name(params["name"].strip(), "model name")
+    if not source:
+        raise HTTPException(400, "Give a direct download link or a Hugging Face repository id (owner/name)")
+    destination_dir = Path(CONFIG["weightRoot"]).expanduser().resolve() / name
+    operation_id = f"model-download:{name}"
+    with DOWNLOADS_LOCK:
+        if DOWNLOADS:
+            active = next(iter(DOWNLOADS))
+            raise HTTPException(409, f"{active} is already downloading/installing; operations run one at a time, wait for it to finish or cancel it first.")
+        event = threading.Event()
+        DOWNLOADS[operation_id] = event
+    downloaded, extracted = [], []
+    try:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        if source.startswith("https://"):
+            filename = Path(urllib.parse.urlparse(source).path).name
+            if Path(filename).suffix.lower() not in MODEL_DOWNLOAD_EXTENSIONS:
+                raise HTTPException(400, "Direct link must point to a .pth, .index or .zip file")
+            target = destination_dir / filename
+            if not _file_looks_complete(target):
+                _stream_download(source, target, event)
+            downloaded.append(str(target))
+            if target.suffix.lower() == ".zip":
+                extracted = _extract_model_zip(target, destination_dir)
+        else:
+            available = _hf_repo_files(source)
+            selected = [str(item) for item in params["files"]]
+            if selected:
+                unknown = [item for item in selected if item not in available]
+                if unknown:
+                    raise HTTPException(400, f"Selected files are not in {source}: {unknown}")
+                available = selected
+            for relative in available:
+                if Path(relative).suffix.lower() not in MODEL_DOWNLOAD_EXTENSIONS:
+                    continue
+                target = destination_dir.joinpath(*PurePosixPath(_safe_archive_name(relative)).parts)
+                if not _file_looks_complete(target):
+                    url = f"https://huggingface.co/{source}/resolve/main/{urllib.parse.quote(relative)}"
+                    _stream_download(url, target, event)
+                downloaded.append(str(target))
+                if target.suffix.lower() == ".zip":
+                    extracted += _extract_model_zip(target, destination_dir)
+        inventory = model_inventory()
+        recognised = [m for m in inventory["models"] if Path(m["filePath"]).parent == destination_dir
+                      or destination_dir in Path(m["filePath"]).parents]
+        LOGGER.info("Voice model downloaded: %s from %s (%d files, %d recognised)",
+                    name, source, len(downloaded), len(recognised))
+        return {"name": name, "destinationDir": str(destination_dir),
+                "downloaded": downloaded, "extracted": extracted,
+                "models": recognised, "inventory": inventory}
+    except Exception as error:
+        LOGGER.error("Voice model download failed: %s from %s: %s: %s",
+                     name, source, type(error).__name__, error)
+        raise
+    finally:
+        with DOWNLOADS_LOCK:
+            DOWNLOADS.pop(operation_id, None)
+            DOWNLOAD_PROGRESS.pop(operation_id, None)
+
+
+MODEL_DOWNLOAD_STATE = {"state": "idle", "detail": "", "error": "", "result": None}
+MODEL_DOWNLOAD_THREAD = None
+
+
+def _model_download_worker(body):
+    try:
+        result = download_voice_model(body)
+        # Inventory is large; the UI refreshes it after completion.
+        result = {key: value for key, value in result.items() if key != "inventory"}
+        with DOWNLOADS_LOCK:
+            MODEL_DOWNLOAD_STATE.update({"state": "succeeded", "result": result, "error": ""})
+    except Exception as error:
+        with DOWNLOADS_LOCK:
+            MODEL_DOWNLOAD_STATE.update({
+                "state": "cancelled" if "cancelled" in str(error) else "failed",
+                "error": f"{type(error).__name__}: {error}"[:800]})
+
+
+@app.post("/api/models/hf-files")
+def models_hf_files(body: dict):
+    params = parse_body({"repoId": str}, body)
+    files = _hf_repo_file_entries(params["repoId"].strip())
+    return envelope("models.hf_files", "Hugging Face repository files listed",
+                    {"repoId": params["repoId"].strip(), "files": files})
+
+
+@app.post("/api/models/download")
+def models_download(body: dict):
+    global MODEL_DOWNLOAD_THREAD
+    parse_body({"source": str, "name": str, "files": list}, body)
+    with DOWNLOADS_LOCK:
+        if MODEL_DOWNLOAD_STATE["state"] == "running" or DOWNLOADS:
+            raise HTTPException(409, "A download/install operation is already running; "
+                                     "wait for it or cancel it first")
+        MODEL_DOWNLOAD_STATE.update({"state": "running", "detail": "", "error": "",
+                                     "result": None})
+    MODEL_DOWNLOAD_THREAD = threading.Thread(
+        target=_model_download_worker, args=(body,), daemon=True,
+        name="rvc-model-download")
+    MODEL_DOWNLOAD_THREAD.start()
+    return envelope("models.download",
+                    "Voice model download started; progress arrives via "
+                    "/api/models/download/status",
+                    {"state": "running"})
+
+
+@app.get("/api/models/download/status")
+def models_download_status():
+    with DOWNLOADS_LOCK:
+        state = dict(MODEL_DOWNLOAD_STATE)
+    state["progress"] = download_progress_snapshot()
+    return envelope("models.download.status", "Voice model download state", state)
+
+
+@app.post("/api/models/download/cancel")
+def models_download_cancel(body: dict):
+    parse_body({}, body)
+    with DOWNLOADS_LOCK:
+        for key, event in DOWNLOADS.items():
+            if key.startswith("model-download:"):
+                event.set()
+    return envelope("models.download.cancel",
+                    "Model download cancellation requested; the partial file "
+                    "is kept so the next download resumes it",
+                    {"cancellationRequested": True})
 
 
 def _command_version(binary):
@@ -1629,7 +3579,7 @@ def _nvidia_smi_gpu():
 
 
 def system_profile():
-    system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(platform.system(), "unprobed")
+    system = "windows" if platform.system() == "Windows" else "unprobed"
     machine = platform.machine().lower()
     architecture = "arm64" if machine in {"arm64", "aarch64"} else "x86_64" if machine in {"x86_64", "amd64"} else "unprobed"
     cpu_model, cpu_capabilities = _cpu_info()
@@ -1641,7 +3591,7 @@ def system_profile():
         "acceleratorBackend": "cpu", "acceleratorVersion": "CPU", "acceleratorCompatibility": "CPU inference supported",
         "pythonVersion": platform.python_version(), "pytorchVersion": "Unavailable", "torchaudioVersion": "Unavailable",
         "ffmpegStatus": _command_version("ffmpeg"), "ffprobeStatus": _command_version("ffprobe"),
-        "pretrainedWeightsStatus": "0 / 6 v2 F0 files present",
+        "pretrainedWeightsStatus": "0 / 24 pretrained files recognised (v2 F0: 0 / 6)",
     }
     try:
         import torch
@@ -1654,19 +3604,15 @@ def system_profile():
         if torch.cuda.is_available():
             properties = torch.cuda.get_device_properties(0)
             profile.update({
-                "gpuVendor": "amd" if getattr(torch.version, "hip", None) else "nvidia",
+                "gpuVendor": "nvidia",
                 "gpuModel": torch.cuda.get_device_name(0), "vramTotal": f"{properties.total_memory / 1024**3:.1f} GiB",
-                "acceleratorBackend": "rocm" if getattr(torch.version, "hip", None) else "cuda",
-                "acceleratorVersion": getattr(torch.version, "hip", None) or getattr(torch.version, "cuda", None) or "Unknown",
+                "acceleratorBackend": "cuda",
+                "acceleratorVersion": getattr(torch.version, "cuda", None) or "Unknown",
                 "acceleratorCompatibility": "Available to the installed PyTorch runtime",
             })
             if profile["gpuVendor"] == "nvidia" and shutil.which("nvidia-smi"):
                 result = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True, timeout=5)
                 profile["gpuDriverVersion"] = result.stdout.strip() or "Unavailable"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            profile.update({"gpuVendor": "apple", "gpuModel": platform.processor() or "Apple Silicon", "vramTotal": "Unified memory", "gpuDriverVersion": "Metal", "acceleratorBackend": "mps", "acceleratorVersion": "PyTorch MPS", "acceleratorCompatibility": "MPS available"})
-        elif hasattr(torch, "xpu") and torch.xpu.is_available():
-            profile.update({"gpuVendor": "intel", "gpuModel": torch.xpu.get_device_name(0), "vramTotal": "Unavailable", "acceleratorBackend": "xpu", "acceleratorVersion": "PyTorch XPU", "acceleratorCompatibility": "XPU available"})
         elif system == "windows":
             try:
                 import torch_directml
@@ -1690,9 +3636,13 @@ def system_profile():
                 "NVIDIA GPU detected via nvidia-smi, but the installed PyTorch runtime has no CUDA support; "
                 "install the CUDA PyTorch wheel (GPU Acceleration) to enable GPU inference and training"
             )
-    pretrained = ENGINE_DIR / "assets/pretrained_v2"
-    present = sum((pretrained / f"f0{kind}{rate}.pth").is_file() for kind in ("G", "D") for rate in ("32k", "40k", "48k"))
-    profile["pretrainedWeightsStatus"] = f"{present} / 6 v2 F0 files present"
+    inventory = pretrained_inventory()
+    v2_f0_present = sum(
+        1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
+    profile["pretrainedWeightsStatus"] = (
+        f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+        f"(v2 F0: {v2_f0_present} / 6)"
+    )
     profile["label"] = f"{platform.system()} · {profile['gpuModel']} · {profile['acceleratorBackend'].upper()}"
     return profile
 
@@ -1704,21 +3654,23 @@ def probe_system(body: dict):
 
 
 DEPENDENCY_IDS = {
-    "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "rmvpe-weights", "faiss-index",
-    "pitch-extractors-pack", "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
-    "rocm-pytorch-wheel", "directml-runtime", "apple-mps-runtime", "ffmpeg-ffprobe",
-    "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack",
+    "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "astraf0-weights", "faiss-index",
+    "pretrained-v2-f0", "pretrained-all", "training-toolkit", "cuda-pytorch-wheel",
+    "directml-runtime", "ffmpeg-ffprobe", "onnx-export",
+    "librosa-soundfile", "sounddevice-portaudio", "uvr5-weights-pack",
 }
 HF_ROOT = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main"
 SOURCE_PAGES = {
-    "hubert-base": f"{HF_ROOT}/hubert_base.pt", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
+    "hubert-base": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/hubert_base", "astraf0-weights": ASTRAF0_URL,
     "pretrained-v2-f0": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained_v2",
-    "ffmpeg-ffprobe": "https://github.com/BtbN/FFmpeg-Builds/releases",
+    "pretrained-all": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained",
+    "ffmpeg-ffprobe": f"{HF_ROOT}/ffmpeg.exe",
     "uvr5-weights-pack": "https://huggingface.co/baicai1145/pymss",
 }
 DESTINATION_LABELS = {
-    "hubert-base": "assets/hubert/hubert_base.pt", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
-    "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
+    "hubert-base": "assets/hubert_base", "astraf0-weights": "assets/astraf0.pt",
+    "pretrained-v2-f0": "assets/pretrained_v2", "pretrained-all": "assets/pretrained",
+    "ffmpeg-ffprobe": "bin/ffmpeg",
     "uvr5-weights-pack": "assets/pymss_weights",
 }
 FILE_DEPENDENCIES = set(SOURCE_PAGES)
@@ -1729,34 +3681,55 @@ CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
 CUDA_TORCH_INDEX = "https://download.pytorch.org/whl/cu124"
 MODULE_INDEX_URLS = {"cuda-pytorch-wheel": CUDA_TORCH_INDEX}
 MODULE_DEPENDENCIES = {
-    "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2"],
+    # numba/threadpoolctl power the AstraF0 CPU fast path
+    # (infer/astraf0_cpu); without them it silently falls back to the
+    # slower PyTorch pitch path, so they ship with the core runtime
+    # every conversion/realtime/extraction gate already requires.
+    "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2",
+                     "numba>=0.60,<1", "threadpoolctl>=3.5,<4"],
     "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"],
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
-    "faiss-index": ["faiss-cpu>=1.13.0,<2"],
-    # hyper-connections 0.4.3+ needs torch 2.5 and would make pip replace the pinned build.
-    "pitch-extractors-pack": ["praat-parselmouth>=0.4.5,<1", "torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
+    "faiss-index": ["faiss-cpu>=1.13.0,<2", "numpy>=1.26.4,<2"],
     "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2", "scikit-learn>=1.6.0,<2", "matplotlib>=3.8.2,<4"],
     "librosa-soundfile": [
         "librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16",
         "ffmpeg-python>=0.2.0,<1", "PyYAML>=6.0", "tqdm>=4.67.0,<5",
     ],
     "sounddevice-portaudio": ["sounddevice>=0.5.0,<1"],
-    "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
     "directml-runtime": ["torch-directml==0.2.5.dev240914"],
+    # torch.onnx.export needs the onnx package; without it the export
+    # control was broken, so it is a real installable dependency now.
+    "onnx-export": ["onnx>=1.16,<2"],
 }
 # Dependencies this runtime cannot fulfil; explicit errors instead of silent
-# no-ops. The NVIDIA CUDA wheel is installable (see MODULE_DEPENDENCIES);
-# ROCm/MPS remain out of scope for the shipped Windows/Linux targets.
+# no-ops. This is a Windows-only app: CUDA and DirectML are the GPU paths.
 UNSUPPORTED_DEPENDENCIES = {
-    "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this runtime; install it manually from pytorch.org",
-    "apple-mps-runtime": "macOS is not a build target of this release",
     "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
 }
 DOWNLOADS = {}
 DOWNLOADS_LOCK = threading.RLock()
-ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+DOWNLOAD_PROGRESS = {}
+INSTALL_ALL_STATE = {"state": "idle", "current": "", "completed": [],
+                     "failed": [], "optionalFailed": [], "total": 0, "detail": ""}
+# The real cause of the last failed install/download per dependency
+# (host, HTTP reason, pip tail). Status used to show only the follow-up
+# "missing files" verification line, hiding why the download failed.
+LAST_DEPENDENCY_ERRORS = {}
+INSTALL_ALL_THREAD = None
+
+
+def _set_download_progress(operation, **fields):
+    with DOWNLOADS_LOCK:
+        DOWNLOAD_PROGRESS[operation] = {**DOWNLOAD_PROGRESS.get(operation, {}), **fields}
+
+
+def download_progress_snapshot():
+    with DOWNLOADS_LOCK:
+        return {"active": sorted(DOWNLOADS), "operations": dict(DOWNLOAD_PROGRESS),
+                "installAll": dict(INSTALL_ALL_STATE)}
+ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com"}
 
 
 def _normal_destination(value):
@@ -1799,49 +3772,218 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 DOWNLOAD_OPENER = urllib.request.build_opener(SafeRedirectHandler())
 
 
+def _current_download_operation():
+    with DOWNLOADS_LOCK:
+        return next(iter(DOWNLOADS), "download")
+
+
 def _check_cancel(event):
     if event.is_set():
-        raise HTTPException(409, "Dependency operation cancelled; the active partial file was removed, completed files may remain")
+        raise HTTPException(
+            409,
+            "Dependency operation cancelled; completed files remain and the "
+            "partial file is kept so the next download can resume it",
+        )
 
 
-def _stream_download(url, destination, event, max_bytes=2 * 1024**3):
+def _file_looks_complete(path, expected_size=None):
+    """Cheap completeness check so a truncated model is never 'installed'.
+
+    Existence alone is not enough: an interrupted copy or an old partial
+    file used to be skipped by every later download and reported ready.
+    Torch checkpoints and mute.zip are zip archives, so a missing central
+    directory (the usual truncation signature) is detectable without
+    loading the model. User-provided files of a different size still pass
+    as long as the archive structure is intact.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        if expected_size is not None and path.stat().st_size != expected_size:
+            return False
+        suffix = path.suffix.lower()
+        if suffix in {".zip", ".pt", ".pth", ".ckpt"}:
+            return zipfile.is_zipfile(path)
+        if suffix == ".json":
+            json.loads(path.read_text(encoding="utf-8"))
+        elif suffix == ".exe":
+            with path.open("rb") as handle:
+                return handle.read(2) == b"MZ"
+        elif suffix in {".yaml", ".yml"}:
+            path.read_text(encoding="utf-8")
+        return True
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+
+
+def _download_error(url, error):
+    host = urllib.parse.urlparse(url).hostname or url
+    name = Path(urllib.parse.urlparse(url).path).name or host
+    if isinstance(error, urllib.error.HTTPError):
+        reason = f"HTTP {error.code} {error.reason}"
+        if error.code == 429:
+            reason += " (rate limited by the host; wait a few minutes and retry)"
+    elif isinstance(error, urllib.error.URLError):
+        reason = str(error.reason)
+    else:
+        reason = f"{type(error).__name__}: {error}"
+    LOGGER.error("Download failed: %s from %s (%s): %s", name, host, url, reason)
+    return RuntimeError(
+        f"Could not download {name} from {host}: {reason}. "
+        "Check the internet connection (and proxy/VPN if this host is "
+        "filtered on your network), then retry; completed files are kept "
+        "and the partial file resumes where it stopped."
+    )
+
+
+def _stream_download(url, destination, event, max_bytes=2 * 1024**3, expected_size=None):
+    """Download with resume and bounded retries on transient failures.
+
+    Model hosts are slow or intermittently unreachable on some networks;
+    deleting the partial file and failing the whole pack on the first
+    hiccup made large weights practically undownloadable there.
+    """
     _validate_remote_url(url)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".part")
-    try:
+    last_error = None
+    for attempt in range(3):
         _check_cancel(event)
-        with DOWNLOAD_OPENER.open(url, timeout=45) as response, temporary.open("wb") as output:
-            _validate_remote_url(response.geturl())
-            length = int(response.headers.get("Content-Length", "0"))
-            if length > max_bytes:
-                raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
-            total = 0
-            while True:
-                _check_cancel(event)
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
-                output.write(chunk)
+        offset = temporary.stat().st_size if temporary.is_file() else 0
+        if expected_size is not None and offset > expected_size:
+            temporary.unlink(missing_ok=True)
+            offset = 0
+        headers = {"User-Agent": "PeDitX-RVC-Studio/0.1.14", "Accept": "*/*"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with DOWNLOAD_OPENER.open(request, timeout=30) as response:
+                _validate_remote_url(response.geturl())
+                status = getattr(response, "status", 200)
+                if offset and status == 200:
+                    offset = 0  # server ignored the Range header; start over
+                length = response.headers.get("Content-Length")
+                try:
+                    length = int(length) if length is not None else None
+                except ValueError:
+                    length = None
+                total_expected = offset + length if length is not None else expected_size
+                if total_expected is not None and total_expected > max_bytes:
+                    raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit: {url}")
+                total = offset
+                with temporary.open("ab" if offset else "wb") as output:
+                    while True:
+                        _check_cancel(event)
+                        chunk = response.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        _set_download_progress(
+                            _current_download_operation(),
+                            file=destination.name, downloadedBytes=total,
+                            totalBytes=total_expected,
+                            percent=(round(total / total_expected * 100, 1)
+                                     if total_expected else None))
+                        if total > max_bytes:
+                            raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit: {url}")
+                        output.write(chunk)
             if total == 0:
                 raise RuntimeError(f"Downloaded an empty file: {url}")
-            if length and total != length:
-                raise RuntimeError(f"Download was cut off ({total} of {length} bytes): {url}")
-        os.replace(temporary, destination)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+            if total_expected is not None and total != total_expected:
+                raise ConnectionError(f"download cut off at {total} of {total_expected} bytes")
+            if expected_size is not None and total != expected_size:
+                temporary.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{destination.name} failed size verification "
+                    f"(expected {expected_size} bytes, got {total}); the corrupt file was removed"
+                )
+            os.replace(temporary, destination)
+            return
+        except HTTPException:
+            raise  # cancellation: keep the partial file for resume
+        except urllib.error.HTTPError as error:
+            if error.code == 416 and offset:
+                # Range past the end: the partial file may already be whole.
+                if expected_size is not None and offset == expected_size:
+                    os.replace(temporary, destination)
+                    return
+                temporary.unlink(missing_ok=True)
+                last_error = error
+                continue
+            if error.code not in {408, 429} and error.code < 500:
+                raise _download_error(url, error) from error
+            last_error = error
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as error:
+            last_error = error
+        if attempt < 2:
+            for _ in range(10 * (attempt + 1)):
+                _check_cancel(event)
+                time.sleep(0.2)
+    raise _download_error(url, last_error) from last_error
+
+
+def _legacy_data_roots():
+    """Previous data folders whose complete files are adopted, not re-downloaded.
+
+    The data root can move (Settings > data folder, a reinstall that lost
+    settings.json): the user's hand-placed pretrained weights and earlier
+    downloads then sit in the old tree while verification looks in the new
+    one and everything reads as missing. Known previous locations are
+    searched and complete files copied over; originals are never touched.
+    """
+    roots = []
+    for raw in os.getenv("RVC_LEGACY_DATA_DIRS", "").split(os.pathsep):
+        if raw.strip():
+            roots.append(Path(raw.strip()).expanduser())
+    if os.name == "nt":
+        for drive in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            roots.append(Path(f"{drive}:\\ai\\PeDitX-RVC-Studio-Data"))
+            roots.append(Path(f"{drive}:\\PeDitX-RVC-Studio-Data"))
+    seen, unique = set(), []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved != DATA_DIR and str(resolved) not in seen and resolved.is_dir():
+            seen.add(str(resolved))
+            unique.append(resolved)
+    return unique
+
+
+def _adopt_legacy_file(destination):
+    """Copy a complete copy of destination from a previous data folder."""
+    try:
+        relative = destination.resolve().relative_to(ENGINE_DIR.resolve())
+    except ValueError:
+        return False
+    for root in _legacy_data_roots():
+        for candidate in (root / "engine" / relative, root / relative):
+            if _file_looks_complete(candidate):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(candidate, destination)
+                LOGGER.info("Adopted %s from previous data folder %s",
+                            destination.name, candidate)
+                return True
+    return False
 
 
 def _download_files(files, event, force=False):
     downloaded, skipped = [], []
-    for url, destination in files:
-        if destination.is_file() and destination.stat().st_size and not force:
+    for entry in files:
+        url, destination = entry[0], entry[1]
+        expected_size = entry[2] if len(entry) > 2 else None
+        # A structurally complete file is kept even at a different size:
+        # weights the user placed themselves are never overwritten. The
+        # pinned size only integrity-checks files this app downloads.
+        if not force and _file_looks_complete(destination):
             skipped.append(str(destination))
             continue
-        _stream_download(url, destination, event)
+        if not force and _adopt_legacy_file(destination):
+            skipped.append(str(destination))
+            continue
+        _stream_download(url, destination, event, expected_size=expected_size)
         downloaded.append(str(destination))
     return downloaded, skipped
 
@@ -1852,14 +3994,24 @@ def _dependency_files(dependency_id):
             (f"{HF_ROOT}/hubert_base/{name}", ENGINE_DIR / "assets/hubert_base" / name)
             for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")
         ]
-    if dependency_id == "rmvpe-weights":
-        return [(f"{HF_ROOT}/rmvpe.pt", rmvpe_path())]
-    if dependency_id == "pretrained-v2-f0":
-        files = [
-            (f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
-            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
-        ]
-        files.append((f"{HF_ROOT}/mute.zip", DATA_DIR / "downloads/mute.zip"))
+    if dependency_id == ASTRAF0_DEPENDENCY_ID:
+        return [(ASTRAF0_URL, astraf0_path(), ASTRAF0_SIZE)]
+    if dependency_id in {"pretrained-v2-f0", "pretrained-all"}:
+        # Official upstream source: lj1995/VoiceConversionWebUI holds
+        # pretrained/ (v1) and pretrained_v2/ (v2), each with f0/no-f0
+        # G/D at 32k/40k/48k. Existing hand-placed files are reused.
+        variants = [("v2", True)] if dependency_id == "pretrained-v2-f0" else [
+            (version, if_f0) for version in ("v1", "v2") for if_f0 in (True, False)]
+        files = []
+        for version, if_f0 in variants:
+            folder = "pretrained" if version == "v1" else "pretrained_v2"
+            for kind in ("G", "D"):
+                for rate in ("32k", "40k", "48k"):
+                    name = f"{'f0' if if_f0 else ''}{kind}{rate}.pth"
+                    destination = _pretrained_path(version, if_f0, rate, kind) or (
+                        ENGINE_DIR / PRETRAINED_DIRS[version] / name)
+                    files.append((f"{HF_ROOT}/{folder}/{name}", destination))
+        files.append((f"{HF_ROOT}/mute.zip", download_root() / "mute.zip"))
         return files
     return []
 
@@ -1912,8 +4064,7 @@ def extract_ffmpeg_archive(archive, destination_dir, event=None):
 
 
 def _install_mute_bundle(event):
-    archive = DATA_DIR / "downloads/mute.zip"
-    import zipfile
+    archive = download_root() / "mute.zip"
     with zipfile.ZipFile(archive) as bundle:
         if sum(member.file_size for member in bundle.infolist()) > 1024**3:
             raise RuntimeError("Mute archive exceeds the extraction safety limit")
@@ -1942,15 +4093,7 @@ def _download_ffmpeg(event, force=False):
     if os.name == "nt":
         files = [(f"{HF_ROOT}/{name}.exe", DATA_DIR / "bin" / f"{name}.exe") for name in ("ffmpeg", "ffprobe")]
         return _download_files(files, event, force)
-    if platform.system() != "Linux":
-        raise HTTPException(501, "Automatic FFmpeg download currently supports Linux and Windows; install FFmpeg/FFprobe on macOS and restart")
-    archive = DATA_DIR / "downloads/ffmpeg-linux64.tar.xz"
-    url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
-    if force or not archive.is_file():
-        _stream_download(url, archive, event, 512 * 1024 * 1024)
-    outputs = extract_ffmpeg_archive(archive, DATA_DIR / "bin", event)
-    apply_config(CONFIG)
-    return outputs, []
+    raise HTTPException(501, "Automatic FFmpeg download is Windows-only in this app")
 
 
 MODULE_INSTALL_SCHEMA = {"localWheelPaths": list, "indexUrl": str}
@@ -1977,11 +4120,197 @@ def _module_install_options(options):
     return parsed
 
 
-def _install_python_packages(dependency_id, event, force=False, options=None):
-    if dependency_id == "directml-runtime" and os.name != "nt":
-        raise HTTPException(501, "DirectML runtime is Windows-only; Linux uses the CPU execution path")
-    opts = _module_install_options(options)
-    command = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
+def _ensure_pip():
+    """Bootstrap pip lazily, only when a dependency install needs it.
+
+    Read-only endpoints (model inventory, status, ...) must never depend on
+    pip: a runtime whose pip is missing or broken still has to list models.
+    The app owns this Python runtime, so PEP 668's externally-managed marker
+    (present in some standalone builds) must not block installs into it.
+    """
+    probe = subprocess.run([sys.executable, "-I", "-m", "pip", "--version"],
+                           capture_output=True, text=True)
+    if probe.returncode == 0:
+        return
+    attempts = []
+    for args in (["-I", "-m", "ensurepip", "--upgrade", "--default-pip"],
+                 ["-I", "-m", "ensurepip", "--default-pip"]):
+        result = subprocess.run([sys.executable, *args], capture_output=True, text=True)
+        attempts.append(result)
+        if result.returncode == 0:
+            recheck = subprocess.run([sys.executable, "-I", "-m", "pip", "--version"],
+                                     capture_output=True, text=True)
+            if recheck.returncode == 0:
+                return
+            attempts.append(recheck)
+    tail = "\n".join(
+        (r.stdout + r.stderr).strip()[-500:] for r in attempts if (r.stdout + r.stderr).strip())
+    raise RuntimeError(
+        "pip is missing or broken in the app Python runtime and ensurepip "
+        "could not restore it, so dependencies cannot be installed. Model "
+        "listing and other read-only pages keep working. Restart the app to "
+        "retry the runtime bootstrap; if it keeps failing, delete the "
+        f"python-runtime folder in the data folder and restart.\n{tail}")
+
+
+# --- Safe PyTorch flavour swaps -------------------------------------------
+# pip cannot uninstall the torch build this long-running backend has already
+# imported: on Windows its DLLs are locked, so a CPU -> CUDA install used to
+# die mid-uninstall ("Moving to ... from pip-uninstall-...") and could leave
+# a half-removed torch. A flavour swap therefore never touches the live
+# site-packages: the new build is staged with pip --target, a marker is
+# written, and the Rust shell swaps it in on the next start, before the
+# backend (and its torch import) exists, with rollback if the swap fails.
+TORCH_DEPENDENCIES = {"pytorch-core": "cpu", "cuda-pytorch-wheel": "cu"}
+
+
+def _distribution_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _torch_flavour(version):
+    if not version:
+        return None
+    if "+cu" in version:
+        return "cu"
+    if "+cpu" in version:
+        return "cpu"
+    return "other"
+
+
+def _torch_disk_state():
+    torch_version = _distribution_version("torch")
+    audio_version = _distribution_version("torchaudio")
+    return {
+        "torch": torch_version,
+        "torchaudio": audio_version,
+        "flavour": _torch_flavour(torch_version),
+        "audioFlavour": _torch_flavour(audio_version),
+        "loaded": "torch" in sys.modules,
+    }
+
+
+def _pending_torch_swap():
+    marker = DATA_DIR / "pending-torch-swap.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("dependencyId") not in TORCH_DEPENDENCIES:
+        return None
+    staging = Path(str(data.get("staging", "")))
+    if not (staging / "site-packages" / "torch" / "__init__.py").is_file():
+        return None
+    return data
+
+
+def _pip_error_summary(log_path, dependency_id, returncode):
+    """Readable cause from a pip log, not hundreds of rollback lines."""
+    try:
+        text = log_path.read_bytes()[-60000:].decode("utf-8", "replace")
+    except OSError:
+        text = ""
+    markers = ("ERROR:", "PermissionError", "WinError", "OSError",
+               "Could not install", "No matching distribution",
+               "timed out", "Connection", "No space left",
+               "externally-managed", "Access is denied")
+    picked = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("Moving to ", "Successfully uninstalled")):
+            continue
+        if any(marker in line for marker in markers) and line not in picked:
+            picked.append(line[:300])
+    if not picked:
+        picked = [line.strip()[:300] for line in text.splitlines()
+                  if line.strip() and not line.strip().startswith("Moving to ")][-3:]
+    cause = " | ".join(picked[-4:]) or "pip gave no error line; see the full log"
+    hint = ""
+    if any(word in cause for word in ("PermissionError", "WinError", "Access is denied")):
+        hint = (" Existing package files are in use; restart the app and retry "
+                "so the swap happens before PyTorch is loaded.")
+    elif any(word in cause for word in ("timed out", "Connection", "No matching")):
+        hint = (" The package index (pypi.org / download.pytorch.org) may be "
+                "slow or filtered on this network; check the connection or "
+                "proxy/VPN and retry.")
+    return (f"pip install failed for {dependency_id} (exit code {returncode}). "
+            f"Cause: {cause}.{hint} Full log: {log_path}")
+
+
+def _run_pip(command, dependency_id, event, log_path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        _set_download_progress(dependency_id, file=f"pip install {dependency_id}",
+                               percent=None, detail="pip running; see log tail")
+        try:
+            while process.poll() is None:
+                _check_cancel(event)
+                tail = _log_tail(log_path, 2000).strip()
+                _set_download_progress(
+                    dependency_id,
+                    detail=tail.splitlines()[-1] if tail else "pip running")
+                time.sleep(0.5)
+        except BaseException:
+            _kill_tree(process)
+            raise
+    return process.returncode
+
+
+def _stage_torch_swap(dependency_id, command, event):
+    """Install the other torch flavour beside the live one; swap on restart."""
+    staging = DATA_DIR / "pending-torch-swap"
+    site = staging / "site-packages"
+    shutil.rmtree(staging, ignore_errors=True)
+    site.mkdir(parents=True, exist_ok=True)
+    staged_command = [*command, "--ignore-installed", "--target", str(site)]
+    log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
+    returncode = _run_pip(staged_command, dependency_id, event, log_path)
+    if returncode != 0:
+        # One retry: a filtered/slow index is the common cause, and the
+        # live torch was never touched, so retrying cannot corrupt it.
+        returncode = _run_pip(staged_command, dependency_id, event, log_path)
+    flavour = TORCH_DEPENDENCIES[dependency_id]
+    staged_ok = (site / "torch" / "__init__.py").is_file() and any(
+        f"+{flavour}" in entry.name
+        for entry in site.glob("torch-*.dist-info"))
+    if returncode != 0 or not staged_ok:
+        shutil.rmtree(staging, ignore_errors=True)
+        if returncode != 0:
+            raise RuntimeError(_pip_error_summary(log_path, dependency_id, returncode))
+        raise RuntimeError(
+            f"Staged PyTorch for {dependency_id} did not verify on disk; "
+            "the existing PyTorch was left untouched, retry the install")
+    marker = {"dependencyId": dependency_id, "flavour": flavour,
+              "staging": str(staging)}
+    (DATA_DIR / "pending-torch-swap.json").write_text(
+        json.dumps(marker), encoding="utf-8")
+    label = "CUDA" if flavour == "cu" else "CPU"
+    return {"dependencyId": dependency_id, "verified": False,
+            "restartRequired": True,
+            "checks": {"activation": (
+                f"{label} PyTorch is downloaded and staged; restart the app "
+                "to activate it safely (the running PyTorch cannot be "
+                "replaced while its files are in use)")}}
+
+
+def _stage_torch_swap_result(dependency_id):
+    flavour = TORCH_DEPENDENCIES[dependency_id]
+    label = "CUDA" if flavour == "cu" else "CPU"
+    return {"dependencyId": dependency_id, "verified": False,
+            "restartRequired": True,
+            "checks": {"activation": (
+                f"{label} PyTorch is downloaded and staged; restart the app "
+                "to activate it safely (the running PyTorch cannot be "
+                "replaced while its files are in use)")}}
+
+
+def _pip_command(dependency_id, opts, specs, force=False):
+    command = [sys.executable, "-m", "pip", "install", "--no-input",
+               "--disable-pip-version-check", "--break-system-packages",
                "--timeout", "120", "--retries", "5"]
     if force:
         command.append("--force-reinstall")
@@ -1990,23 +4319,63 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
     if opts["localWheelPaths"]:
         command += opts["localWheelPaths"]
     else:
-        index_url = opts["indexUrl"] or MODULE_INDEX_URLS.get(dependency_id, CPU_TORCH_INDEX)
-        command += ["--extra-index-url", index_url, *MODULE_DEPENDENCIES[dependency_id]]
+        # Only the PyTorch builds need the PyTorch wheel index. Adding it
+        # to every pack made unrelated installs (SciPy, Faiss, ...) stall
+        # or fail whenever download.pytorch.org was slow or filtered,
+        # even though those packages come from PyPI.
+        index_url = opts["indexUrl"] or MODULE_INDEX_URLS.get(dependency_id)
+        if dependency_id == "pytorch-core" and not opts["indexUrl"]:
+            index_url = CPU_TORCH_INDEX
+        if index_url:
+            command += ["--extra-index-url", index_url]
+        command += specs
+    return command
+
+
+def _install_python_packages(dependency_id, event, force=False, options=None):
+    if dependency_id == "directml-runtime" and os.name != "nt":
+        raise HTTPException(501, "DirectML runtime is Windows-only")
+    opts = _module_install_options(options)
+    _ensure_pip()
+    specs = list(MODULE_DEPENDENCIES[dependency_id])
+    if dependency_id in TORCH_DEPENDENCIES:
+        target = TORCH_DEPENDENCIES[dependency_id]
+        state = _torch_disk_state()
+        pending = _pending_torch_swap()
+        if pending and pending["dependencyId"] == dependency_id and not force:
+            # Already downloaded and staged; do not download it again.
+            return _stage_torch_swap_result(dependency_id)
+        torch_ok = bool(state["torch"]) and _spec_satisfied(state["torch"], "==2.4.1")
+        audio_ok = bool(state["torchaudio"]) and _spec_satisfied(
+            state["torchaudio"], "==2.4.1")
+        # pytorch-core is satisfied by either flavour: installing it must
+        # never downgrade a working CUDA build back to CPU.
+        flavour_ok = torch_ok and audio_ok and (
+            dependency_id == "pytorch-core"
+            or (state["flavour"] == target and state["audioFlavour"] == target))
+        if flavour_ok and not force:
+            try:
+                return verify_dependency(dependency_id, load=False)
+            except Exception:
+                # Only the non-torch extras are missing; install just those
+                # in place instead of reinstalling (and uninstalling) torch.
+                specs = [spec for spec in specs
+                         if not spec.startswith(("torch==", "torchaudio=="))]
+                if not specs:
+                    raise
+        elif state["torch"] or state["loaded"]:
+            # A flavour swap (or repair) over an existing/loaded torch:
+            # stage it and let the shell swap on restart. The live build
+            # stays intact if staging fails or is cancelled.
+            command = _pip_command(dependency_id, opts, specs, force=False)
+            return _stage_torch_swap(dependency_id, command, event)
+    command = _pip_command(dependency_id, opts, specs, force=force)
     log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
-        try:
-            while process.poll() is None:
-                _check_cancel(event)
-                time.sleep(0.5)
-        except BaseException:
-            process.kill()
-            process.wait()
-            raise
-    if process.returncode != 0:
-        tail = log_path.read_bytes()[-800:].decode("utf-8", "replace")
-        raise RuntimeError(f"pip install failed for {dependency_id} (exit code {process.returncode}):\n{tail}")
+    returncode = _run_pip(command, dependency_id, event, log_path)
+    if returncode != 0 and dependency_id in TORCH_DEPENDENCIES:
+        returncode = _run_pip(command, dependency_id, event, log_path)
+    if returncode != 0:
+        raise RuntimeError(_pip_error_summary(log_path, dependency_id, returncode))
     # Newly installed packages live in site-packages; drop import caches so
     # verification (and later inference) sees them in this long-running server.
     importlib.invalidate_caches()
@@ -2016,16 +4385,29 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
 def download_dependency(dependency_id, force=False, options=None):
     ensure_dirs()
     with DOWNLOADS_LOCK:
-        if dependency_id in DOWNLOADS:
-            raise HTTPException(409, f"Dependency operation already running: {dependency_id}")
+        if DOWNLOADS:
+            # One mutating operation at a time: parallel pip installs into
+            # the same runtime corrupt each other's packages, and parallel
+            # model downloads saturate a slow connection into timeouts.
+            active = next(iter(DOWNLOADS))
+            raise HTTPException(
+                409,
+                f"{active} is already downloading/installing; dependency "
+                "operations run one at a time, wait for it to finish or "
+                "cancel it first.",
+            )
         event = threading.Event()
         DOWNLOADS[dependency_id] = event
+    LOGGER.info("Dependency operation started: %s (force=%s)", dependency_id, force)
     try:
         if dependency_id in MODULE_DEPENDENCIES:
             verification = _install_python_packages(dependency_id, event, force, options)
+            LAST_DEPENDENCY_ERRORS.pop(dependency_id, None)
+            LOGGER.info("Dependency operation succeeded: %s", dependency_id)
             return {
                 "dependencyId": dependency_id, "verification": verification,
-                "restartRequired": False, "cancelled": False,
+                "restartRequired": bool(verification.get("restartRequired")),
+                "cancelled": False,
             }
         if dependency_id == "ffmpeg-ffprobe":
             downloaded, skipped = _download_ffmpeg(event, force)
@@ -2033,24 +4415,122 @@ def download_dependency(dependency_id, force=False, options=None):
             downloaded, skipped = _download_pymss(_pymss_entries(PYMSS_MODEL_DOWNLOADS), event, force)
         else:
             downloaded, skipped = _download_files(_dependency_files(dependency_id), event, force)
-            if dependency_id == "pretrained-v2-f0":
+            if dependency_id == ASTRAF0_DEPENDENCY_ID and str(astraf0_path()) in downloaded:
+                # Size was already pinned by the stream; the git blob
+                # SHA-1 proves the bytes are the official checkpoint,
+                # not a same-size substitute. A file the user placed
+                # themselves (skipped) is never touched.
+                if _git_blob_sha1(astraf0_path()) != ASTRAF0_BLOB_SHA1:
+                    astraf0_path().unlink(missing_ok=True)
+                    raise RuntimeError(
+                        "astraf0.pt failed SHA-1 verification against the official "
+                        "KdaiP/AstraF0 checkpoint; the corrupt file was removed, retry the download"
+                    )
+            if dependency_id in {"pretrained-v2-f0", "pretrained-all"}:
                 _install_mute_bundle(event)
+        # A download is only a success when the result verifies on disk;
+        # never report installed for files that are missing or truncated.
+        try:
+            verification = verify_dependency(dependency_id, load=False)
+        except Exception as error:
+            raise RuntimeError(
+                f"{dependency_id} download finished but verification failed: {error}"
+            ) from error
+        LAST_DEPENDENCY_ERRORS.pop(dependency_id, None)
+        LOGGER.info(
+            "Dependency operation succeeded: %s (downloaded %d, already present %d)",
+            dependency_id, len(downloaded), len(skipped),
+        )
         return {
             "dependencyId": dependency_id, "downloaded": downloaded, "skipped": skipped,
+            "verification": verification,
             "restartRequired": False, "cancelled": False,
         }
     except urllib.error.URLError as error:
+        LOGGER.error("Dependency operation failed: %s: %s", dependency_id, error)
+        LAST_DEPENDENCY_ERRORS[dependency_id] = f"Dependency download failed: {error}"
         raise RuntimeError(f"Dependency download failed: {error}") from error
+    except Exception as error:
+        LOGGER.error(
+            "Dependency operation failed: %s: %s: %s",
+            dependency_id, type(error).__name__, error,
+        )
+        if not isinstance(error, HTTPException):  # cancellation is not a failure cause
+            LAST_DEPENDENCY_ERRORS[dependency_id] = f"{type(error).__name__}: {error}"
+        raise
     finally:
         with DOWNLOADS_LOCK:
             DOWNLOADS.pop(dependency_id, None)
+            DOWNLOAD_PROGRESS.pop(dependency_id, None)
+
+
+def _git_blob_sha1(path):
+    digest = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _require_files(paths):
-    missing = [str(path) for path in paths if not path.is_file() or path.stat().st_size == 0]
+    missing = [str(path) for path in paths if not _file_looks_complete(path)]
     if missing:
-        raise RuntimeError(f"Missing or empty files: {missing}")
+        raise RuntimeError(f"Missing or incomplete files: {missing}")
     return [str(path) for path in paths]
+
+
+# Module -> (distribution, version spec) actually required on disk. The
+# status check used to accept any importable name at any version, so an
+# old or half-installed pack showed green and failed later at runtime.
+MODULE_CHECKS = {
+    "pytorch-core": [("torch", "torch", "==2.4.1"), ("torchaudio", "torchaudio", "==2.4.1"),
+                     ("numpy", "numpy", ">=1.26.4,<2"),
+                     ("numba", "numba", ">=0.60,<1"),
+                     ("threadpoolctl", "threadpoolctl", ">=3.5,<4")],
+    "fairseq-core": [("transformers", "transformers", ">=4.49.0,<4.50")],
+    "faiss-index": [("faiss", "faiss-cpu", ">=1.13.0,<2")],
+    "training-toolkit": [("tensorboard", "tensorboard", ">=2.19.0"),
+                         ("scipy", "scipy", ">=1.13.1,<2"),
+                         ("sklearn", "scikit-learn", ">=1.6.0,<2"),
+                         ("matplotlib", "matplotlib", ">=3.8.2,<4")],
+    "cuda-pytorch-wheel": [("torch", "torch", "==2.4.1")],
+    "directml-runtime": [("torch_directml", "torch-directml", "==0.2.5.dev240914")],
+    "librosa-soundfile": [("librosa", "librosa", ">=0.10.2,<0.11"),
+                          ("soundfile", "soundfile", ">=0.13.0,<1"),
+                          ("av", "av", ">=15.1.0,<16"),
+                          ("ffmpeg", "ffmpeg-python", ">=0.2.0,<1"),
+                          ("yaml", "PyYAML", ">=6.0"),
+                          ("tqdm", "tqdm", ">=4.67.0,<5")],
+    "sounddevice-portaudio": [("sounddevice", "sounddevice", ">=0.5.0,<1")],
+    "onnx-export": [("onnx", "onnx", ">=1.16,<2")],
+}
+
+
+def _version_key(version):
+    parts = []
+    for piece in re.split(r"[.+!_-]", str(version)):
+        parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+    return parts
+
+
+def _spec_satisfied(version, spec):
+    # Local version labels (+cpu/+cu124) are build flavour, not ordering.
+    base = str(version).split("+")[0]
+    for clause in spec.split(","):
+        clause = clause.strip()
+        for operator in ("==", ">=", "<=", ">", "<"):
+            if clause.startswith(operator):
+                wanted = clause[len(operator):]
+                left, right = _version_key(base), _version_key(wanted)
+                length = max(len(left), len(right))
+                left += [(0, 0, "")] * (length - len(left))
+                right += [(0, 0, "")] * (length - len(right))
+                ok = {"==": left == right, ">=": left >= right, "<=": left <= right,
+                      ">": left > right, "<": left < right}[operator]
+                if not ok:
+                    return False
+                break
+    return True
 
 
 def verify_dependency(dependency_id, load=True):
@@ -2059,16 +4539,45 @@ def verify_dependency(dependency_id, load=True):
         raise HTTPException(404, f"Unknown dependency: {dependency_id}")
     checks = {}
     if dependency_id == "hubert-base":
-        root = ENGINE_DIR / "assets/hubert_base"
-        checks["files"] = _require_files([root / name for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")])
-        for name in ("config.json", "preprocessor_config.json"):
-            json.loads((root / name).read_text(encoding="utf-8"))
-    elif dependency_id == "rmvpe-weights":
-        checks["files"] = _require_files([rmvpe_path()])
-    elif dependency_id == "pretrained-v2-f0":
+        # Same destination list the downloader writes to: download and
+        # verification can never point at different folders.
+        destinations = [dest for _url, dest in _dependency_files("hubert-base")]
+        checks["files"] = _require_files(destinations)
+        for path in destinations:
+            if path.suffix == ".json":
+                json.loads(path.read_text(encoding="utf-8"))
+    elif dependency_id == ASTRAF0_DEPENDENCY_ID:
+        path = astraf0_path()
+        checks["astraf0"] = f"AstraF0 0.1.0 checkpoint ({ASTRAF0_SIZE} bytes)"
+        checks["files"] = _require_files([path])
+        if path.stat().st_size != ASTRAF0_SIZE:
+            raise RuntimeError(
+                f"astraf0.pt is {path.stat().st_size} bytes, expected {ASTRAF0_SIZE} "
+                "(official AstraF0 0.1.0 checkpoint); repair this dependency to download it again"
+            )
+    elif dependency_id in {"pretrained-v2-f0", "pretrained-all"}:
+        # The mute bundle is part of this dependency: without it training
+        # stops later even though all six checkpoints are present.
+        inventory = pretrained_inventory()
+        v2_f0 = [v for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"]]
+        wanted = inventory["variants"] if dependency_id == "pretrained-all" else v2_f0
+        checks["pretrainedVariants"] = (
+            f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+            f"(v2 F0: {sum(1 for v in v2_f0 if v['present'])} / 6); {inventory['downloadable']}"
+        )
+        missing = [f"{v['version']}/{v['fileName']}" for v in wanted if not v["present"]]
+        if missing:
+            raise RuntimeError(
+                f"Missing pretrained files: {missing}; download this dependency or place "
+                "them by hand in assets/pretrained or assets/pretrained_v2/"
+            )
+        mute = ENGINE_DIR / "logs/mute"
         checks["files"] = _require_files([
-            ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
-            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
+            *[Path(v["filePath"]) for v in wanted],
+            mute / "0_gt_wavs/mute40k.wav",
+            mute / "3_feature768/mute.npy",
+            mute / "2a_f0/mute.wav.npy",
+            mute / "2b-f0nsf/mute.wav.npy",
         ])
     elif dependency_id == "ffmpeg-ffprobe":
         for binary in ("ffmpeg", "ffprobe"):
@@ -2080,26 +4589,41 @@ def verify_dependency(dependency_id, load=True):
         checks["executable"] = sys.executable
         checks["version"] = platform.python_version()
     elif dependency_id == "uvr5-weights-pack":
-        checks["files"] = _require_files([pymss_root() / name for name in PYMSS_REQUIRED_FILES])
+        checks["files"] = _require_files(
+            [dest for _url, dest, _size in _pymss_entries(PYMSS_MODEL_DOWNLOADS)])
     else:
-        modules = {
-            "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],
-            "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
-            "training-toolkit": ["tensorboard", "scipy", "sklearn", "matplotlib"], "cuda-pytorch-wheel": ["torch"],
-            "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
-            "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av", "ffmpeg", "yaml", "tqdm"],
-            "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
-        }[dependency_id]
-        for name in modules:
-            if not load:
-                if importlib.util.find_spec(name) is None:
-                    raise ImportError(f"No module named '{name}'")
-                distribution = {"torch": "torch", "torchaudio": "torchaudio"}.get(name)
-                checks[name] = importlib.metadata.version(distribution) if distribution else "installed"
-                continue
-            module = importlib.import_module(name)
-            checks[name] = str(getattr(module, "__version__", "import OK"))
+        for name, distribution, spec in MODULE_CHECKS[dependency_id]:
+            if not load and importlib.util.find_spec(name) is None:
+                raise ImportError(f"No module named '{name}'")
+            try:
+                version = importlib.metadata.version(distribution)
+            except importlib.metadata.PackageNotFoundError:
+                raise ImportError(
+                    f"Package '{distribution}' is not installed (module '{name}' is a leftover)"
+                ) from None
+            if not _spec_satisfied(version, spec):
+                raise RuntimeError(
+                    f"{distribution} {version} is installed but {spec} is required; "
+                    "repair this dependency to reinstall it"
+                )
+            if load:
+                module = importlib.import_module(name)
+                checks[name] = str(getattr(module, "__version__", version))
+            else:
+                checks[name] = version
+        if dependency_id in TORCH_DEPENDENCIES:
+            pending = _pending_torch_swap()
+            if pending and pending["dependencyId"] == dependency_id:
+                label = "CUDA" if pending["flavour"] == "cu" else "CPU"
+                raise RuntimeError(
+                    f"{label} PyTorch is downloaded and staged; restart the "
+                    "app to activate it safely")
         if dependency_id == "cuda-pytorch-wheel":
+            audio_dist = _distribution_version("torchaudio") or ""
+            if "+cu" not in audio_dist:
+                raise RuntimeError(
+                    f"Installed torchaudio distribution is {audio_dist or 'missing'}; "
+                    "no CUDA build on disk")
             # Disk truth, not the live module: the probe imports torch into this
             # long-running server, so sys.modules can still hold the previous
             # CPU build after pip replaced it on disk.
@@ -2113,14 +4637,6 @@ def verify_dependency(dependency_id, load=True):
                     "CUDA build installed, but this server still holds the previous PyTorch in memory; "
                     "restart the app to activate GPU acceleration"
                 )
-        if not load and dependency_id == "rocm-pytorch-wheel" and "+rocm" not in importlib.metadata.version("torch"):
-            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
-        if not load and dependency_id == "apple-mps-runtime" and platform.system() != "Darwin":
-            raise RuntimeError("PyTorch MPS is not available")
-        if load and dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
-            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
-        if load and dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():
-            raise RuntimeError("PyTorch MPS is not available")
     return {"dependencyId": dependency_id, "verified": True, "checks": checks, "restartRequired": False}
 
 
@@ -2193,6 +4709,122 @@ def dependency_action(action, dependency_id, body):
     return envelope(f"dependency.{action}:{dependency_id}", summary, result)
 
 
+# Everything the main path needs, in dependency order. GPU packs and the
+# optional separation/ONNX packs are opt-in flags, never forced.
+# pretrained-v2-f0 is what the main clone/train path needs; all 24 variants
+# stay an optional row instead of blocking install-all behind ~1.7 GB.
+INSTALL_ALL_REQUIRED = [
+    "pytorch-core", "fairseq-core", "hubert-base", ASTRAF0_DEPENDENCY_ID,
+    "faiss-index", "pretrained-v2-f0", "training-toolkit", "ffmpeg-ffprobe",
+    "librosa-soundfile", "sounddevice-portaudio",
+]
+# The default separation model is part of the main path; the full
+# five-model PyMSS pack remains optional.
+INSTALL_ALL_DEFAULT_PYMSS_MODEL = "vocals-bs-roformer-368"
+
+
+def _install_all_worker(include_optional, include_gpu):
+    # (kind, id, required) — a failure never stops the remaining steps:
+    # one filtered host used to leave every later row unattempted while
+    # the UI showed a bare "missing files" line for each of them.
+    plan = []
+    if include_gpu:
+        # CUDA first: installing the CPU core first and swapping flavours
+        # afterwards downloads torch twice and replaces files the backend
+        # has already loaded. If CUDA fails, the CPU core below is the
+        # fallback; if it succeeds, pytorch-core only adds its extras.
+        plan.append(("dependency", "cuda-pytorch-wheel", False))
+    plan += [("dependency", dependency_id, True) for dependency_id in INSTALL_ALL_REQUIRED]
+    plan.append(("pymss-model", INSTALL_ALL_DEFAULT_PYMSS_MODEL, True))
+    if include_optional:
+        plan += [("dependency", "uvr5-weights-pack", False),
+                 ("dependency", "pretrained-all", False),
+                 ("dependency", "onnx-export", False)]
+    with DOWNLOADS_LOCK:
+        INSTALL_ALL_STATE.update({"state": "running", "current": "",
+                                  "completed": [], "failed": [],
+                                  "optionalFailed": [],
+                                  "total": len(plan), "detail": ""})
+    for kind, item_id, required in plan:
+        with DOWNLOADS_LOCK:
+            if INSTALL_ALL_STATE["state"] == "cancelling":
+                break
+            INSTALL_ALL_STATE["current"] = item_id
+        try:
+            if kind == "pymss-model":
+                missing = [dest.name for _url, dest, _size in _pymss_entries([item_id])
+                           if not _file_looks_complete(dest)]
+                if missing:
+                    download_pymss_weights([item_id])
+                    detail = "installed"
+                else:
+                    detail = "already installed"
+            else:
+                try:
+                    verify_dependency(item_id, load=False)
+                    detail = "already installed"
+                except Exception:
+                    result = download_dependency(item_id)
+                    detail = ("staged; restart the app to activate"
+                              if result.get("restartRequired") else "installed")
+            with DOWNLOADS_LOCK:
+                INSTALL_ALL_STATE["completed"].append(
+                    {"dependencyId": item_id, "detail": detail})
+        except Exception as error:
+            LOGGER.error("Install-all failed at %s: %s", item_id, error)
+            entry = {"dependencyId": item_id,
+                     "error": f"{type(error).__name__}: {error}"[:2000]}
+            with DOWNLOADS_LOCK:
+                INSTALL_ALL_STATE["failed" if required else "optionalFailed"].append(entry)
+            # keep going: later steps may still succeed
+    with DOWNLOADS_LOCK:
+        cancelled = INSTALL_ALL_STATE["state"] == "cancelling"
+        INSTALL_ALL_STATE.update({
+            "state": "cancelled" if cancelled else
+                     "failed" if INSTALL_ALL_STATE["failed"] else "succeeded",
+            "current": "",
+            "detail": "cancelled by user" if cancelled else "",
+        })
+
+
+@app.post("/api/dependencies/install-all")
+def dependency_install_all(body: dict):
+    global INSTALL_ALL_THREAD
+    params = parse_body({"includeOptional": bool, "includeGpu": bool}, body)
+    with DOWNLOADS_LOCK:
+        if INSTALL_ALL_STATE["state"] in {"running", "cancelling"} or DOWNLOADS:
+            raise HTTPException(409, "A dependency operation is already running; "
+                                     "wait for it or cancel it first")
+    INSTALL_ALL_THREAD = threading.Thread(
+        target=_install_all_worker,
+        args=(params["includeOptional"], params["includeGpu"]),
+        daemon=True, name="rvc-install-all")
+    INSTALL_ALL_THREAD.start()
+    return envelope("dependencies.install_all",
+                    "Installing all required dependencies in order; progress "
+                    "arrives via /api/dependencies/progress",
+                    download_progress_snapshot())
+
+
+@app.post("/api/dependencies/install-all/cancel")
+def dependency_install_all_cancel(body: dict):
+    parse_body({}, body)
+    with DOWNLOADS_LOCK:
+        if INSTALL_ALL_STATE["state"] == "running":
+            INSTALL_ALL_STATE["state"] = "cancelling"
+        for event in DOWNLOADS.values():
+            event.set()
+    return envelope("dependencies.install_all.cancel",
+                    "Install-all cancellation requested; completed dependencies stay installed",
+                    download_progress_snapshot())
+
+
+@app.get("/api/dependencies/progress")
+def dependency_progress():
+    return envelope("dependencies.progress", "Live dependency operation progress",
+                    download_progress_snapshot())
+
+
 @app.get("/api/dependencies/status")
 def dependency_status():
     """Real per-dependency state from the local backend, never catalog guesses."""
@@ -2204,8 +4836,9 @@ def dependency_status():
             statuses[dependency_id] = {"verified": False, "active": True, "detectedVersion": "In progress", "detail": ""}
             continue
         try:
-            # ROCm/MPS are properties of the loaded torch build, not of files on disk.
-            result = verify_dependency(dependency_id, load=os.name != "nt" and dependency_id in {"rocm-pytorch-wheel", "apple-mps-runtime"})
+            # Presence check only: files on disk or package metadata.
+            # No checksum and no import test is performed here.
+            result = verify_dependency(dependency_id, load=False)
             values = [str(value) for value in result["checks"].values() if isinstance(value, str)]
             statuses[dependency_id] = {
                 "verified": True,
@@ -2213,10 +4846,14 @@ def dependency_status():
                 "detail": "",
             }
         except Exception as error:
+            pending = _pending_torch_swap()
+            staged = bool(pending and pending["dependencyId"] == dependency_id)
             statuses[dependency_id] = {
                 "verified": False,
-                "detectedVersion": "Not installed",
+                "detectedVersion": "Restart to activate" if staged else "Not installed",
                 "detail": f"{type(error).__name__}: {error}"[:300],
+                "lastError": LAST_DEPENDENCY_ERRORS.get(dependency_id, ""),
+                "pendingRestart": staged,
             }
     return envelope("dependencies.status", "Local dependency status", statuses)
 
@@ -2246,6 +4883,714 @@ def dependency_cancel(dependency_id: str, body: dict):
     return dependency_action("cancel", dependency_id, body)
 
 
+# --- Recording studio -------------------------------------------------------
+# Takes recorded in the app live under DATA_DIR/recordings/<category>/ with a
+# small index.json for tags/selection, so a training dataset can be built
+# from the best takes without hunting through folders by hand.
+
+RECORDING_EXTENSIONS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
+
+# Two independent voice-clone projects: singing and speaking datasets are
+# never mixed. Each has ready-made categories, a small pilot checklist to
+# validate the recording chain first, and a full target of 30-45 useful
+# minutes. Progress is always computed from the real files on disk.
+VOICE_PROJECTS = {
+    "singing": {
+        "expName": "PeDitX-Singing",
+        "titleEn": "PeDitX Singing",
+        "titleFa": "PeDitX خوانندگی",
+        "categories": [
+            ("natural", "Natural Singing", "خوانندگی طبیعی"),
+            ("low-register", "Low Register", "محدوده‌ی بم"),
+            ("mid-register", "Mid Register", "محدوده‌ی میانی"),
+            ("high-register", "High Register", "محدوده‌ی بالا و اوج"),
+            ("sustained-notes", "Sustained Notes", "نت‌های کشیده"),
+            ("vibrato", "Vibrato", "ویبره"),
+            ("melisma-runs", "Melisma & Runs", "تحریر و ران"),
+            ("falsetto", "Falsetto", "فالستو"),
+            ("chest-voice", "Chest Voice", "صدای سینه‌ای"),
+            ("head-voice", "Head Voice", "صدای سر"),
+            ("belt", "Belt", "بلت و اجرای قدرتمند"),
+            ("soft-singing", "Soft Singing", "خوانندگی آرام"),
+            ("breathiness", "Breathiness", "اجرای نفس‌دار"),
+            ("vocal-fry", "Vocal Fry", "وکال فرای"),
+            ("rap", "Rap", "رپ و اجرای ریتمیک"),
+            ("emotional", "Emotional Singing", "خوانندگی احساسی"),
+            ("rock-metal", "Rock / Metal", "راک و متال"),
+        ],
+        "pilot": [
+            ("natural", "Natural singing", "خوانندگی طبیعی", ["natural"], 30),
+            ("low", "Low register", "محدوده‌ی بم", ["low-register"], 20),
+            ("mid", "Mid register", "محدوده‌ی میانی", ["mid-register"], 20),
+            ("high", "High register", "محدوده‌ی بالا", ["high-register"], 20),
+            ("techniques", "Techniques (runs, vibrato, falsetto, emotional)",
+             "تکنیک‌ها (تحریر، ویبره، فالستو، احساسی)",
+             ["melisma-runs", "vibrato", "falsetto", "emotional"], 60),
+        ],
+    },
+    "speaking": {
+        "expName": "PeDitX-Speaking",
+        "titleEn": "PeDitX Speaking",
+        "titleFa": "PeDitX گفتار و دوبله",
+        "categories": [
+            ("natural-speech", "Natural Speech", "صحبت روزمره"),
+            ("narration", "Narration", "نریشن"),
+            ("documentary", "Documentary", "گویندگی مستند"),
+            ("storytelling", "Storytelling", "داستان‌گویی"),
+            ("commercial", "Commercial", "تبلیغاتی و پرانرژی"),
+            ("neutral-dubbing", "Neutral Dubbing", "دوبله‌ی خنثی"),
+            ("emotional-dubbing", "Emotional Dubbing", "دوبله‌ی احساسی"),
+            ("angry", "Angry", "عصبانیت"),
+            ("sad", "Sad", "غمگین"),
+            ("happy", "Happy", "خوشحال"),
+            ("whispering", "Whispering", "نجوا"),
+            ("shouting", "Shouting", "فریاد"),
+            ("deep-voice", "Deep Voice", "صدای بم"),
+            ("soft-voice", "Soft Voice", "صدای آرام"),
+            ("character-voices", "Character Voices", "شخصیت‌پردازی صوتی"),
+            ("laughing", "Laughing", "خنده‌ی طبیعی"),
+            ("crying", "Crying", "گریه و بغض"),
+            ("breathing", "Breathing", "تنفس طبیعی"),
+        ],
+        "pilot": [
+            ("natural", "Natural speech", "صحبت طبیعی", ["natural-speech"], 45),
+            ("narration", "Narration", "نریشن", ["narration"], 30),
+            ("character-emotion", "Character & emotion (angry, sad, whisper, energetic)",
+             "شخصیت و احساس (عصبانیت، غم، نجوا، پرانرژی)",
+             ["angry", "sad", "whispering", "commercial"], 60),
+        ],
+    },
+}
+VOICE_FULL_TARGET_MIN_SECONDS = 30 * 60
+VOICE_FULL_TARGET_MAX_SECONDS = 45 * 60
+
+
+def valid_voice_project(value):
+    project = str(value or "").strip().lower()
+    if project and project not in VOICE_PROJECTS:
+        raise HTTPException(
+            400, "Unknown voice project; use 'singing', 'speaking' or empty "
+                 "for an unassigned recording")
+    return project
+
+
+def _recording_project_of(path, meta):
+    project = str(meta.get("project") or "").strip().lower()
+    if project in VOICE_PROJECTS:
+        return project
+    try:
+        parts = path.relative_to(recordings_root()).parts
+    except ValueError:
+        return ""
+    if len(parts) >= 3 and parts[0] in VOICE_PROJECTS:
+        return parts[0]
+    return ""
+
+
+_duration_cache = {}
+
+
+def _recording_duration_seconds(path):
+    """Real duration of a take, or None when it cannot be measured.
+
+    WAV is read with the standard library; other formats go through the
+    app's ffprobe when present. Nothing is guessed from file size.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _duration_cache:
+        return _duration_cache[key]
+    duration = None
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as handle:
+                rate = handle.getframerate()
+                if rate:
+                    duration = handle.getnframes() / rate
+        except (wave.Error, EOFError, OSError):
+            duration = None
+    if duration is None:
+        ffmpeg = _ffmpeg_executable()
+        ffprobe = None
+        if ffmpeg:
+            candidate = Path(ffmpeg).with_name(
+                "ffprobe.exe" if os.name == "nt" else "ffprobe")
+            ffprobe = str(candidate) if candidate.is_file() else shutil.which("ffprobe")
+        if ffprobe:
+            try:
+                result = subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "csv=p=0", str(path)],
+                    capture_output=True, text=True, timeout=15, check=False)
+                duration = float((result.stdout or "").strip())
+            except (OSError, ValueError, subprocess.SubprocessError):
+                duration = None
+    if duration is not None and duration < 0:
+        duration = None
+    _duration_cache[key] = duration
+    return duration
+
+
+def _voice_projects_summary(recordings):
+    summary = []
+    for project_id, spec in VOICE_PROJECTS.items():
+        mine = [item for item in recordings if item["project"] == project_id]
+        categories = []
+        for category_id, label_en, label_fa in spec["categories"]:
+            takes = [item for item in mine if item["category"] == category_id]
+            categories.append({
+                "id": category_id, "labelEn": label_en, "labelFa": label_fa,
+                "count": len(takes),
+                "seconds": round(sum(item["durationSeconds"] or 0 for item in takes), 1),
+                "selectedSeconds": round(sum(
+                    item["durationSeconds"] or 0 for item in takes if item["selected"]), 1),
+            })
+        by_category = {item["id"]: item["seconds"] for item in categories}
+        pilot = []
+        for pilot_id, label_en, label_fa, category_ids, target in spec["pilot"]:
+            seconds = round(sum(by_category.get(cid, 0) for cid in category_ids), 1)
+            pilot.append({
+                "id": pilot_id, "labelEn": label_en, "labelFa": label_fa,
+                "targetSeconds": target, "seconds": seconds,
+                "done": seconds >= target,
+            })
+        summary.append({
+            "id": project_id, "expName": spec["expName"],
+            "titleEn": spec["titleEn"], "titleFa": spec["titleFa"],
+            "count": len(mine),
+            "totalSeconds": round(sum(item["durationSeconds"] or 0 for item in mine), 1),
+            "selectedSeconds": round(sum(
+                item["durationSeconds"] or 0 for item in mine if item["selected"]), 1),
+            "fullTargetMinSeconds": VOICE_FULL_TARGET_MIN_SECONDS,
+            "fullTargetMaxSeconds": VOICE_FULL_TARGET_MAX_SECONDS,
+            "categories": categories, "pilot": pilot,
+        })
+    return summary
+
+
+def recordings_root():
+    configured = str(CONFIG.get("recordingsRoot") or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (DATA_DIR / "recordings").resolve()
+
+
+def _recordings_index():
+    path = recordings_root() / "index.json"
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if type(data) is dict:
+                return data
+        except (OSError, ValueError):
+            LOGGER.warning("Recordings index unreadable; starting a fresh one")
+    return {}
+
+
+def _save_recordings_index(index):
+    root = recordings_root()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _recording_path(value):
+    root = recordings_root()
+    path = Path(value).expanduser().resolve()
+    if path.suffix.lower() not in RECORDING_EXTENSIONS:
+        raise HTTPException(403, "Recording path is outside the recordings folder")
+    if root in path.parents:
+        return path
+    # A take registered in place (scanned from the user's own folder,
+    # never copied) is reachable only through its index entry.
+    meta = _recordings_index().get(str(path), {})
+    if meta.get("external"):
+        return path
+    raise HTTPException(403, "Recording path is outside the recordings folder")
+
+
+def valid_category(value):
+    """Recording category: Persian names are welcome here.
+
+    Categories are only folders under the recordings root, so unicode
+    letters are safe; path separators and traversal are not.
+    """
+    category = str(value or "").strip() or "default"
+    if (len(category) > 64 or category in {".", ".."}
+            or any(char in category for char in '/\\:*?"<>|\x00')):
+        raise HTTPException(
+            400, "Invalid category; use up to 64 characters without path separators")
+    return category
+
+
+def save_recording(body):
+    params = parse_body({"category": str, "tags": str, "format": str,
+                         "audioBase64": str, "project": str}, body)
+    project = valid_voice_project(params["project"])
+    category = valid_category(params["category"])
+    extension = "." + params["format"].strip().lower().lstrip(".")
+    if extension not in RECORDING_EXTENSIONS:
+        raise HTTPException(415, f"Unsupported recording format: {params['format']}")
+    try:
+        audio = base64.b64decode(params["audioBase64"], validate=True)
+    except Exception as error:
+        raise HTTPException(400, "audioBase64 is not valid base64") from error
+    if not audio or len(audio) > 100 * 1024 * 1024:
+        raise HTTPException(400, "Recording is empty or larger than 100 MB")
+    # Template projects keep their own tree (recordings/singing/<category>)
+    # so a singing take can never silently land in the speaking dataset.
+    folder = recordings_root() / project / category if project else recordings_root() / category
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = folder / f"take-{stamp}-{uuid.uuid4().hex[:6]}{extension}"
+    path.write_bytes(audio)
+    index = _recordings_index()
+    tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
+    index[str(path)] = {"category": category, "tags": tags, "selected": False,
+                        "project": project, "createdIso": utc_now()}
+    _save_recordings_index(index)
+    LOGGER.info("Recording saved: %s (%d bytes, project %s, category %s)",
+                path, len(audio), project or "-", category)
+    return {"path": str(path), "category": category, "tags": tags,
+            "project": project, "sizeBytes": len(audio),
+            "durationSeconds": _recording_duration_seconds(path)}
+
+
+def list_recordings():
+    index = _recordings_index()
+    recordings = []
+    root = recordings_root()
+    if root.is_dir():
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS:
+                meta = index.get(str(path), {})
+                recordings.append({
+                    "path": str(path), "fileName": path.name,
+                    "category": meta.get("category", path.parent.name),
+                    "project": _recording_project_of(path, meta),
+                    "tags": meta.get("tags", []),
+                    "selected": bool(meta.get("selected", False)),
+                    "createdIso": meta.get("createdIso", ""),
+                    "sizeLabel": _size_label(path.stat().st_size),
+                    "durationSeconds": _recording_duration_seconds(path),
+                    "external": False,
+                })
+    # Takes registered in place from the user's own folders: listed and
+    # usable for training, but the files stay exactly where they are.
+    known = {item["path"] for item in recordings}
+    for key, meta in sorted(index.items()):
+        if not meta.get("external") or key in known:
+            continue
+        path = Path(key)
+        if not path.is_file() or path.suffix.lower() not in RECORDING_EXTENSIONS:
+            continue
+        recordings.append({
+            "path": str(path), "fileName": path.name,
+            "category": meta.get("category", path.parent.name),
+            "project": _recording_project_of(path, meta),
+            "tags": meta.get("tags", []),
+            "selected": bool(meta.get("selected", False)),
+            "createdIso": meta.get("createdIso", ""),
+            "sizeLabel": _size_label(path.stat().st_size),
+            "durationSeconds": _recording_duration_seconds(path),
+            "external": True,
+        })
+    categories = sorted({item["category"] for item in recordings})
+    return {"recordings": recordings, "categories": categories,
+            "selectedCount": sum(1 for item in recordings if item["selected"]),
+            "projects": _voice_projects_summary(recordings),
+            "recordingsRoot": str(root)}
+
+
+def select_recording(body):
+    params = parse_body({"path": str, "selected": bool}, body)
+    path = _recording_path(params["path"])
+    if not path.is_file():
+        raise HTTPException(404, f"Recording not found: {params['path']}")
+    index = _recordings_index()
+    meta = index.setdefault(str(path), {"category": path.parent.name, "tags": []})
+    meta["selected"] = params["selected"]
+    _save_recordings_index(index)
+    return {"path": str(path), "selected": params["selected"]}
+
+
+def delete_recording(body):
+    params = parse_body({"path": str}, body)
+    path = _recording_path(params["path"])
+    index = _recordings_index()
+    meta = index.pop(str(path), {})
+    external = bool(meta.get("external"))
+    if not external:
+        path.unlink(missing_ok=True)
+    # An external take is only unregistered; the user's raw file is never
+    # deleted by the app.
+    _save_recordings_index(index)
+    LOGGER.info("Recording %s: %s", "unregistered" if external else "deleted", path)
+    return {"path": str(path), "deleted": not external, "unregistered": external}
+
+
+def update_recording(body):
+    """Edit a take's project/category (moves the file) and/or tags."""
+    params = parse_body({"path": str, "category": str, "tags": str,
+                         "project": str}, body)
+    path = _recording_path(params["path"])
+    if not path.is_file():
+        raise HTTPException(404, f"Recording not found: {params['path']}")
+    project = valid_voice_project(params["project"])
+    category = valid_category(params["category"])
+    tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
+    index = _recordings_index()
+    meta = index.pop(str(path), {})
+    folder = recordings_root() / project / category if project else recordings_root() / category
+    if meta.get("external"):
+        # Registered in place: only the label changes, the file never moves.
+        folder = path.parent
+    if folder != path.parent:
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / path.name
+        if target.exists():
+            target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
+        path.rename(target)
+        path = target
+    meta.update({"category": category, "tags": tags, "project": project})
+    meta.setdefault("selected", False)
+    index[str(path)] = meta
+    _save_recordings_index(index)
+    return {"path": str(path), "category": category, "tags": tags,
+            "project": project}
+
+
+def send_recordings_to_dataset(body):
+    """Copy takes into a training dataset folder.
+
+    Singing and speaking are separate models with separate datasets: a
+    dataset is built from one voice project only, and a selection spanning
+    both projects is refused instead of silently mixing them.
+    """
+    params = parse_body({"expName": str, "category": str, "project": str,
+                         "allProject": bool}, body)
+    project = valid_voice_project(params["project"])
+    # Validation order is fixed: first the singing/speaking mix check,
+    # then the experiment-name check, then the empty-selection check.
+    # When singing and speaking takes are mixed, that is the real problem
+    # the user must see, even if the experiment name is also invalid; and
+    # an invalid experiment name is reported before an empty selection.
+    listing = list_recordings()["recordings"]
+    if params["allProject"]:
+        if not project:
+            raise HTTPException(
+                400, "Choose the Singing or Speaking project first; a whole "
+                     "dataset is built from one project only")
+        # Categories are organisation and quality control only, never
+        # training labels: the approved (selected) takes from every
+        # category of this one model combine into its single dataset.
+        chosen = [item for item in listing
+                  if item["project"] == project and item["selected"]]
+    elif params["category"].strip():
+        chosen = [item for item in listing
+                  if item["category"] == params["category"].strip()
+                  and (not project or item["project"] == project)]
+    else:
+        chosen = [item for item in listing if item["selected"]
+                  and (not project or item["project"] == project)]
+    projects_present = {item["project"] for item in chosen if item["project"]}
+    if len(projects_present) > 1:
+        raise HTTPException(
+            400,
+            "Singing and speaking takes are selected together. They are two "
+            "separate models (PeDitX-Singing and PeDitX-Speaking) and must "
+            "never share one dataset; send each project separately.")
+    exp_raw = params["expName"].strip()
+    if not exp_raw and project:
+        exp_raw = VOICE_PROJECTS[project]["expName"]
+    try:
+        exp_name = valid_name(exp_raw, "expName")
+    except HTTPException:
+        raise HTTPException(
+            400,
+            "Experiment name must use ASCII letters, digits, dot, underscore "
+            "or dash (the training engine uses it in file paths and logs, "
+            "where Persian names break upstream tools). The recording "
+            "category itself may be Persian.") from None
+    if not chosen:
+        if params["allProject"]:
+            raise HTTPException(
+                400, "No approved takes in this project yet: tick the good "
+                     "takes across its categories first, then send them "
+                     "together to the single training dataset")
+        raise HTTPException(400, "No recordings chosen: select takes or give a category first")
+    dataset_dir = (DATA_DIR / "datasets" / exp_name).resolve()
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for item in chosen:
+        source = Path(item["path"])
+        # Browser takes are webm/opus; the training dataset is always wav,
+        # converted with the app's ffmpeg, never assumed readable upstream.
+        target = dataset_dir / f"{source.stem}.wav"
+        if source.suffix.lower() == ".wav":
+            if not (target.exists() and target.stat().st_size == source.stat().st_size):
+                shutil.copy2(source, target)
+        elif not target.exists():
+            _convert_audio_to_wav(source, target)
+        copied.append(str(target))
+    LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
+    return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied,
+            "format": "wav", "project": project,
+            "totalSeconds": round(sum(
+                item["durationSeconds"] or 0 for item in chosen), 1)}
+
+
+def change_recordings_root(body):
+    """Point samples/recordings at a user-chosen folder.
+
+    Existing takes move only when the user explicitly asks; otherwise they
+    stay in the old folder and the report says so plainly. External
+    registered takes are never moved either way.
+    """
+    params = parse_body({"path": str, "moveExisting": bool}, body)
+    raw = params["path"].strip()
+    if not raw:
+        raise HTTPException(400, "Choose a folder for samples and recordings first")
+    new_root = Path(raw).expanduser().resolve()
+    old_root = recordings_root()
+    if new_root == old_root:
+        return {"recordingsRoot": str(new_root), "moved": 0, "leftBehind": 0,
+                "unchanged": True}
+    if old_root in new_root.parents or new_root in old_root.parents:
+        raise HTTPException(
+            400, "The new recordings folder must not be inside the current "
+                 "one or contain it; choose a separate folder")
+    try:
+        new_root.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise HTTPException(
+            400, f"Cannot create the recordings folder {new_root}: {error}") from error
+    index = _recordings_index()
+    moved = 0
+    left_behind = 0
+    renamed = []
+    if old_root.is_dir():
+        takes = [path for path in sorted(old_root.rglob("*"))
+                 if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS]
+        if params["moveExisting"]:
+            new_index_path = new_root / "index.json"
+            merged = {}
+            if new_index_path.is_file():
+                try:
+                    data = json.loads(new_index_path.read_text(encoding="utf-8"))
+                    if type(data) is dict:
+                        merged = data
+                except (OSError, ValueError):
+                    merged = {}
+            for path in takes:
+                target = new_root / path.relative_to(old_root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target = target.with_name(
+                        f"{target.stem}-{uuid.uuid4().hex[:6]}{target.suffix}")
+                    renamed.append(str(target))
+                shutil.copy2(path, target)
+                meta = index.pop(str(path), {})
+                merged[str(target)] = meta
+                path.unlink()
+                moved += 1
+            # External registrations survive the move untouched.
+            for key, meta in index.items():
+                if meta.get("external"):
+                    merged.setdefault(key, meta)
+            (new_root / "index.json").write_text(
+                json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            left_behind = len(takes)
+    value = copy.deepcopy(CONFIG)
+    value["recordingsRoot"] = str(new_root)
+    save_config(value)
+    LOGGER.info("Recordings root %s -> %s (moved %d, left behind %d)",
+                old_root, new_root, moved, left_behind)
+    return {"recordingsRoot": str(new_root), "previousRoot": str(old_root),
+            "moved": moved, "leftBehind": left_behind, "renamed": renamed,
+            "unchanged": False}
+
+
+def _normalise_folder_name(value):
+    return re.sub(r"[^a-z0-9]+", "-", str(value).strip().lower()).strip("-")
+
+
+def _category_aliases(project):
+    aliases = {}
+    for category_id, label_en, _label_fa in VOICE_PROJECTS[project]["categories"]:
+        names = {category_id, _normalise_folder_name(label_en)}
+        for suffix in ("-voice", "-singing", "-speech", "-dubbing", "-notes"):
+            if category_id.endswith(suffix):
+                names.add(category_id[:-len(suffix)])
+        for name in names:
+            aliases.setdefault(name, category_id)
+    return aliases
+
+
+def _infer_project_category(path, base, fallback_project, fallback_category):
+    """Map a file's folders to a Singing/Speaking category when possible.
+
+    Understands trees like 01-Original-Recordings/Singing/Low-Register/…
+    and Speaking/Narration/…; otherwise falls back to the chosen project
+    and the parent folder name.
+    """
+    try:
+        parts = list(path.relative_to(base).parts[:-1])
+    except ValueError:
+        parts = list(path.parts[:-1])
+    normalised = [_normalise_folder_name(part) for part in parts]
+    for position, part in enumerate(normalised):
+        if part in VOICE_PROJECTS:
+            project = part
+            aliases = _category_aliases(project)
+            for later in normalised[position + 1:]:
+                if later in aliases:
+                    return project, aliases[later]
+            return project, fallback_category or (
+                parts[-1] if parts else "default")
+    project = fallback_project
+    if project:
+        aliases = _category_aliases(project)
+        for part in reversed(normalised):
+            if part in aliases:
+                return project, aliases[part]
+    category = fallback_category or (parts[-1] if parts else "default")
+    return project, category
+
+
+def import_recordings(body):
+    """Bring samples in from elsewhere: files or whole folders.
+
+    Copy mode copies into the recordings root (the raw original is never
+    moved or touched); register mode scans in place and only records the
+    path. Every file is reported as imported or skipped with a reason.
+    """
+    params = parse_body({"paths": list, "project": str, "category": str,
+                         "mode": str}, body)
+    fallback_project = valid_voice_project(params["project"])
+    fallback_category = params["category"].strip()
+    mode = params["mode"].strip().lower()
+    if mode not in {"copy", "register"}:
+        raise HTTPException(400, "Import mode must be 'copy' or 'register'")
+    if not params["paths"] or not all(type(item) is str for item in params["paths"]):
+        raise HTTPException(400, "Choose at least one audio file or folder to import")
+    candidates = []
+    skipped = []
+    for raw in params["paths"]:
+        source = Path(raw).expanduser()
+        if source.is_dir():
+            base = source.resolve()
+            for path in sorted(base.rglob("*")):
+                if path.is_file():
+                    candidates.append((path, base))
+        elif source.is_file():
+            candidates.append((source.resolve(), source.resolve().parent))
+        else:
+            skipped.append({"source": raw, "reason": "not found"})
+    if len(candidates) > 2000:
+        raise HTTPException(
+            400, f"That selection has {len(candidates)} files; import at most "
+                 "2000 at a time so the report stays readable")
+    index = _recordings_index()
+    imported = []
+    for path, base in candidates:
+        if path.suffix.lower() not in RECORDING_EXTENSIONS:
+            skipped.append({"source": str(path),
+                            "reason": f"unsupported format {path.suffix or '(none)'}"})
+            continue
+        if not path.stat().st_size:
+            skipped.append({"source": str(path), "reason": "empty file"})
+            continue
+        project, category = _infer_project_category(
+            path, base, fallback_project, fallback_category)
+        try:
+            category = valid_category(category)
+        except HTTPException:
+            skipped.append({"source": str(path),
+                            "reason": f"unusable category name {category!r}"})
+            continue
+        if mode == "register":
+            if str(path) in index:
+                skipped.append({"source": str(path), "reason": "already registered"})
+                continue
+            index[str(path)] = {"category": category, "tags": [],
+                                "selected": False, "project": project,
+                                "external": True, "createdIso": utc_now()}
+            imported.append({"source": str(path), "path": str(path),
+                             "project": project, "category": category,
+                             "mode": mode})
+            continue
+        folder = (recordings_root() / project / category if project
+                  else recordings_root() / category)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / path.name
+        if target.exists() and target.stat().st_size == path.stat().st_size:
+            skipped.append({"source": str(path),
+                            "reason": "already imported (same name and size)"})
+            continue
+        if target.exists():
+            target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
+        shutil.copy2(path, target)
+        index[str(target)] = {"category": category, "tags": [],
+                              "selected": False, "project": project,
+                              "createdIso": utc_now()}
+        imported.append({"source": str(path), "path": str(target),
+                         "project": project, "category": category,
+                         "mode": mode})
+    _save_recordings_index(index)
+    LOGGER.info("Recordings import (%s): %d imported, %d skipped",
+                mode, len(imported), len(skipped))
+    return {"imported": imported, "skipped": skipped, "mode": mode,
+            "recordingsRoot": str(recordings_root())}
+
+
+@app.get("/api/recordings")
+def recordings_list():
+    return envelope("recordings.list", "Recordings listed", list_recordings())
+
+
+@app.post("/api/recordings")
+def recordings_save(body: dict):
+    return envelope("recordings.save", "Recording saved", save_recording(body))
+
+
+@app.post("/api/recordings/select")
+def recordings_select(body: dict):
+    return envelope("recordings.select", "Recording selection updated", select_recording(body))
+
+
+@app.post("/api/recordings/delete")
+def recordings_delete(body: dict):
+    return envelope("recordings.delete", "Recording deleted", delete_recording(body))
+
+
+@app.post("/api/recordings/update")
+def recordings_update(body: dict):
+    return envelope("recordings.update", "Recording category/tags updated",
+                    update_recording(body))
+
+
+@app.post("/api/recordings/send-to-dataset")
+def recordings_send(body: dict):
+    return envelope("recordings.dataset", "Recordings copied to training dataset",
+                    send_recordings_to_dataset(body))
+
+
+@app.post("/api/recordings/root")
+def recordings_root_change(body: dict):
+    return envelope("recordings.root", "Recordings folder changed",
+                    change_recordings_root(body))
+
+
+@app.post("/api/recordings/import")
+def recordings_import(body: dict):
+    return envelope("recordings.import", "Recordings imported",
+                    import_recordings(body))
+
+
 @app.get("/api/config")
 def get_global_config():
     return envelope("config.load", "Global configuration loaded", copy.deepcopy(CONFIG))
@@ -2265,8 +5610,14 @@ def local_audio(path: str):
 def _worker_main(argv):
     if len(argv) == 3 and argv[1] == "--batch-worker":
         return batch_worker(argv[2])
+    if len(argv) == 3 and argv[1] == "--single-worker":
+        return single_worker(argv[2])
+    if len(argv) == 3 and argv[1] == "--one-click-worker":
+        return one_click_worker(argv[2])
     if len(argv) == 3 and argv[1] == "--flat-index-worker":
         return flat_index_worker(argv[2])
+    if len(argv) == 3 and argv[1] == "--mix-worker":
+        return mix_worker(argv[2])
     return None
 
 

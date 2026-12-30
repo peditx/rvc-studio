@@ -19,7 +19,9 @@ import os
 import sys
 import threading
 import time
+import struct
 import traceback
+import wave
 from pathlib import Path
 
 
@@ -65,6 +67,74 @@ def resolve_device(request):
     return device, is_half
 
 
+def wrap_speaker(net_g, speaker_id, torch_module):
+    """Route the engine's hardcoded speaker 0 to the selected speaker.
+
+    Upstream infer/rtrvc.py always builds sid=[0]; the synthesizer
+    itself accepts any speaker row, so the adapter wraps net_g.infer
+    and replaces the trailing speaker tensor. Returns True when the
+    wrap was installed (speaker 0 needs none).
+    """
+    if not speaker_id:
+        return False
+    original = net_g.infer
+
+    def infer_with_speaker(*args, **kwargs):
+        args = list(args)
+        if args:
+            args[-1] = torch_module.LongTensor([speaker_id]).to(args[-1].device)
+        return original(*args, **kwargs)
+
+    net_g.infer = infer_with_speaker
+    return True
+
+
+class WavRecorder:
+    """Stream converted output to a WAV file, header kept current.
+
+    The session is stopped by killing the process tree, so the header
+    is rewritten after every block instead of only on close.
+    """
+
+    def __init__(self, path, samplerate, channels):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.channels = channels
+        self.frames = 0
+        self.handle = self.path.open("wb")
+        self._write_header(samplerate)
+
+    def _write_header(self, samplerate):
+        data_bytes = self.frames * self.channels * 2
+        self.handle.seek(0)
+        self.handle.write(b"RIFF" + struct.pack("<I", 36 + data_bytes) + b"WAVEfmt ")
+        self.handle.write(struct.pack(
+            "<IHHIIHH", 16, 1, self.channels, samplerate,
+            samplerate * self.channels * 2, self.channels * 2, 16))
+        self.handle.write(b"data" + struct.pack("<I", data_bytes))
+        self.samplerate = samplerate
+
+    def write(self, samples):
+        values = []
+        for frame in samples:
+            if self.channels == 1 and not hasattr(frame, "__iter__"):
+                frame = [frame]
+            for value in frame:
+                values.append(int(max(-1.0, min(1.0, float(value))) * 32767))
+        self.handle.seek(44 + self.frames * self.channels * 2)
+        self.handle.write(struct.pack("<%dh" % len(values), *values))
+        self.frames += len(values) // self.channels
+        self._write_header(self.samplerate)
+        self.handle.flush()
+
+    def close(self):
+        try:
+            self._write_header(self.samplerate)
+            self.handle.close()
+        except Exception:
+            pass
+
+
 class RealtimeSession:
     """Faithful headless port of the realtime_gui.py GUI stream pipeline."""
 
@@ -75,6 +145,8 @@ class RealtimeSession:
         self.last_inference_ms = None
         self.callback_error = None
         self.stream = None
+        self.recorder = None
+        self.control_mtime = None
 
     def setup(self):
         request = self.request
@@ -146,6 +218,9 @@ class RealtimeSession:
             raise RuntimeError(
                 "Model failed to load in the real-time engine; see the traceback above"
             )
+        speaker_id = int(request.get("speakerId") or 0)
+        if wrap_speaker(self.rvc.net_g, speaker_id, torch):
+            print(f"Speaker routing: sid={speaker_id}", flush=True)
 
         # 40000 means "model native" (tgt_sr); 48000 means "device sync"
         # (input device default rate), mirroring the gui sr_type options.
@@ -239,6 +314,9 @@ class RealtimeSession:
             and sys.platform == "win32"
         ):
             extra_settings = sd.WasapiSettings(exclusive=True)
+        if request.get("recordPath"):
+            self.recorder = WavRecorder(request["recordPath"], samplerate, self.channels)
+            print(f"Recording converted output to {request['recordPath']}", flush=True)
         self.stream = sd.Stream(
             callback=self.audio_callback,
             blocksize=self.block_frame,
@@ -252,19 +330,76 @@ class RealtimeSession:
         self.stream.start()
         print(
             f"Realtime stream started: {self.samplerate} Hz, "
-            f"block={self.block_frame}, f0={self.request['f0Method']}",
+            f"block={self.block_frame}, f0=AstraF0",
             flush=True,
         )
-        self.status.write(state="running", samplerate=self.samplerate)
+        self.status.write(state="running", samplerate=self.samplerate,
+                          **self.latency_fields())
         try:
             while True:
-                time.sleep(0.5)
+                time.sleep(0.25)
+                self.apply_control_file()
                 if self.callback_error is not None:
                     raise self.callback_error
                 if not self.stream.active:
                     raise RuntimeError("Audio stream closed unexpectedly (device error?)")
         except KeyboardInterrupt:
             print("Realtime stream interrupted by user", flush=True)
+
+    def latency_fields(self):
+        block_ms = round(self.block_frame / self.samplerate * 1000)
+        extra_ms = round(self.extra_frame / self.samplerate * 1000)
+        crossfade_ms = round(self.crossfade_frame / self.samplerate * 1000)
+        inference = self.last_inference_ms or 0
+        return {
+            "blockMs": block_ms, "extraMs": extra_ms,
+            "crossfadeMs": crossfade_ms,
+            # Honest estimate: one block of capture + SOLA crossfade +
+            # measured inference. Extra context is lookahead the engine
+            # reuses, reported separately instead of hidden or doubled.
+            "estimatedLatencyMs": block_ms + crossfade_ms + inference,
+            "recordPath": self.request.get("recordPath", ""),
+            "speakerId": int(self.request.get("speakerId") or 0),
+            "liveParams": {key: self.request.get(key) for key in (
+                "pitch", "formantShift", "indexRate", "thresholdDb",
+                "rmsMixRate", "inputNoiseReduce", "outputNoiseReduce")},
+        }
+
+    def apply_control_file(self):
+        """Apply live parameter changes written by /api/realtime/params."""
+        control_path = self.request.get("controlPath")
+        if not control_path:
+            return
+        try:
+            mtime = Path(control_path).stat().st_mtime
+            if mtime == self.control_mtime:
+                return
+            self.control_mtime = mtime
+            params = json.loads(Path(control_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(params, dict):
+            return
+        try:
+            if "pitch" in params and params["pitch"] != self.request.get("pitch"):
+                self.rvc.change_key(params["pitch"])
+            if "formantShift" in params and params["formantShift"] != self.request.get("formantShift"):
+                self.rvc.change_formant(params["formantShift"])
+            if "indexRate" in params and params["indexRate"] != self.request.get("indexRate"):
+                if params["indexRate"] and not self.request.get("indexPath"):
+                    print("Live indexRate ignored: no index loaded", flush=True)
+                    params["indexRate"] = 0
+                else:
+                    self.rvc.change_index_rate(params["indexRate"])
+            for key in ("pitch", "formantShift", "indexRate", "thresholdDb",
+                        "rmsMixRate", "inputNoiseReduce", "outputNoiseReduce"):
+                if key in params:
+                    self.request[key] = params[key]
+            print(f"Live parameters applied: {params}", flush=True)
+            self.status.write(state="running", inferenceMs=self.last_inference_ms,
+                              blocks=self.block_count, **self.latency_fields())
+        except Exception:
+            print("Live parameter change failed:\n" + traceback.format_exc(), flush=True)
 
     def audio_callback(self, indata, outdata, frames, times, status):
         import librosa
@@ -338,12 +473,13 @@ class RealtimeSession:
                     lambda audio: self.resampler(audio),
                     resample_input,
                 )[160:]
+            # Upstream RVC.infer takes no pitch-method argument anymore;
+            # AstraF0 runs inside the engine for F0 models.
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
                 self.skip_head,
                 self.return_length,
-                request["f0Method"],
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
@@ -423,6 +559,8 @@ class RealtimeSession:
                 .cpu()
                 .numpy()
             )
+            if self.recorder is not None:
+                self.recorder.write(outdata.copy())
             total_time = time.perf_counter() - start_time
             self.last_inference_ms = int(total_time * 1000)
             self.block_count += 1
@@ -431,6 +569,7 @@ class RealtimeSession:
                     state="running",
                     inferenceMs=self.last_inference_ms,
                     blocks=self.block_count,
+                    **self.latency_fields(),
                 )
             if self.block_count % 400 == 0:
                 print(
@@ -449,6 +588,9 @@ class RealtimeSession:
                 print(self.callback_error, flush=True)
 
     def stop(self):
+        if self.recorder is not None:
+            self.recorder.close()
+            self.recorder = None
         if self.stream is not None:
             try:
                 self.stream.abort()
