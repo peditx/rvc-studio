@@ -35,7 +35,6 @@ export function GlobalSettingsView({
     weightRoot: 'assets/weights',
     weightUvr5Root: 'assets/pymss_weights',
     indexRoot: 'logs',
-    hubertPath: 'assets/hubert_base/pytorch_model.bin',
     downloadRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
@@ -194,7 +193,6 @@ export function GlobalSettingsView({
               {value: 'cuda:0', label: 'CUDA GPU 0 (cuda:0)'},
               {value: 'cuda:1', label: 'CUDA GPU 1 (cuda:1)'},
               {value: 'dml', label: 'DirectML (dml)'},
-              {value: 'xpu', label: 'Intel XPU (xpu)'},
               {value: 'cpu', label: tr('CPU Only (cpu)', 'فقط پردازنده مرکزی (cpu)')},
             ]}
             onChange={(v) =>

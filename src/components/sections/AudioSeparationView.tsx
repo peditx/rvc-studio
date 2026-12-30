@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {Download, Scissors} from 'lucide-react';
+import {Download, Scissors, Square} from 'lucide-react';
 import {AudioOutputFormat, Uvr5ModelStatus, Uvr5Params} from '../../types/rvc';
 import {OUTPUT_FORMATS, UVR5_MODELS} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
@@ -26,12 +26,15 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
     modelName: 'vocals-bs-roformer-368',
     vocalsOutputDir: 'opt',
     instrumentalOutputDir: 'opt',
-    aggressiveness: 10,
     outputFormat: 'wav',
   });
   const [modelStatus, setModelStatus] = useState<Record<string, Uvr5ModelStatus> | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [filesText, setFilesText] = useState('');
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [sepProgress, setSepProgress] = useState('');
+  const [sepResults, setSepResults] = useState<Array<{path: string; ok: boolean; message: string}>>([]);
+  const [outputs, setOutputs] = useState<string[]>([]);
 
   const refreshModelStatus = async () => {
     const res = await rvcBackendBridge.uvr5ModelStatus();
@@ -57,9 +60,44 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
 
   const selectedStatus = modelStatus?.[params.modelName];
 
+  useEffect(() => {
+    if (!isProcessing) return;
+    const timer = setInterval(() => {
+      void (async () => {
+        const status = await rvcBackendBridge.uvr5Status();
+        const payload = status.payloadPreview as {
+          state?: string;
+          percent?: number | null;
+          detail?: string;
+          outputs?: string[];
+          results?: Array<{path: string; ok: boolean; message: string}>;
+        } | undefined;
+        if (!payload) return;
+        setSepProgress(
+          `${payload.percent != null ? `${payload.percent}%` : ''}${payload.detail ? ` · ${payload.detail}` : ''}`
+        );
+        if (payload.results) setSepResults(payload.results);
+        if (payload.state !== 'running') {
+          setIsProcessing(false);
+          if (payload.outputs?.length) setOutputs(payload.outputs);
+        }
+      })();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [isProcessing]);
+
   const handleSeparate = async () => {
     const inputFiles = filesText.split('\n').map((l) => l.trim()).filter(Boolean);
+    setSepProgress('');
+    setSepResults([]);
+    setOutputs([]);
     const res = await rvcBackendBridge.runUvr5Separation({...params, inputFiles});
+    onBridgeReceipt(res);
+    if (res.accepted) setIsProcessing(true);
+  };
+
+  const handleCancelSeparation = async () => {
+    const res = await rvcBackendBridge.cancelUvr5Separation();
     onBridgeReceipt(res);
   };
 
@@ -78,10 +116,33 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
             className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
           >
             <Scissors className="w-3.5 h-3.5" />
-            <span>{tr('Run Stem Separation', 'اجرای جداسازی صوت')}</span>
+            <span>{isProcessing ? tr('Separating…', 'در حال جداسازی…') : tr('Run Stem Separation', 'اجرای جداسازی صوت')}</span>
           </button>
         }
       />
+
+      {(isProcessing || sepProgress || sepResults.length > 0 || outputs.length > 0) && (
+        <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-4 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs text-zinc-600 dark:text-zinc-300">{sepProgress || tr('Separation running…', 'جداسازی در حال اجراست…')}</p>
+            {isProcessing && (
+              <button type="button" onClick={() => void handleCancelSeparation()}
+                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] text-[11px] font-semibold">
+                <Square className="w-3 h-3" />
+                <span>{tr('Cancel separation', 'لغو جداسازی')}</span>
+              </button>
+            )}
+          </div>
+          {sepResults.map((entry) => (
+            <p key={entry.path} className={`text-[11px] ${entry.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+              <span dir="ltr" className="font-mono">{entry.path}</span> — {entry.message}
+            </p>
+          ))}
+          {outputs.map((output) => (
+            <p key={output} dir="ltr" className="text-[11px] font-mono text-zinc-600 dark:text-zinc-300">{output}</p>
+          ))}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-7 studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">

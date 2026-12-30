@@ -37,6 +37,40 @@ export function TaskStatus({task}: {task: TaskInfo | undefined}) {
       <p className={`text-xs font-medium ${task?.state === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-zinc-700 dark:text-zinc-300'}`}>
         {task ? labels[task.state] : tr('No job has run yet', 'هنوز کاری اجرا نشده است')}
       </p>
+      {task?.progress && (task.progress.stageLabel || task.progress.epoch != null || task.progress.percent != null) ? (
+        <div className="space-y-1">
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+            {task.progress.stageLabel
+              ? `${tr('Stage', 'مرحله')} ${task.progress.stageIndex ?? ''}/${task.progress.stageCount ?? ''}: ${task.progress.stageLabel}`
+              : ''}
+            {task.progress.epoch != null
+              ? ` · ${tr('Epoch', 'ایپاک')} ${task.progress.epoch}${task.progress.epochPercent != null ? ` (${Math.round(task.progress.epochPercent)}%)` : ''}`
+              : ''}
+            {task.progress.current != null && task.progress.total != null
+              ? ` · ${task.progress.current}/${task.progress.total}`
+              : ''}
+            {task.progress.detail ? ` · ${task.progress.detail}` : ''}
+          </p>
+          {(task.progress.overallPercent ?? task.progress.percent) != null ? (
+            <div className="h-1.5 rounded bg-zinc-200 dark:bg-[#242429] overflow-hidden" dir="ltr">
+              <div
+                className="h-full bg-[#DC4433] transition-all"
+                style={{width: `${Math.min(100, Math.max(0, task.progress.overallPercent ?? task.progress.percent ?? 0))}%`}}
+              />
+            </div>
+          ) : null}
+          {task.progress.results?.length ? (
+            <ul className="max-h-32 overflow-auto space-y-0.5 text-[11px]">
+              {task.progress.results.map((entry) => (
+                <li key={entry.input} className={entry.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                  <span dir="ltr" className="font-mono">{entry.relativePath}</span>
+                  {entry.ok ? ` — ${tr('done', 'انجام شد')}` : ` — ${entry.error}`}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
       {task?.logTail ? (
         <pre dir="ltr" className="max-h-52 overflow-auto whitespace-pre-wrap rounded-md bg-zinc-50 dark:bg-[#09090B] p-3 font-mono text-[11px] text-zinc-700 dark:text-zinc-300">
           {task.logTail}

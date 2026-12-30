@@ -82,7 +82,7 @@ class AdapterTests(unittest.TestCase):
 
     def voice(self, **changes):
         value = {
-            "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav", "indexPath": "",
+            "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav", "outputDir": "", "indexPath": "",
             "autoMatchIndex": True, "f0UpKey": 0,
             "indexRate": 0.75, "resampleSr": 0,
             "rmsMixRate": 1.0, "protect": 0.33, "outputFormat": "wav",
@@ -347,14 +347,14 @@ class AdapterTests(unittest.TestCase):
                 "pitch": 0, "formantShift": 0, "indexRate": 0,
                 "rmsMixRate": 0.25, "blockTime": 0.25, "crossfadeLength": 0.05,
                 "extraTime": 2.5, "cpuThreads": 4, "inputNoiseReduce": False,
-                "outputNoiseReduce": False,
+                "outputNoiseReduce": False, "recordOutput": False,
             }
             params.update(overrides)
             return params
 
         server.validate_realtime(body())  # baseline passes
         bad_params = (
-            {"speakerId": 1}, {"sampleRate": 44100},
+            {"speakerId": 110}, {"sampleRate": 44100},
             {"thresholdDb": -70}, {"blockTime": 5}, {"indexRate": 1.5},
             {"cpuThreads": 0}, {"formantShift": 3}, {"pitch": 30},
         )
@@ -459,7 +459,7 @@ class AdapterTests(unittest.TestCase):
             "modelName": model_name,
             "vocalsOutputDir": str(root / "vocals"),
             "instrumentalOutputDir": str(root / "instrumental"),
-            "aggressiveness": 10, "outputFormat": "wav",
+            "outputFormat": "wav",
         }
 
     def test_separation_gate_needs_only_the_selected_model(self):
@@ -510,8 +510,13 @@ class AdapterTests(unittest.TestCase):
                         lambda stage, ids: gate_calls.append((stage, list(ids)))):
                 result = server.uvr5_separate(
                     self._separation_body(root, "HP2_all_vocals"))
-            self.assertEqual(result["payload"]["modelId"], "vocals-bs-roformer-368")
-            self.assertEqual(result["payload"]["requestedModelName"], "HP2_all_vocals")
+                server.SEPARATION_THREAD.join(timeout=10)
+            self.assertEqual(result["payload"]["state"], "running")
+            status = server.uvr5_status()["payload"]
+            self.assertEqual(status["state"], "succeeded")
+            self.assertEqual(status["modelId"], "vocals-bs-roformer-368")
+            self.assertEqual(status["processed"], 1)
+            self.assertEqual(len(status["outputs"]), 2)
             self.assertEqual(
                 gate_calls,
                 [("audio separation", ["pytorch-core", "librosa-soundfile"])])
@@ -1293,7 +1298,7 @@ class SyncRegressionTests(unittest.TestCase):
                                    return_value=["voice.pth", "added_voice.index", "README.md"]), \
                  mock.patch.object(server, "_stream_download", side_effect=fake_download), \
                  mock.patch.object(server, "model_inventory", return_value={"models": []}):
-                result = server.download_voice_model({"source": "owner/voice-model", "name": "my-voice"})
+                result = server.download_voice_model({"source": "owner/voice-model", "name": "my-voice", "files": []})
             self.assertEqual(len(result["downloaded"]), 2)
             self.assertTrue((root / "weights/my-voice/voice.pth").is_file())
             self.assertTrue((root / "weights/my-voice/added_voice.index").is_file())
@@ -1305,7 +1310,7 @@ class SyncRegressionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server._extract_model_zip(archive, root / "out")
             with self.assertRaises(server.HTTPException):
-                server.download_voice_model({"source": "https://example.com/model.txt", "name": "x"})
+                server.download_voice_model({"source": "https://example.com/model.txt", "name": "x", "files": []})
             with self.assertRaises(server.HTTPException):
                 server._hf_repo_files("not-a-repo")
 
@@ -1638,6 +1643,290 @@ class SyncRegressionTests(unittest.TestCase):
                 result = server.download_dependency("astraf0-weights")
             self.assertEqual(result["downloaded"], [str(target)])
             self.assertTrue(target.is_file())
+
+    def test_multispeaker_manifest_and_preprocess_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            dataset = root / "dataset"
+            for folder in ("Sara_0_2", "Reza_5_1"):
+                (dataset / folder).mkdir(parents=True)
+                (dataset / folder / "take.wav").write_bytes(b"wav")
+            manifest = server.build_multispeaker_manifest(dataset)
+            self.assertEqual(manifest["speakers"],
+                             [{"id": 0, "name": "Sara"}, {"id": 5, "name": "Reza"}])
+            self.assertEqual([e["repeat"] for e in manifest["entries"]], [2, 1])
+            self.assertTrue(all(e["output_key"].startswith("ms") for e in manifest["entries"]))
+            (dataset / "bad-folder").mkdir()
+            with self.assertRaises(server.HTTPException) as caught:
+                server.build_multispeaker_manifest(dataset)
+            self.assertIn("bad-folder", caught.exception.detail)
+            (dataset / "bad-folder").rmdir()
+            command = server.preprocess_command({
+                "expName": "multi", "sampleRate": "40k", "version": "v2",
+                "ifF0": True, "trainsetDir": str(dataset), "cpuProcesses": 2,
+                "normalizeLoudness": True, "maxSliceSeconds": 3.7,
+                "trainingMode": "multi",
+            })
+            self.assertIn("--manifest", command)
+            written = json.loads((server.ENGINE_DIR / "logs/multi/multispeaker_manifest.json")
+                                 .read_text(encoding="utf-8"))
+            self.assertEqual(len(written["entries"]), 2)
+
+    def test_multispeaker_filelist_repeat_and_speaker_info(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            exp = server.ENGINE_DIR / "logs/multi"
+            for folder in ("0_gt_wavs", "1_16k_wavs", "3_feature768", "2a_f0", "2b-f0nsf"):
+                (exp / folder).mkdir(parents=True)
+            manifest = {"version": 1, "speakers": [{"id": 0, "name": "Sara"},
+                                                   {"id": 5, "name": "Reza"}],
+                        "entries": [
+                            {"path": "a.wav", "speaker_name": "Sara", "speaker_id": 0,
+                             "repeat": 3, "output_key": "ms0000_s000_aaaaaaaaaa"},
+                            {"path": "b.wav", "speaker_name": "Reza", "speaker_id": 5,
+                             "repeat": 1, "output_key": "ms0001_s005_bbbbbbbbbb"}]}
+            (exp / "multispeaker_manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8")
+            for key in ("ms0000_s000_aaaaaaaaaa_0", "ms0001_s005_bbbbbbbbbb_0"):
+                (exp / "0_gt_wavs" / f"{key}.wav").write_bytes(b"gt")
+                (exp / "1_16k_wavs" / f"{key}.wav").write_bytes(b"16k")
+                (exp / "3_feature768" / f"{key}.npy").write_bytes(b"f")
+                (exp / "2a_f0" / f"{key}.wav.npy").write_bytes(b"f0")
+                (exp / "2b-f0nsf" / f"{key}.wav.npy").write_bytes(b"f0nsf")
+                stamp = lambda path: [path.stat().st_size, path.stat().st_mtime_ns]
+                record_dir = exp / ".rvc_cache/f0"
+                record_dir.mkdir(parents=True, exist_ok=True)
+                (record_dir / f"{key}.wav.json").write_text(json.dumps({
+                    "source": stamp(exp / "1_16k_wavs" / f"{key}.wav"),
+                    "method": server.ASTRAF0_CACHE_ID,
+                    "outputs": [stamp(exp / "2a_f0" / f"{key}.wav.npy"),
+                                stamp(exp / "2b-f0nsf" / f"{key}.wav.npy")],
+                }), encoding="utf-8")
+            lines, _mute = server._training_paths(
+                exp, "v2", True, manifest=server._load_multispeaker_manifest(exp))
+            # Sara repeats 3x, Reza 1x; speaker id + name are the last fields.
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[0].split("|")[-2:], ["0", "Sara"])
+            self.assertEqual(lines[-1].split("|")[-2:], ["5", "Reza"])
+            self.assertEqual(len(lines[0].split("|")), 6)
+
+    def test_one_click_chain_runs_four_stages_in_order(self):
+        stages = []
+        params = {key: "" for key in server.ONE_CLICK_SCHEMA}
+        params.update({"expName": "voice", "version": "v2", "ifF0": True,
+                       "trainingMode": "single", "indexAlgorithm": "IndexIVFFlat",
+                       "cpuProcesses": 1, "normalizeLoudness": True,
+                       "maxSliceSeconds": 3.7, "speakerId": 0, "totalEpoch": 1,
+                       "saveEveryEpoch": 1, "batchSize": 1, "cacheDataInGpu": False,
+                       "saveOnlyLatest": True, "saveEveryWeights": True,
+                       "sampleRate": "40k"})
+        with tempfile.TemporaryDirectory() as temporary:
+            request = Path(temporary) / "one-click.json"
+            request.write_text(json.dumps(params), encoding="utf-8")
+            with mock.patch.object(server, "preprocess_command", return_value=["pre"]), \
+                 mock.patch.object(server, "feature_commands", return_value=[["feat"]]), \
+                 mock.patch.object(server, "training_commands", return_value=[["train"]]), \
+                 mock.patch.object(server, "_one_click_stage",
+                                   lambda label, i, total, commands: stages.append(label)):
+                self.assertEqual(server.one_click_worker(str(request)), 0)
+        self.assertEqual(stages, ["preprocess", "extract", "train", "index"])
+
+    def test_task_progress_parses_stage_epoch_and_result(self):
+        log = ("[stage 3/4 train]\n训练轮次：12 [45%]\n"
+               'PROGRESS {"percent": 50, "detail": "a.wav"}\n'
+               'RESULT {"outputPath": "/tmp/a.wav"}\n')
+        progress = server._task_progress(log)
+        self.assertEqual(progress["stageLabel"], "train")
+        self.assertEqual(progress["epoch"], 12)
+        self.assertEqual(progress["epochPercent"], 45.0)
+        self.assertEqual(server._task_result(log), {"outputPath": "/tmp/a.wav"})
+
+    def test_batch_inputs_recursive_preserves_structure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sub/deep").mkdir(parents=True)
+            (root / "a.wav").write_bytes(b"x")
+            (root / "sub/b.mp3").write_bytes(b"x")
+            (root / "sub/deep/c.flac").write_bytes(b"x")
+            (root / "notes.txt").write_text("x")
+            flat = server._batch_inputs(root, False)
+            recursive = server._batch_inputs(root, True)
+            self.assertEqual([p.name for p in flat], ["a.wav"])
+            self.assertEqual(len(recursive), 3)
+
+    def test_single_conversion_honours_chosen_output_dir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "in.wav"
+            source.write_bytes(b"wav")
+            chosen = root / "chosen"
+            params = self.voice(inputAudioPath=str(source), outputDir=str(chosen))
+            with mock.patch.object(server, "require_dependencies", lambda *a: None), \
+                 mock.patch.object(server, "_prepare_vc", return_value=(object(), 0, "")), \
+                 mock.patch.object(server, "_convert_one",
+                                   lambda vc, sid, idx, p, i, o: o.write_bytes(b"out") or "ok"):
+                result = server.single_conversion(params)
+            self.assertTrue(result["outputPath"].startswith(str(chosen)))
+
+    def test_merge_compatibility_reports_real_reasons(self):
+        def checkpoint(version, rate, pitch):
+            weight = {"emb_g.weight": types.SimpleNamespace(shape=(109, 256)),
+                      "enc_p.emb_phone.weight": types.SimpleNamespace(shape=(192, 768))}
+            if pitch:
+                weight["enc_p.emb_pitch.weight"] = types.SimpleNamespace(shape=(256, 192))
+            return {"weight": weight, "version": version, "sr": rate,
+                    "config": [1, 2, 3], "info": "", "speaker_info": []}
+        by_name = {"a.pth": checkpoint("v2", "40k", True),
+                   "b.pth": checkpoint("v2", "40k", True),
+                   "c.pth": checkpoint("v1", "48k", False)}
+        with mock.patch.object(server, "_load_checkpoint_for_base",
+                               lambda path, label: by_name[Path(path).name]):
+            ok = server.merge_compatibility(Path("a.pth"), Path("b.pth"))
+            bad = server.merge_compatibility(Path("a.pth"), Path("c.pth"))
+        self.assertTrue(ok["compatible"])
+        self.assertFalse(bad["compatible"])
+        self.assertTrue(any("version differs" in r for r in bad["reasons"]))
+        self.assertTrue(any("F0 differs" in r for r in bad["reasons"]))
+
+    def test_model_import_rename_delete_and_info(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "weights"))
+            source = root / "elsewhere.pth"
+            source.write_bytes(b"pth")
+            imported = server.model_import(
+                {"sourcePath": str(source), "name": "my-voice", "indexPath": ""})
+            model_path = imported["payload"]["modelPath"]
+            self.assertTrue(Path(model_path).is_file())
+            renamed = server.model_rename({"modelPath": model_path, "newName": "renamed"})
+            self.assertTrue(Path(renamed["payload"]["modelPath"]).is_file())
+            fake_torch = types.ModuleType("torch")
+            saved = {}
+            fake_torch.save = lambda ckpt, path: Path(path).write_bytes(b"saved")
+            with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
+                 mock.patch.object(server, "require_dependencies", lambda *a: None), \
+                 mock.patch.object(server, "_load_checkpoint_for_base",
+                                   lambda path, label: {"info": "old"}):
+                result = server.model_info_update(
+                    {"modelPath": renamed["payload"]["modelPath"], "info": "جدید"})
+            self.assertEqual(result["payload"]["info"], "جدید")
+            server.model_delete({"modelPath": renamed["payload"]["modelPath"]})
+            self.assertFalse(Path(renamed["payload"]["modelPath"]).exists())
+
+    def test_pretrained_all_covers_every_variant(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            server.ENGINE_DIR = Path(temporary) / "engine"
+            files = server._dependency_files("pretrained-all")
+            urls = [url for url, _dest in files]
+            self.assertEqual(len(files), 25)  # 24 variants + mute.zip
+            self.assertTrue(any("/pretrained/f0G32k.pth" in u for u in urls))
+            self.assertTrue(any("/pretrained/G48k.pth" in u for u in urls))
+            self.assertTrue(any("/pretrained_v2/f0D40k.pth" in u for u in urls))
+            self.assertTrue(any("/pretrained_v2/D32k.pth" in u for u in urls))
+            self.assertIn("pretrained-all", server.DEPENDENCY_IDS)
+            self.assertIn("onnx-export", server.MODULE_DEPENDENCIES)
+
+    def test_install_all_runs_required_in_order_and_skips_installed(self):
+        installed = []
+        def fake_verify(dependency_id, load=True):
+            if dependency_id == "hubert-base":
+                raise RuntimeError("missing")
+            return {"verified": True}
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
+             mock.patch.object(server, "download_dependency",
+                               lambda dep: installed.append(dep)):
+            server._install_all_worker(False, False)
+        self.assertEqual(installed, ["hubert-base"])
+        self.assertEqual(server.INSTALL_ALL_STATE["state"], "succeeded")
+        self.assertEqual(len(server.INSTALL_ALL_STATE["completed"]),
+                         len(server.INSTALL_ALL_REQUIRED))
+
+    def test_hf_download_honours_selected_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "weights"))
+            def fake_download(url, destination, event, **kwargs):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"model")
+            with mock.patch.object(server, "_hf_repo_files",
+                                   return_value=["voice.pth", "other.pth", "added.index"]), \
+                 mock.patch.object(server, "_stream_download", side_effect=fake_download), \
+                 mock.patch.object(server, "model_inventory", return_value={"models": []}):
+                result = server.download_voice_model(
+                    {"source": "owner/voice", "name": "picked",
+                     "files": ["voice.pth", "added.index"]})
+                with self.assertRaises(server.HTTPException):
+                    server.download_voice_model(
+                        {"source": "owner/voice", "name": "picked2",
+                         "files": ["nope.pth"]})
+            self.assertEqual(len(result["downloaded"]), 2)
+            self.assertFalse((root / "weights/picked/other.pth").exists())
+
+    def test_recording_persian_category_and_update(self):
+        import base64 as base64_module
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(temporary)
+            try:
+                saved = server.save_recording({
+                    "category": "جلسه‌ی اول", "tags": "آرام", "format": "wav",
+                    "audioBase64": base64_module.b64encode(b"wav").decode()})
+                self.assertEqual(saved["category"], "جلسه‌ی اول")
+                updated = server.update_recording(
+                    {"path": saved["path"], "category": "بهترین‌ها", "tags": "نهایی"})
+                self.assertTrue(Path(updated["path"]).is_file())
+                self.assertEqual(updated["tags"], ["نهایی"])
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.send_recordings_to_dataset(
+                        {"expName": "آزمایش", "category": ""})
+                self.assertIn("ASCII", caught.exception.detail)
+            finally:
+                server.DATA_DIR = old_data
+
+    def test_legacy_config_dead_settings_migrate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.json"
+            value = server.default_config()
+            value.update({"hubertPath": "assets/hubert_base", "device": "xpu"})
+            path.write_text(json.dumps(value), encoding="utf-8")
+            loaded = server.load_config(path)
+            self.assertNotIn("hubertPath", loaded)
+            self.assertEqual(loaded["device"], "auto")
+            with self.assertRaises(server.HTTPException):
+                server.parse_body(server.UVR_SCHEMA, {
+                    "inputDir": "", "inputFiles": [], "modelName": "x",
+                    "vocalsOutputDir": "a", "instrumentalOutputDir": "b",
+                    "aggressiveness": 10, "outputFormat": "wav"})
+
+    def test_realtime_worker_speaker_wrap_and_recorder(self):
+        import realtime_worker
+        seen = {}
+        class FakeNet:
+            def infer(self, phone, lengths, sid):
+                seen["sid"] = sid
+                return "ok"
+        class FakeTensor(list):
+            device = "cpu"
+        fake_torch = types.SimpleNamespace(
+            LongTensor=lambda values: FakeTensor(values))
+        net = FakeNet()
+        self.assertTrue(realtime_worker.wrap_speaker(net, 5, fake_torch))
+        net.infer("phone", "lengths", FakeTensor([0]))
+        self.assertEqual(list(seen["sid"]), [5])
+        self.assertFalse(realtime_worker.wrap_speaker(FakeNet(), 0, fake_torch))
+        with tempfile.TemporaryDirectory() as temporary:
+            import wave as wave_module
+            target = Path(temporary) / "out.wav"
+            recorder = realtime_worker.WavRecorder(target, 40000, 1)
+            class FakeSamples(list):
+                pass
+            recorder.write([[0.0]] * 400)
+            recorder.close()
+            with wave_module.open(str(target)) as handle:
+                self.assertEqual(handle.getnframes(), 400)
+                self.assertEqual(handle.getframerate(), 40000)
 
 
 if __name__ == "__main__":

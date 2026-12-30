@@ -29,6 +29,7 @@ export interface VoiceConversionParams {
   modelPath: string;
   speakerId: number;
   inputAudioPath: string;
+  outputDir: string;
   indexPath: string;
   autoMatchIndex: boolean;
   f0UpKey: number;
@@ -54,6 +55,7 @@ export interface BatchConversionParams {
   speakerId: number;
   inputDir: string;
   outputDir: string;
+  recursive: boolean;
   indexPath: string;
   f0UpKey: number;
   indexRate: number;
@@ -83,6 +85,7 @@ export interface RealtimeParams {
   cpuThreads: number;
   inputNoiseReduce: boolean;
   outputNoiseReduce: boolean;
+  recordOutput: boolean;
 }
 
 export interface RealtimeDeviceInfo {
@@ -109,6 +112,13 @@ export interface RealtimeSessionStatus {
   updatedAt: number | null;
   error: string | null;
   samplerate: number | null;
+  blockMs: number | null;
+  extraMs: number | null;
+  crossfadeMs: number | null;
+  estimatedLatencyMs: number | null;
+  recordPath: string;
+  speakerId: number | null;
+  liveParams: Record<string, unknown> | null;
 }
 
 export interface Uvr5Params {
@@ -117,7 +127,6 @@ export interface Uvr5Params {
   modelName: string;
   vocalsOutputDir: string;
   instrumentalOutputDir: string;
-  aggressiveness: number;
   outputFormat: AudioOutputFormat;
 }
 
@@ -126,6 +135,8 @@ export interface Uvr5ModelStatus {
   missingFiles: string[];
   downloadBytes: number;
 }
+
+export type TrainingMode = 'single' | 'multi';
 
 export interface DatasetPrepParams {
   expName: string;
@@ -136,6 +147,7 @@ export interface DatasetPrepParams {
   cpuProcesses: number;
   normalizeLoudness: boolean;
   maxSliceSeconds: number;
+  trainingMode: TrainingMode;
 }
 
 export interface FeatureExtractionParams {
@@ -163,6 +175,33 @@ export interface TrainingParams {
   baseModelPath: string;
   resumeMode: '' | 'resume' | 'fresh';
   buildIndexAfterTraining: boolean;
+  trainingMode: TrainingMode;
+}
+
+export interface OneClickTrainingParams {
+  expName: string;
+  sampleRate: RvcSampleRate;
+  version: RvcVersion;
+  ifF0: boolean;
+  trainsetDir: string;
+  cpuProcesses: number;
+  normalizeLoudness: boolean;
+  maxSliceSeconds: number;
+  gpuIndices: string;
+  speakerId: number;
+  totalEpoch: number;
+  saveEveryEpoch: number;
+  batchSize: number;
+  cacheDataInGpu: boolean;
+  saveOnlyLatest: boolean;
+  saveEveryWeights: boolean;
+  pretrainedGPath: string;
+  pretrainedDPath: string;
+  gpus: string;
+  baseModelPath: string;
+  resumeMode: '' | 'resume' | 'fresh';
+  trainingMode: TrainingMode;
+  indexAlgorithm: 'IndexIVFFlat' | 'IndexFlatL2';
 }
 
 export interface IndexBuildParams {
@@ -170,6 +209,7 @@ export interface IndexBuildParams {
   version: RvcVersion;
   featureDir: string;
   indexAlgorithm: 'IndexIVFFlat' | 'IndexFlatL2';
+  trainingMode: TrainingMode;
 }
 
 export interface ModelInventoryEntry {
@@ -185,6 +225,7 @@ export interface ModelInventoryEntry {
   ifF0: boolean | null;
   metadataKnown: boolean;
   associatedIndexPath: string;
+  speakerInfo?: Array<{id: number; name: string}>;
   sizeLabel: string;
   modifiedLabel: string;
   note: string;
@@ -257,7 +298,7 @@ export interface ModelOnnxExportParams {
 }
 
 export interface GlobalConfigParams {
-  device: 'auto' | 'cuda:0' | 'cuda:1' | 'dml' | 'xpu' | 'cpu';
+  device: 'auto' | 'cuda:0' | 'cuda:1' | 'dml' | 'cpu';
   isHalf: boolean;
   xPad: number;
   xQuery: number;
@@ -266,7 +307,6 @@ export interface GlobalConfigParams {
   weightRoot: string;
   weightUvr5Root: string;
   indexRoot: string;
-  hubertPath: string;
   downloadRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
@@ -277,7 +317,7 @@ export interface GlobalConfigParams {
 export type OperatingSystem = 'windows' | 'unprobed';
 export type CpuArch = 'x86_64' | 'arm64' | 'unprobed';
 export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unprobed';
-export type AcceleratorBackend = 'cuda' | 'directml' | 'xpu' | 'cpu' | 'unprobed';
+export type AcceleratorBackend = 'cuda' | 'directml' | 'cpu' | 'unprobed';
 
 export interface SystemProfile {
   id: string;
@@ -369,11 +409,28 @@ export interface DependencyStatusEntry {
   detail: string;
 }
 
+export interface TaskProgress {
+  stageIndex: number | null;
+  stageCount: number | null;
+  stageLabel: string;
+  epoch: number | null;
+  epochPercent: number | null;
+  percent: number | null;
+  overallPercent?: number;
+  detail: string;
+  current?: number;
+  total?: number;
+  results?: Array<{input: string; relativePath: string; output: string; ok: boolean; error: string}>;
+}
+
 export interface TaskInfo {
   state: 'running' | 'succeeded' | 'failed' | 'cancelled';
   exitCode: number | null;
   logPath: string;
   logTail: string;
+  outputs?: string[];
+  progress?: TaskProgress;
+  result?: Record<string, unknown> | null;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;

@@ -64,6 +64,17 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 ---
 
+## ✨ Studio features
+
+- **One-click training** — preprocessing → feature extraction → training → index as one chain with stage/epoch progress, log and Stop. **Multi-speaker training** follows upstream: one `Name_ID_Repeat` subfolder per speaker (ID 0–109), repeat weighting, and a separate retrieval index per speaker.
+- **Model workshop** — inspect and edit a model's embedded info, check real A/B compatibility (version, sample rate, F0, config and tensor shapes) before merging, and import / rename / delete local models. ONNX export requires the optional `onnx-export` dependency and the result is verified with the ONNX checker.
+- **Conversion** — recursive batch conversion that preserves folder structure with per-file results, a chosen output folder for single conversion, real waveform and duration decoded from the actual files, and progress/cancel for single conversion and separation.
+- **Dependencies** — **Install all required** installs every required pack in order with live progress and cancel (optional/GPU packs stay opt-in). All 24 pretrained variants (v1/v2, F0/no-F0) download from the official upstream Hugging Face repository; hand-placed files are recognised and never re-downloaded. Model downloads from a Hugging Face repo let you pick which files to fetch, with progress and cancel. File downloads are accepted only from allowlisted hosts (Hugging Face and its CDN, GitHub and its release/raw hosts); Python packages come from PyPI / the PyTorch index.
+- **Real-time** — pick the model and speaker from the scanned list, change pitch/formant/index rate/gate/mix/noise reduction live while streaming, see an estimated latency breakdown (block + crossfade + measured inference), and optionally record the converted output to WAV. The upstream VST plugin is a separate Windows C++ project and is **not** integrated yet.
+- **Recording studio** — microphone selection, level meter, timer, pause/resume, per-take category/tag editing, and audio file import. Categories may be Persian; the training experiment name stays English letters/numbers/`-`/`_` because the engine uses it in file paths.
+
+---
+
 ## 🪟 Windows Installer
 
 Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
@@ -139,7 +150,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (66 tests)
+# Backend tests (80 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

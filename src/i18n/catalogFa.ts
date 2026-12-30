@@ -76,9 +76,21 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   },
   'pretrained-v2-f0': {
     name: 'وزن‌های پایه پیش‌آموزش‌دیده RVC v2 (با F0)',
-    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k. فایل‌های دستی v1/v2 با F0 و بدون F0 در assets/pretrained و assets/pretrained_v2 (از جمله زیرپوشه‌ها) شناسایی می‌شوند و دوباره دانلود نمی‌شوند؛ فقط v2 با F0 دانلودر داخل برنامه دارد و بقیه‌ی واریانت‌ها فقط دستی قابل تأمین‌اند.',
+    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k. فایل‌های دستی شناسایی می‌شوند و دوباره دانلود نمی‌شوند؛ برای دانلود همه‌ی واریانت‌های v1/v2 با F0 و بدون F0 از ریپوی رسمی upstream از بسته‌ی pretrained-all استفاده کنید.',
     whyRequired: 'وزن‌های شروع ضروری برای تنظیم دقیق (Fine-Tuning) مدل‌های جدید RVC v2.',
     downloadSourceLabel: 'HuggingFace · pretrained_v2',
+  },
+  'pretrained-all': {
+    name: 'همه‌ی واریانت‌های پیش‌آموزش‌دیده (v1/v2، با F0 و بدون F0)',
+    shortDescription: 'هر ۲۴ واریانت رسمی G/D (نسخه‌های v1 و v2، با F0 و بدون F0، در نرخ‌های 32k/40k/48k) به‌همراه بسته‌ی mute از ریپوی رسمی upstream در Hugging Face. فایل‌هایی که دستی گذاشته شده‌اند شناسایی می‌شوند و دوباره دانلود نمی‌شوند.',
+    whyRequired: 'تنظیم دقیق هر ترکیب نسخه/گام از جفت پیش‌آموزش‌دیده‌ی متناظرش شروع می‌شود.',
+    downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI',
+  },
+  'onnx-export': {
+    name: 'خروجی ONNX (onnx)',
+    shortDescription: 'کتابخانه‌ی گراف ONNX برای خروجی‌گرفتن و راستی‌آزمایی مدل ONNX با checker رسمی.',
+    whyRequired: 'فقط برای خروجی ONNX در کارگاه مدل لازم است.',
+    downloadSourceLabel: 'PyPI (pypi.org/project/onnx)',
   },
   'training-toolkit': {
     name: 'ابزارهای آموزش TensorBoard، SciPy، scikit-learn و Matplotlib',
@@ -131,8 +143,8 @@ export function localizeUnprobedText(enValue: string, locale: AppLocale): string
     'AVX2 / FMA check pending': 'در انتظار بررسی AVX2 / FMA',
     'Pending probe': 'در انتظار بررسی',
     'Awaiting GPU enumeration': 'در انتظار شناسایی کارت گرافیک',
-    'Run the system probe to detect CUDA, DirectML, XPU, or CPU.':
-      'برای تشخیص CUDA، DirectML، XPU یا CPU اسکن سیستم را اجرا کنید.',
+    'Run the system probe to detect CUDA, DirectML, or CPU.':
+      'برای تشخیص CUDA، DirectML یا CPU اسکن سیستم را اجرا کنید.',
     'Pending binary check': 'در انتظار بررسی فایل اجرایی',
     'Pending directory scan': 'در انتظار اسکن پوشه',
     'Awaiting backend status': 'در انتظار وضعیت بک‌اند',

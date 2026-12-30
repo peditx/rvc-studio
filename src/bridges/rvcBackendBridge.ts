@@ -10,6 +10,7 @@ import {
   ModelExtractParams,
   ModelMergeParams,
   ModelOnnxExportParams,
+  OneClickTrainingParams,
   RealtimeDeviceList,
   RealtimeParams,
   RealtimeSessionStatus,
@@ -154,16 +155,41 @@ export const rvcBackendBridge = {
     dispatch(`dependency.verify:${dependencyId}`, `/api/dependencies/${dependencyId}/verify`, {}),
   cancelDependencyOperation: (dependencyId: string) =>
     dispatch(`dependency.cancel:${dependencyId}`, `/api/dependencies/${dependencyId}/cancel`, {}),
+  installAllDependencies: (includeOptional: boolean, includeGpu: boolean) =>
+    dispatch('dependencies.install_all', '/api/dependencies/install-all', {includeOptional, includeGpu}),
+  cancelInstallAll: () =>
+    dispatch('dependencies.install_all.cancel', '/api/dependencies/install-all/cancel', {}),
+  dependencyProgress: () =>
+    dispatch('dependencies.progress', '/api/dependencies/progress', undefined, 'GET'),
 
   refreshModelInventory: () => dispatch('models.scan', '/api/models/inventory', undefined, 'GET'),
-  downloadVoiceModel: (source: string, name: string) =>
-    dispatch('models.download', '/api/models/download', {source, name}),
+  downloadVoiceModel: (source: string, name: string, files: string[] = []) =>
+    dispatch('models.download', '/api/models/download', {source, name, files}),
+  hfModelFiles: (repoId: string) =>
+    dispatch<{repoId: string; files: Array<{path: string; sizeBytes: number | null; sizeLabel: string}>}>(
+      'models.hf_files', '/api/models/hf-files', {repoId}),
+  modelDownloadStatus: () =>
+    dispatch('models.download.status', '/api/models/download/status', undefined, 'GET'),
+  cancelModelDownload: () =>
+    dispatch('models.download.cancel', '/api/models/download/cancel', {}),
+  mergeCheck: (modelAPath: string, modelBPath: string) =>
+    dispatch('ckpt.merge_check', '/api/models/merge-check', {modelAPath, modelBPath}),
+  updateModelInfo: (modelPath: string, info: string) =>
+    dispatch('ckpt.info', '/api/models/info', {modelPath, info}),
+  deleteModel: (modelPath: string) =>
+    dispatch('ckpt.delete', '/api/models/delete', {modelPath}),
+  renameModel: (modelPath: string, newName: string) =>
+    dispatch('ckpt.rename', '/api/models/rename', {modelPath, newName}),
+  importModel: (sourcePath: string, name: string, indexPath: string) =>
+    dispatch('ckpt.import', '/api/models/import', {sourcePath, name, indexPath}),
   runSingleVoiceConversion: (params: VoiceConversionParams) =>
     dispatch('inference.single', '/api/inference/convert', params),
   runBatchVoiceConversion: (params: BatchConversionParams) =>
     dispatch('inference.batch', '/api/inference/batch', params),
   cancelBatchVoiceConversion: () =>
     dispatch('inference.batch.cancel', '/api/inference/batch/cancel', {}),
+  cancelSingleVoiceConversion: () =>
+    dispatch('inference.single.cancel', '/api/inference/convert/cancel', {}),
 
   startRealtimeConversion: (params: RealtimeParams) =>
     dispatch('realtime.start', '/api/realtime/start', params),
@@ -175,6 +201,10 @@ export const rvcBackendBridge = {
       undefined,
       'GET',
     ),
+  realtimeLiveParams: (params: {
+    pitch: number; formantShift: number; indexRate: number; thresholdDb: number;
+    rmsMixRate: number; inputNoiseReduce: boolean; outputNoiseReduce: boolean;
+  }) => dispatch('realtime.params', '/api/realtime/params', params),
   realtimeStatus: () =>
     dispatch<RealtimeSessionStatus>(
       'realtime.status',
@@ -194,6 +224,8 @@ export const rvcBackendBridge = {
     ),
   downloadUvr5Model: (modelId: string) =>
     dispatch('uvr5.download_model', '/api/uvr5/download-model', {modelId}),
+  uvr5Status: () => dispatch('uvr5.status', '/api/uvr5/status', undefined, 'GET'),
+  cancelUvr5Separation: () => dispatch('uvr5.cancel', '/api/uvr5/cancel', {}),
 
   preprocessDataset: (params: DatasetPrepParams) =>
     dispatch('train.preprocess', '/api/training/preprocess', params),
@@ -201,6 +233,8 @@ export const rvcBackendBridge = {
     dispatch('train.extract', '/api/training/extract', params),
   startTraining: (params: TrainingParams) =>
     dispatch('train.start', '/api/training/start', params),
+  oneClickTraining: (params: OneClickTrainingParams) =>
+    dispatch('train.one_click', '/api/training/one-click', params),
   stopTraining: (expName: string) =>
     dispatch('train.stop', '/api/training/stop', {expName}),
   buildFeatureIndex: (params: IndexBuildParams) =>
@@ -222,6 +256,8 @@ export const rvcBackendBridge = {
     dispatch('recordings.select', '/api/recordings/select', {path, selected}),
   deleteRecording: (path: string) =>
     dispatch('recordings.delete', '/api/recordings/delete', {path}),
+  updateRecording: (path: string, category: string, tags: string) =>
+    dispatch('recordings.update', '/api/recordings/update', {path, category, tags}),
   sendRecordingsToDataset: (expName: string, category: string) =>
     dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category}),
 

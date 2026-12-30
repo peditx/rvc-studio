@@ -18,6 +18,7 @@ import {
   ModelInventoryEntry,
   PretrainedVariant,
   RvcSampleRate,
+  TrainingMode,
   RvcVersion,
 } from '../../types/rvc';
 import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
@@ -53,6 +54,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const [sampleRate, setSampleRate] = useState<RvcSampleRate>('40k');
   const [version, setVersion] = useState<RvcVersion>('v2');
   const [ifF0, setIfF0] = useState(true);
+  const [trainingMode, setTrainingMode] = useState<TrainingMode>('single');
 
   const [dataset, setDataset] = useState<
     Omit<DatasetPrepParams, 'expName' | 'sampleRate' | 'version' | 'ifF0'>
@@ -194,6 +196,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
       sampleRate,
       version,
       ifF0,
+      trainingMode,
       ...dataset,
     });
     onBridgeReceipt(res);
@@ -229,6 +232,39 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
       baseModelPath: baseMode === 'downloaded' ? baseModelPath : '',
       resumeMode: chosenResumeMode,
       buildIndexAfterTraining,
+      trainingMode,
+    });
+    if (!res.accepted && res.summary.includes('RESUME_CONFIRMATION_REQUIRED')) {
+      setResumePrompt(true);
+    }
+    onBridgeReceipt(res);
+  };
+
+  const handleOneClick = async (modeOverride?: '' | 'resume' | 'fresh') => {
+    const res = await rvcBackendBridge.oneClickTraining({
+      expName,
+      sampleRate,
+      version,
+      ifF0,
+      trainsetDir: dataset.trainsetDir,
+      cpuProcesses: dataset.cpuProcesses,
+      normalizeLoudness: dataset.normalizeLoudness,
+      maxSliceSeconds: dataset.maxSliceSeconds,
+      gpuIndices: features.gpuIndices,
+      speakerId,
+      totalEpoch,
+      saveEveryEpoch,
+      batchSize,
+      cacheDataInGpu,
+      saveOnlyLatest,
+      saveEveryWeights,
+      pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
+      pretrainedDPath: baseMode === 'scratch' ? '' : pretrainedDPath,
+      gpus,
+      baseModelPath: baseMode === 'downloaded' ? baseModelPath : '',
+      resumeMode: modeOverride ?? resumeMode,
+      trainingMode,
+      indexAlgorithm,
     });
     if (!res.accepted && res.summary.includes('RESUME_CONFIRMATION_REQUIRED')) {
       setResumePrompt(true);
@@ -251,6 +287,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
       version,
       featureDir,
       indexAlgorithm,
+      trainingMode,
     };
     const res = await rvcBackendBridge.buildFeatureIndex(payload);
     onBridgeReceipt(res);
@@ -351,6 +388,61 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
         </div>
       </div>
 
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5">
+        <div className="flex flex-wrap items-end gap-4">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              {tr('Training mode', 'حالت آموزش')}
+            </span>
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-md bg-zinc-100 dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429]">
+              <button
+                type="button"
+                onClick={() => setTrainingMode('single')}
+                className={`h-7 px-3 rounded text-xs font-medium transition-colors ${trainingMode === 'single' ? 'bg-white dark:bg-[#1E1E24] text-zinc-900 dark:text-zinc-100' : 'text-zinc-600 dark:text-zinc-400'}`}
+              >
+                {tr('Single speaker', 'تک‌گوینده')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrainingMode('multi')}
+                className={`h-7 px-3 rounded text-xs font-medium transition-colors ${trainingMode === 'multi' ? 'bg-white dark:bg-[#1E1E24] text-zinc-900 dark:text-zinc-100' : 'text-zinc-600 dark:text-zinc-400'}`}
+              >
+                {tr('Multi-speaker', 'چندگوینده')}
+              </button>
+            </div>
+          </div>
+          <p className="flex-1 min-w-64 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+            {trainingMode === 'multi'
+              ? tr(
+                  'Multi-speaker: the dataset folder holds one subfolder per speaker named Name_ID_Repeat (ID 0–109, e.g. Sara_0_2, Reza_5_1). Repeat duplicates that speaker in training; a separate retrieval index is built per speaker.',
+                  'چندگوینده: پوشه‌ی دیتاست برای هر گوینده یک زیرپوشه به شکل Name_ID_Repeat دارد (شناسه ۰ تا ۱۰۹، مثل Sara_0_2 و Reza_5_1). عدد Repeat آن گوینده را در آموزش تکرار می‌کند و برای هر گوینده ایندکس بازیابی جدا ساخته می‌شود.'
+                )
+              : tr(
+                  'One-click runs preprocessing, feature extraction, training and index building as one chain with stage/epoch progress above; Stop cancels the whole chain. Set the dataset folder and training options in the steps below first.',
+                  'آموزش یک‌کلیکه پیش‌پردازش، استخراج ویژگی، آموزش و ساخت ایندکس را زنجیره‌ای با پیشرفت مرحله/ایپاک در بالا اجرا می‌کند؛ توقف کل زنجیره را لغو می‌کند. اول پوشه‌ی دیتاست و گزینه‌های آموزش را در گام‌های زیر تنظیم کنید.'
+                )}
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void handleOneClick()}
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{tr('One-click training', 'آموزش یک‌کلیکه')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStopTraining()}
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>{tr('Stop', 'توقف')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {stageTabs.map((tab) => {
           const Icon = tab.icon;
@@ -392,10 +484,15 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
               label={tr('Training Audio Folder Path', 'پوشه فایل‌های صوتی آموزش')}
               value={dataset.trainsetDir}
               placeholder="/path/to/clean_speaker_dataset"
-              hint={tr(
-                'Folder containing clean, dry mono/stereo recordings of the target voice (10–30 min recommended).',
-                'پوشه حاوی ضبط‌های خشک و بدون اکو از صدای گوینده هدف (۱۰ تا ۳۰ دقیقه صوت تمیز پیشنهاد می‌شود).'
-              )}
+              hint={trainingMode === 'multi'
+                ? tr(
+                    'Root folder with one Name_ID_Repeat subfolder per speaker (ID 0–109).',
+                    'پوشه‌ی اصلی با یک زیرپوشه‌ی Name_ID_Repeat برای هر گوینده (شناسه ۰ تا ۱۰۹).'
+                  )
+                : tr(
+                    'Folder containing clean, dry mono/stereo recordings of the target voice (10–30 min recommended).',
+                    'پوشه حاوی ضبط‌های خشک و بدون اکو از صدای گوینده هدف (۱۰ تا ۳۰ دقیقه صوت تمیز پیشنهاد می‌شود).'
+                  )}
               onChange={(v) => setDataset((d) => ({...d, trainsetDir: v}))}
               onBrowseRequest={async () => {
                 const path = await pickFolder();
