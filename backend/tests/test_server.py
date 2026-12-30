@@ -399,13 +399,13 @@ class AdapterTests(unittest.TestCase):
         # only integrity-check files the app downloaded itself.
         with tempfile.TemporaryDirectory() as tmp:
             user_file = Path(tmp) / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
-            user_file.write_bytes(b"my own 7 GB pack, smaller bytes here")
+            with __import__("zipfile").ZipFile(user_file, "w") as bundle:
+                bundle.writestr("weights", b"my own pack, different size")
             entries = [("https://huggingface.co/baicai1145/pymss/resolve/main/x.ckpt", user_file, 999)]
             downloaded, skipped = server._download_pymss(entries, threading.Event())
             self.assertEqual(downloaded, [])
             self.assertEqual(skipped, [str(user_file)])
             self.assertTrue(user_file.is_file())  # never deleted
-            self.assertEqual(user_file.stat().st_size, len(b"my own 7 GB pack, smaller bytes here"))
 
 
     def test_cuda_install_uses_cu124_index(self):
@@ -776,6 +776,121 @@ class SyncRegressionTests(unittest.TestCase):
         self.assertIn("scipy", caught.exception.detail)
         self.assertIn("System & Dependencies", caught.exception.detail)
         launch.assert_not_called()
+
+    def test_truncated_model_file_is_not_installed_and_redownloads(self):
+        # A partial .pt left by an interrupted copy used to count as
+        # installed and be skipped by every later download.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "rmvpe.pt"
+            model.write_bytes(b"PK\x03\x04 truncated checkpoint without central directory")
+            self.assertFalse(server._file_looks_complete(model))
+            with mock.patch.object(server, "rmvpe_path", return_value=model):
+                with self.assertRaises(RuntimeError):
+                    server.verify_dependency("rmvpe-weights", load=False)
+            calls = []
+            def fake_stream(url, destination, event, expected_size=None):
+                calls.append(url)
+                with __import__("zipfile").ZipFile(destination, "w") as bundle:
+                    bundle.writestr("weights", b"ok")
+            with mock.patch.object(server, "_stream_download", fake_stream):
+                downloaded, skipped = server._download_files(
+                    [("https://huggingface.co/x/rmvpe.pt", model)], threading.Event())
+            self.assertEqual(downloaded, [str(model)])
+            self.assertEqual(skipped, [])
+            self.assertTrue(server._file_looks_complete(model))
+
+    def test_stream_download_resumes_and_names_the_host_on_failure(self):
+        import urllib.error
+        class FakeResponse:
+            status = 206
+            headers = {"Content-Length": "4"}
+            def __init__(self):
+                self.chunks = [b"data", b""]
+            def read(self, size):
+                return self.chunks.pop(0)
+            def geturl(self):
+                return "https://huggingface.co/x/model.bin"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "model.bin"
+            partial = Path(tmp) / "model.bin.part"
+            partial.write_bytes(b"1234")
+            requests = []
+            def fake_open(request, timeout=None):
+                requests.append(request)
+                if len(requests) == 1:
+                    raise urllib.error.URLError("connection reset")
+                return FakeResponse()
+            with mock.patch.object(server.DOWNLOAD_OPENER, "open", fake_open), \
+                    mock.patch.object(server.time, "sleep", lambda seconds: None):
+                server._stream_download(
+                    "https://huggingface.co/x/model.bin", destination,
+                    threading.Event(), expected_size=8)
+            self.assertEqual(destination.read_bytes(), b"1234data")
+            self.assertEqual(requests[-1].headers.get("Range"), "bytes=4-")
+            # A dead host produces a readable message naming host and file.
+            def dead_open(request, timeout=None):
+                raise urllib.error.URLError("Name or service not known")
+            with mock.patch.object(server.DOWNLOAD_OPENER, "open", dead_open), \
+                    mock.patch.object(server.time, "sleep", lambda seconds: None):
+                with self.assertRaises(RuntimeError) as caught:
+                    server._stream_download(
+                        "https://huggingface.co/x/model.bin", Path(tmp) / "other.bin",
+                        threading.Event())
+            self.assertIn("huggingface.co", str(caught.exception))
+            self.assertIn("model.bin", str(caught.exception))
+
+    def test_dependency_operations_run_one_at_a_time(self):
+        # Parallel pip installs into one runtime corrupt each other; a
+        # second operation is a readable 409 naming the active one.
+        server.DOWNLOADS["training-toolkit"] = threading.Event()
+        try:
+            with self.assertRaises(server.HTTPException) as caught:
+                server.download_dependency("rmvpe-weights")
+            with self.assertRaises(server.HTTPException):
+                server.download_pymss_weights(["vocals-bs-roformer-368"])
+        finally:
+            server.DOWNLOADS.pop("training-toolkit")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("training-toolkit", caught.exception.detail)
+        self.assertIn("already downloading/installing", caught.exception.detail)
+
+    def test_module_version_mismatch_is_not_verified_and_pip_index_is_scoped(self):
+        # An old SciPy used to show green: presence is not compatibility.
+        def fake_version(distribution):
+            return {"tensorboard": "2.19.0", "scipy": "1.10.0",
+                    "scikit-learn": "1.6.0", "matplotlib": "3.8.2"}[distribution]
+        with mock.patch.object(server.importlib.util, "find_spec", return_value=object()), \
+                mock.patch.object(server.importlib.metadata, "version", fake_version):
+            with self.assertRaises(RuntimeError) as caught:
+                server.verify_dependency("training-toolkit", load=False)
+        self.assertIn("scipy 1.10.0", str(caught.exception))
+        # Non-torch packs must not drag in the PyTorch wheel index: when
+        # download.pytorch.org is slow/filtered they stalled for nothing.
+        captured = {}
+        class FakeProcess:
+            returncode = 0
+            def poll(self):
+                return 0
+            def wait(self):
+                return 0
+            def kill(self):
+                pass
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            return FakeProcess()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+                mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                mock.patch.object(server, "verify_dependency", return_value={"verified": True}):
+            server._install_python_packages("training-toolkit", threading.Event())
+        self.assertNotIn(server.CPU_TORCH_INDEX, captured["command"])
+        self.assertNotIn("--extra-index-url", captured["command"])
+        self.assertIn("scipy>=1.13.1,<2", captured["command"])
 
     def test_missing_auto_matched_index_turns_retrieval_off(self):
         cli = types.ModuleType("infer.cli")

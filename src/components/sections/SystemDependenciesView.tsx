@@ -440,6 +440,10 @@ export function SystemDependenciesView({
               <DependencyRowCard
                 key={dep.item.id}
                 dep={dep}
+                anyOperationActive={evaluatedDependencies.some(
+                  (other) =>
+                    other.lifecycleState === 'downloading' || other.lifecycleState === 'installing'
+                )}
                 isExpanded={isExpanded}
                 onToggleExpand={() => toggleExpand(dep.item.id)}
                 onBridgeReceipt={onBridgeReceipt}
@@ -454,6 +458,7 @@ export function SystemDependenciesView({
 
 interface DependencyRowCardProps {
   dep: DependencyRuntimeView;
+  anyOperationActive: boolean;
   isExpanded: boolean;
   onToggleExpand: () => void;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
@@ -461,6 +466,7 @@ interface DependencyRowCardProps {
 
 function DependencyRowCard({
   dep,
+  anyOperationActive,
   isExpanded,
   onToggleExpand,
   onBridgeReceipt,
@@ -485,6 +491,10 @@ function DependencyRowCard({
   const [busy, setBusy] = useState(false);
   const isActive =
     busy || dep.lifecycleState === 'downloading' || dep.lifecycleState === 'installing';
+  // Dependency operations run one at a time in the backend (parallel pip
+  // installs corrupt each other); while another row is busy this row's
+  // buttons stay visible but disabled instead of producing a 409 error.
+  const blockedByOther = anyOperationActive && !isActive;
   const installOptions = () => {
     const paths = manualWheelPath.split(/[;,\n]/).map((v) => v.trim()).filter(Boolean);
     const options: {localWheelPaths?: string[]; indexUrl?: string} = {};
@@ -589,6 +599,7 @@ function DependencyRowCard({
                   <button
                     type="button"
                     onClick={handleDownload}
+                    disabled={blockedByOther}
                     className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] bg-zinc-50 dark:bg-[#16161B] text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#1E1E24] transition-colors whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -597,6 +608,7 @@ function DependencyRowCard({
                   <button
                     type="button"
                     onClick={handleInstall}
+                    disabled={blockedByOther}
                     className="h-8 px-3.5 inline-flex items-center gap-1.5 rounded-md bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white text-xs font-semibold transition-colors whitespace-nowrap"
                   >
                     <HardDriveDownload className="w-3.5 h-3.5" />
@@ -629,6 +641,7 @@ function DependencyRowCard({
                 <button
                   type="button"
                   onClick={handleUpdateOrRepair}
+                  disabled={blockedByOther}
                   className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] bg-zinc-50 dark:bg-[#16161B] text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#1E1E24] transition-colors whitespace-nowrap"
                 >
                   <Wrench className="w-3.5 h-3.5" />
@@ -641,7 +654,8 @@ function DependencyRowCard({
               <button
                 type="button"
                 onClick={handleUpdateOrRepair}
-                className="h-8 px-3.5 inline-flex items-center gap-1.5 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                disabled={blockedByOther}
+                className="h-8 px-3.5 disabled:opacity-50 inline-flex items-center gap-1.5 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors whitespace-nowrap"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>{tr('Update', 'بروزرسانی')}</span>
@@ -653,6 +667,7 @@ function DependencyRowCard({
                 <button
                   type="button"
                   onClick={handleInstall}
+                  disabled={blockedByOther}
                   className="h-8 px-3.5 inline-flex items-center gap-1.5 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors whitespace-nowrap"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
@@ -672,7 +687,8 @@ function DependencyRowCard({
               <button
                 type="button"
                 onClick={handleUpdateOrRepair}
-                className="h-8 px-3.5 inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-500/15 transition-colors whitespace-nowrap"
+                disabled={blockedByOther}
+                className="h-8 px-3.5 disabled:opacity-50 inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-500/15 transition-colors whitespace-nowrap"
               >
                 <Wrench className="w-3.5 h-3.5" />
                 <span>{tr('Repair / Switch Build', 'تعمیر / تغییر نسخه')}</span>

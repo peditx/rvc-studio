@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -1195,7 +1196,7 @@ def _pymss_entries(model_ids):
 
 
 def _download_pymss(entries, event, force=False):
-    downloaded, skipped = _download_files([(url, dest) for url, dest, _ in entries], event, force)
+    downloaded, skipped = _download_files(entries, event, force)
     downloaded_paths = set(downloaded)
     for url, dest, size in entries:
         # Pinned sizes are an integrity check for files THIS app downloaded.
@@ -1211,8 +1212,13 @@ def _download_pymss(entries, event, force=False):
 def download_pymss_weights(model_ids, force=False):
     ensure_dirs()
     with DOWNLOADS_LOCK:
-        if "uvr5-weights-pack" in DOWNLOADS:
-            raise HTTPException(409, "A PyMSS weight download is already running")
+        if DOWNLOADS:
+            active = next(iter(DOWNLOADS))
+            raise HTTPException(
+                409,
+                f"{active} is already downloading/installing; dependency "
+                "operations run one at a time, wait for it or cancel it first.",
+            )
         event = threading.Event()
         DOWNLOADS["uvr5-weights-pack"] = event
     try:
@@ -1233,7 +1239,7 @@ def uvr5_models():
         for url, dest, size in _pymss_entries([model_id]):
             # Readiness is existence-based on purpose: weights the user placed
             # themselves may differ in size from the catalog originals.
-            ready = dest.is_file() and dest.stat().st_size > 0
+            ready = _file_looks_complete(dest)
             if not ready:
                 missing.append(dest.name)
                 download_bytes += size or 0
@@ -1843,47 +1849,155 @@ DOWNLOAD_OPENER = urllib.request.build_opener(SafeRedirectHandler())
 
 def _check_cancel(event):
     if event.is_set():
-        raise HTTPException(409, "Dependency operation cancelled; the active partial file was removed, completed files may remain")
+        raise HTTPException(
+            409,
+            "Dependency operation cancelled; completed files remain and the "
+            "partial file is kept so the next download can resume it",
+        )
 
 
-def _stream_download(url, destination, event, max_bytes=2 * 1024**3):
+def _file_looks_complete(path, expected_size=None):
+    """Cheap completeness check so a truncated model is never 'installed'.
+
+    Existence alone is not enough: an interrupted copy or an old partial
+    file used to be skipped by every later download and reported ready.
+    Torch checkpoints and mute.zip are zip archives, so a missing central
+    directory (the usual truncation signature) is detectable without
+    loading the model. User-provided files of a different size still pass
+    as long as the archive structure is intact.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        if expected_size is not None and path.stat().st_size != expected_size:
+            return False
+        suffix = path.suffix.lower()
+        if suffix in {".zip", ".pt", ".pth", ".ckpt"}:
+            return zipfile.is_zipfile(path)
+        if suffix == ".json":
+            json.loads(path.read_text(encoding="utf-8"))
+        elif suffix == ".exe":
+            with path.open("rb") as handle:
+                return handle.read(2) == b"MZ"
+        elif suffix in {".yaml", ".yml"}:
+            path.read_text(encoding="utf-8")
+        return True
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+
+
+def _download_error(url, error):
+    host = urllib.parse.urlparse(url).hostname or url
+    name = Path(urllib.parse.urlparse(url).path).name or host
+    if isinstance(error, urllib.error.HTTPError):
+        reason = f"HTTP {error.code} {error.reason}"
+        if error.code == 429:
+            reason += " (rate limited by the host; wait a few minutes and retry)"
+    elif isinstance(error, urllib.error.URLError):
+        reason = str(error.reason)
+    else:
+        reason = f"{type(error).__name__}: {error}"
+    return RuntimeError(
+        f"Could not download {name} from {host}: {reason}. "
+        "Check the internet connection (and proxy/VPN if this host is "
+        "filtered on your network), then retry; completed files are kept "
+        "and the partial file resumes where it stopped."
+    )
+
+
+def _stream_download(url, destination, event, max_bytes=2 * 1024**3, expected_size=None):
+    """Download with resume and bounded retries on transient failures.
+
+    Model hosts are slow or intermittently unreachable on some networks;
+    deleting the partial file and failing the whole pack on the first
+    hiccup made large weights practically undownloadable there.
+    """
     _validate_remote_url(url)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".part")
-    try:
+    last_error = None
+    for attempt in range(3):
         _check_cancel(event)
-        with DOWNLOAD_OPENER.open(url, timeout=45) as response, temporary.open("wb") as output:
-            _validate_remote_url(response.geturl())
-            length = int(response.headers.get("Content-Length", "0"))
-            if length > max_bytes:
-                raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
-            total = 0
-            while True:
-                _check_cancel(event)
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit")
-                output.write(chunk)
+        offset = temporary.stat().st_size if temporary.is_file() else 0
+        if expected_size is not None and offset > expected_size:
+            temporary.unlink(missing_ok=True)
+            offset = 0
+        headers = {"User-Agent": "PeDitX-RVC-Studio/0.1.14", "Accept": "*/*"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with DOWNLOAD_OPENER.open(request, timeout=30) as response:
+                _validate_remote_url(response.geturl())
+                status = getattr(response, "status", 200)
+                if offset and status == 200:
+                    offset = 0  # server ignored the Range header; start over
+                length = response.headers.get("Content-Length")
+                try:
+                    length = int(length) if length is not None else None
+                except ValueError:
+                    length = None
+                total_expected = offset + length if length is not None else expected_size
+                if total_expected is not None and total_expected > max_bytes:
+                    raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit: {url}")
+                total = offset
+                with temporary.open("ab" if offset else "wb") as output:
+                    while True:
+                        _check_cancel(event)
+                        chunk = response.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError(f"Download exceeds the {max_bytes}-byte safety limit: {url}")
+                        output.write(chunk)
             if total == 0:
                 raise RuntimeError(f"Downloaded an empty file: {url}")
-            if length and total != length:
-                raise RuntimeError(f"Download was cut off ({total} of {length} bytes): {url}")
-        os.replace(temporary, destination)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+            if total_expected is not None and total != total_expected:
+                raise ConnectionError(f"download cut off at {total} of {total_expected} bytes")
+            if expected_size is not None and total != expected_size:
+                temporary.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{destination.name} failed size verification "
+                    f"(expected {expected_size} bytes, got {total}); the corrupt file was removed"
+                )
+            os.replace(temporary, destination)
+            return
+        except HTTPException:
+            raise  # cancellation: keep the partial file for resume
+        except urllib.error.HTTPError as error:
+            if error.code == 416 and offset:
+                # Range past the end: the partial file may already be whole.
+                if expected_size is not None and offset == expected_size:
+                    os.replace(temporary, destination)
+                    return
+                temporary.unlink(missing_ok=True)
+                last_error = error
+                continue
+            if error.code not in {408, 429} and error.code < 500:
+                raise _download_error(url, error) from error
+            last_error = error
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as error:
+            last_error = error
+        if attempt < 2:
+            for _ in range(10 * (attempt + 1)):
+                _check_cancel(event)
+                time.sleep(0.2)
+    raise _download_error(url, last_error) from last_error
 
 
 def _download_files(files, event, force=False):
     downloaded, skipped = [], []
-    for url, destination in files:
-        if destination.is_file() and destination.stat().st_size and not force:
+    for entry in files:
+        url, destination = entry[0], entry[1]
+        expected_size = entry[2] if len(entry) > 2 else None
+        # A structurally complete file is kept even at a different size:
+        # weights the user placed themselves are never overwritten. The
+        # pinned size only integrity-checks files this app downloads.
+        if not force and _file_looks_complete(destination):
             skipped.append(str(destination))
             continue
-        _stream_download(url, destination, event)
+        _stream_download(url, destination, event, expected_size=expected_size)
         downloaded.append(str(destination))
     return downloaded, skipped
 
@@ -1955,7 +2069,6 @@ def extract_ffmpeg_archive(archive, destination_dir, event=None):
 
 def _install_mute_bundle(event):
     archive = DATA_DIR / "downloads/mute.zip"
-    import zipfile
     with zipfile.ZipFile(archive) as bundle:
         if sum(member.file_size for member in bundle.infolist()) > 1024**3:
             raise RuntimeError("Mute archive exceeds the extraction safety limit")
@@ -2024,8 +2137,16 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
     if opts["localWheelPaths"]:
         command += opts["localWheelPaths"]
     else:
-        index_url = opts["indexUrl"] or MODULE_INDEX_URLS.get(dependency_id, CPU_TORCH_INDEX)
-        command += ["--extra-index-url", index_url, *MODULE_DEPENDENCIES[dependency_id]]
+        # Only the PyTorch builds need the PyTorch wheel index. Adding it
+        # to every pack made unrelated installs (SciPy, Faiss, ...) stall
+        # or fail whenever download.pytorch.org was slow or filtered,
+        # even though those packages come from PyPI.
+        index_url = opts["indexUrl"] or MODULE_INDEX_URLS.get(dependency_id)
+        if dependency_id == "pytorch-core" and not opts["indexUrl"]:
+            index_url = CPU_TORCH_INDEX
+        if index_url:
+            command += ["--extra-index-url", index_url]
+        command += MODULE_DEPENDENCIES[dependency_id]
     log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb") as log:
@@ -2035,12 +2156,17 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
                 _check_cancel(event)
                 time.sleep(0.5)
         except BaseException:
-            process.kill()
-            process.wait()
+            _kill_tree(process)
             raise
     if process.returncode != 0:
-        tail = log_path.read_bytes()[-800:].decode("utf-8", "replace")
-        raise RuntimeError(f"pip install failed for {dependency_id} (exit code {process.returncode}):\n{tail}")
+        tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
+        raise RuntimeError(
+            f"pip install failed for {dependency_id} (exit code {process.returncode}). "
+            "If the log shows connection timeouts, the package index "
+            "(pypi.org / download.pytorch.org) may be slow or filtered on "
+            f"this network; check the connection or proxy/VPN and retry. "
+            f"Full log: {log_path}\n{tail}"
+        )
     # Newly installed packages live in site-packages; drop import caches so
     # verification (and later inference) sees them in this long-running server.
     importlib.invalidate_caches()
@@ -2050,11 +2176,16 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
 def download_dependency(dependency_id, force=False, options=None):
     ensure_dirs()
     with DOWNLOADS_LOCK:
-        if dependency_id in DOWNLOADS:
+        if DOWNLOADS:
+            # One mutating operation at a time: parallel pip installs into
+            # the same runtime corrupt each other's packages, and parallel
+            # model downloads saturate a slow connection into timeouts.
+            active = next(iter(DOWNLOADS))
             raise HTTPException(
                 409,
-                f"{dependency_id} is already downloading/installing; "
-                "wait for it to finish or cancel it first.",
+                f"{active} is already downloading/installing; dependency "
+                "operations run one at a time, wait for it to finish or "
+                "cancel it first.",
             )
         event = threading.Event()
         DOWNLOADS[dependency_id] = event
@@ -2073,8 +2204,17 @@ def download_dependency(dependency_id, force=False, options=None):
             downloaded, skipped = _download_files(_dependency_files(dependency_id), event, force)
             if dependency_id == "pretrained-v2-f0":
                 _install_mute_bundle(event)
+        # A download is only a success when the result verifies on disk;
+        # never report installed for files that are missing or truncated.
+        try:
+            verification = verify_dependency(dependency_id, load=False)
+        except Exception as error:
+            raise RuntimeError(
+                f"{dependency_id} download finished but verification failed: {error}"
+            ) from error
         return {
             "dependencyId": dependency_id, "downloaded": downloaded, "skipped": skipped,
+            "verification": verification,
             "restartRequired": False, "cancelled": False,
         }
     except urllib.error.URLError as error:
@@ -2085,10 +2225,66 @@ def download_dependency(dependency_id, force=False, options=None):
 
 
 def _require_files(paths):
-    missing = [str(path) for path in paths if not path.is_file() or path.stat().st_size == 0]
+    missing = [str(path) for path in paths if not _file_looks_complete(path)]
     if missing:
-        raise RuntimeError(f"Missing or empty files: {missing}")
+        raise RuntimeError(f"Missing or incomplete files: {missing}")
     return [str(path) for path in paths]
+
+
+# Module -> (distribution, version spec) actually required on disk. The
+# status check used to accept any importable name at any version, so an
+# old or half-installed pack showed green and failed later at runtime.
+MODULE_CHECKS = {
+    "pytorch-core": [("torch", "torch", "==2.4.1"), ("torchaudio", "torchaudio", "==2.4.1"),
+                     ("numpy", "numpy", ">=1.26.4,<2")],
+    "fairseq-core": [("transformers", "transformers", ">=4.49.0,<4.50")],
+    "faiss-index": [("faiss", "faiss-cpu", ">=1.13.0,<2")],
+    "pitch-extractors-pack": [("parselmouth", "praat-parselmouth", ">=0.4.5,<1"),
+                              ("torchfcpe", "torchfcpe", ">=0.0.4,<0.1"),
+                              ("hyper_connections", "hyper-connections", ">=0.1.8,<0.4.3")],
+    "training-toolkit": [("tensorboard", "tensorboard", ">=2.19.0"),
+                         ("scipy", "scipy", ">=1.13.1,<2"),
+                         ("sklearn", "scikit-learn", ">=1.6.0,<2"),
+                         ("matplotlib", "matplotlib", ">=3.8.2,<4")],
+    "cuda-pytorch-wheel": [("torch", "torch", "==2.4.1")],
+    "directml-runtime": [("torch_directml", "torch-directml", "==0.2.5.dev240914")],
+    "librosa-soundfile": [("librosa", "librosa", ">=0.10.2,<0.11"),
+                          ("soundfile", "soundfile", ">=0.13.0,<1"),
+                          ("av", "av", ">=15.1.0,<16"),
+                          ("ffmpeg", "ffmpeg-python", ">=0.2.0,<1"),
+                          ("yaml", "PyYAML", ">=6.0"),
+                          ("tqdm", "tqdm", ">=4.67.0,<5")],
+    "sounddevice-portaudio": [("sounddevice", "sounddevice", ">=0.5.0,<1")],
+    "fcpe-realtime-weights": [("torchfcpe", "torchfcpe", ">=0.0.4,<0.1"),
+                              ("hyper_connections", "hyper-connections", ">=0.1.8,<0.4.3")],
+}
+
+
+def _version_key(version):
+    parts = []
+    for piece in re.split(r"[.+!_-]", str(version)):
+        parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+    return parts
+
+
+def _spec_satisfied(version, spec):
+    # Local version labels (+cpu/+cu124) are build flavour, not ordering.
+    base = str(version).split("+")[0]
+    for clause in spec.split(","):
+        clause = clause.strip()
+        for operator in ("==", ">=", "<=", ">", "<"):
+            if clause.startswith(operator):
+                wanted = clause[len(operator):]
+                left, right = _version_key(base), _version_key(wanted)
+                length = max(len(left), len(right))
+                left += [(0, 0, "")] * (length - len(left))
+                right += [(0, 0, "")] * (length - len(right))
+                ok = {"==": left == right, ">=": left >= right, "<=": left <= right,
+                      ">": left > right, "<": left < right}[operator]
+                if not ok:
+                    return False
+                break
+    return True
 
 
 def verify_dependency(dependency_id, load=True):
@@ -2104,9 +2300,16 @@ def verify_dependency(dependency_id, load=True):
     elif dependency_id == "rmvpe-weights":
         checks["files"] = _require_files([rmvpe_path()])
     elif dependency_id == "pretrained-v2-f0":
+        # The mute bundle is part of this dependency: without it training
+        # stops later even though all six checkpoints are present.
+        mute = ENGINE_DIR / "logs/mute"
         checks["files"] = _require_files([
-            ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
-            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
+            *[ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
+              for kind in ("G", "D") for rate in ("32k", "40k", "48k")],
+            mute / "0_gt_wavs/mute40k.wav",
+            mute / "3_feature768/mute.npy",
+            mute / "2a_f0/mute.wav.npy",
+            mute / "2b-f0nsf/mute.wav.npy",
         ])
     elif dependency_id == "ffmpeg-ffprobe":
         for binary in ("ffmpeg", "ffprobe"):
@@ -2120,23 +2323,25 @@ def verify_dependency(dependency_id, load=True):
     elif dependency_id == "uvr5-weights-pack":
         checks["files"] = _require_files([pymss_root() / name for name in PYMSS_REQUIRED_FILES])
     else:
-        modules = {
-            "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],
-            "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
-            "training-toolkit": ["tensorboard", "scipy", "sklearn", "matplotlib"], "cuda-pytorch-wheel": ["torch"],
-            "directml-runtime": ["torch_directml"],
-            "librosa-soundfile": ["librosa", "soundfile", "av", "ffmpeg", "yaml", "tqdm"],
-            "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
-        }[dependency_id]
-        for name in modules:
-            if not load:
-                if importlib.util.find_spec(name) is None:
-                    raise ImportError(f"No module named '{name}'")
-                distribution = {"torch": "torch", "torchaudio": "torchaudio"}.get(name)
-                checks[name] = importlib.metadata.version(distribution) if distribution else "installed"
-                continue
-            module = importlib.import_module(name)
-            checks[name] = str(getattr(module, "__version__", "import OK"))
+        for name, distribution, spec in MODULE_CHECKS[dependency_id]:
+            if not load and importlib.util.find_spec(name) is None:
+                raise ImportError(f"No module named '{name}'")
+            try:
+                version = importlib.metadata.version(distribution)
+            except importlib.metadata.PackageNotFoundError:
+                raise ImportError(
+                    f"Package '{distribution}' is not installed (module '{name}' is a leftover)"
+                ) from None
+            if not _spec_satisfied(version, spec):
+                raise RuntimeError(
+                    f"{distribution} {version} is installed but {spec} is required; "
+                    "repair this dependency to reinstall it"
+                )
+            if load:
+                module = importlib.import_module(name)
+                checks[name] = str(getattr(module, "__version__", version))
+            else:
+                checks[name] = version
         if dependency_id == "cuda-pytorch-wheel":
             # Disk truth, not the live module: the probe imports torch into this
             # long-running server, so sys.modules can still hold the previous
