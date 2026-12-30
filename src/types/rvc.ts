@@ -473,6 +473,9 @@ export interface RecordingEntry {
   createdIso: string;
   sizeLabel: string;
   durationSeconds: number | null;
+  // True when the take is registered in place from the user's own folder;
+  // the backend always sends it (False for takes inside recordingsRoot).
+  external: boolean;
 }
 
 export interface VoiceProjectCategory {
