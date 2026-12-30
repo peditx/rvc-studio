@@ -10,7 +10,7 @@ import {
   evaluateDependencyForProfile,
 } from './data/dependencyCatalog';
 import {BridgeDispatchResult, rvcBackendBridge} from './bridges/rvcBackendBridge';
-import {DependencyProgressPayload, DependencyStatusMap, SystemProfile, WorkspaceSectionId} from './types/rvc';
+import {DependencyProgressPayload, DependencyStatusMap, SystemProfile, VoiceProfile, WorkspaceSectionId} from './types/rvc';
 import {WorkstationShell} from './components/layout/WorkstationShell';
 import {VoiceConversionView} from './components/sections/VoiceConversionView';
 import {RealtimeView} from './components/sections/RealtimeView';
@@ -24,6 +24,14 @@ import {SystemDependenciesView} from './components/sections/SystemDependenciesVi
 import {GlobalSettingsView} from './components/sections/GlobalSettingsView';
 import {OrbOperationMode} from './components/shared/AcousticParticleOrb';
 import {AppLocale, LanguageProvider, setGlobalLocaleSnapshot} from './i18n/translations';
+import {
+  StorageState,
+  dismissLegacyMigration,
+  getStorageState,
+  pickFolder,
+  restartBackend,
+  setDataDir,
+} from './bridges/desktopBridge';
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<WorkspaceSectionId>('start');
@@ -52,6 +60,13 @@ export default function App() {
   const [trainingHandoff, setTrainingHandoff] = useState<{expName: string; datasetDir: string; nonce: number} | null>(null);
   const [cloneSelection, setCloneSelection] = useState<{modelPath: string; indexPath: string; nonce: number} | null>(null);
   const [mixHandoff, setMixHandoff] = useState<{vocalPath?: string; instrumentalPath?: string; nonce: number} | null>(null);
+  const [storageState, setStorageState] = useState<StorageState | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [storageError, setStorageError] = useState('');
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>([]);
+  const [activeVoiceProfileId, setActiveVoiceProfileId] = useState('');
+  const activeVoiceProfile =
+    voiceProfiles.find((profile) => profile.id === activeVoiceProfileId) ?? null;
   const pulseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -156,6 +171,98 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Storage choice comes before any install: on first run the shell does
+  // not start the backend (no runtime download, no pip) until the user
+  // picks where everything heavy lives. If heavy data still sits in the
+  // old default folder after a drive was chosen, offer the migration.
+  const refreshStorageState = async () => {
+    try {
+      setStorageState(await getStorageState());
+    } catch {
+      setStorageState(null);
+    }
+  };
+
+  useEffect(() => {
+    void refreshStorageState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const refreshVoiceProfiles = async () => {
+    const receipt = await rvcBackendBridge.listProfiles();
+    const payload = receipt.payloadPreview as
+      | {profiles?: VoiceProfile[]; activeProfileId?: string}
+      | undefined;
+    if (receipt.accepted && payload?.profiles) {
+      setVoiceProfiles(payload.profiles);
+      setActiveVoiceProfileId(payload.activeProfileId ?? payload.profiles[0]?.id ?? '');
+    }
+  };
+
+  useEffect(() => {
+    void refreshVoiceProfiles();
+    const timer = window.setInterval(() => {
+      if (!voiceProfiles.length) void refreshVoiceProfiles();
+    }, 3000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceProfiles.length]);
+
+  const handleSelectVoiceProfile = async (id: string) => {
+    setActiveVoiceProfileId(id);
+    await rvcBackendBridge.setActiveProfile(id);
+  };
+
+  const handleCreateVoiceProfile = async () => {
+    const name = window.prompt(
+      locale === 'fa' ? 'نام پروفایل تازه (مثلاً نام خواننده):' : 'New profile name (e.g. the singer’s name):',
+    );
+    if (!name?.trim()) return;
+    const receipt = await rvcBackendBridge.createProfile(name.trim());
+    handleBridgeReceipt(receipt);
+    await refreshVoiceProfiles();
+  };
+
+  const handleRenameVoiceProfile = async () => {
+    if (!activeVoiceProfile) return;
+    const name = window.prompt(
+      locale === 'fa' ? 'نام تازه‌ی پروفایل:' : 'New profile name:',
+      activeVoiceProfile.name,
+    );
+    if (!name?.trim()) return;
+    const receipt = await rvcBackendBridge.renameProfile(activeVoiceProfile.id, name.trim());
+    handleBridgeReceipt(receipt);
+    await refreshVoiceProfiles();
+  };
+
+  const applyStorageChoice = async (path: string, moveExisting: boolean) => {
+    setStorageBusy(true);
+    setStorageError('');
+    try {
+      await setDataDir(path, moveExisting);
+      await restartBackend();
+      await refreshStorageState();
+      void refreshDependencyStatuses();
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : String(error));
+      // The shell stops the backend before copying; bring it back on the
+      // previous location if the change did not complete.
+      try {
+        await restartBackend();
+      } catch {
+        /* first run: backend stays waiting for the choice */
+      }
+      await refreshStorageState();
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const handleChooseStorageFolder = async () => {
+    const chosen = await pickFolder();
+    if (chosen) await applyStorageChoice(chosen, true);
+  };
+
   useEffect(() => {
     if (activeSection !== 'system-dependencies') return;
     void refreshDependencyStatuses();
@@ -195,6 +302,123 @@ export default function App() {
         dependencyMissingCount={missingDependencyCount}
         orbMode={orbMode}
       >
+        {storageState && (!storageState.chosen || storageState.legacyMigrationPending) && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-500/50 bg-amber-50 dark:bg-[#171208] p-4 space-y-3 text-sm"
+          >
+            {!storageState.chosen ? (
+              <>
+                <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                  {locale === 'fa'
+                    ? 'اول بگو همه‌چیز کجا نصب شود'
+                    : 'First, choose where everything installs'}
+                </p>
+                <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                  {locale === 'fa'
+                    ? `هنوز هیچ چیزی نصب نشده است. ران‌تایم پایتون، موتور، وابستگی‌ها، مدل‌ها، دیتاست و کش‌ها همه در پوشه‌ای می‌روند که انتخاب می‌کنی؛ اگر درایو دیگری می‌خواهی (مثلاً E:) همین حالا انتخابش کن تا هیچ نصب سنگینی روی C: نرود. پوشه‌ی پیش‌فرض فعلی: ${storageState.defaultDir}${storageState.legacyPresent ? ' — داده‌ی قبلی هم در همین پوشه هست و با انتخاب پوشه‌ی تازه به آنجا کپی می‌شود (چیزی حذف نمی‌شود).' : ''}`
+                    : `Nothing is installed yet. The Python runtime, engine, dependencies, models, datasets and caches all go into the folder you choose; pick another drive (e.g. E:) now so no heavy install lands on C:. Current default folder: ${storageState.defaultDir}${storageState.legacyPresent ? ' — existing data is in that folder and will be copied to the new one (nothing is deleted).' : ''}`}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={storageBusy}
+                    onClick={() => void handleChooseStorageFolder()}
+                    className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {storageBusy
+                      ? locale === 'fa' ? 'در حال انجام…' : 'Working…'
+                      : locale === 'fa' ? 'انتخاب پوشه (مثلاً روی E:)' : 'Choose a folder (e.g. on E:)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={storageBusy}
+                    onClick={() => void applyStorageChoice(storageState.defaultDir, false)}
+                    className="h-9 px-4 rounded-md border border-zinc-300 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 disabled:opacity-50"
+                  >
+                    {locale === 'fa' ? 'همین پوشه‌ی پیش‌فرض' : 'Use the default folder'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                  {locale === 'fa'
+                    ? 'داده‌ی قبلی هنوز در پوشه‌ی قدیمی است'
+                    : 'Existing data is still in the old folder'}
+                </p>
+                <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                  {locale === 'fa'
+                    ? `محل انتخابی تو ${storageState.currentDir} است، ولی ران‌تایم/موتور/مدل‌های قبلی در ${storageState.legacyDir} مانده‌اند. آن‌ها را به محل انتخابی کپی کنم تا دوباره دانلود نشوند؟ چیزی از پوشه‌ی قبلی حذف نمی‌شود و از این پس هیچ نصب سنگینی روی درایو قبلی نمی‌رود.`
+                    : `Your chosen location is ${storageState.currentDir}, but the previous runtime/engine/models are still in ${storageState.legacyDir}. Copy them to the chosen location so they are not downloaded again? Nothing is deleted from the old folder, and no heavy install will go to the old drive from now on.`}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={storageBusy}
+                    onClick={() => void applyStorageChoice(storageState.currentDir, true)}
+                    className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {storageBusy
+                      ? locale === 'fa' ? 'در حال کپی…' : 'Copying…'
+                      : locale === 'fa' ? 'کپی کن به محل انتخابی' : 'Copy to the chosen location'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={storageBusy}
+                    onClick={() => void dismissLegacyMigration().then(refreshStorageState)}
+                    className="h-9 px-4 rounded-md border border-zinc-300 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 disabled:opacity-50"
+                  >
+                    {locale === 'fa' ? 'نه، لازم نیست' : 'No, not needed'}
+                  </button>
+                </div>
+              </>
+            )}
+            {storageError && (
+              <p className="text-xs text-red-600 dark:text-red-400" dir="auto">{storageError}</p>
+            )}
+          </div>
+        )}
+        {voiceProfiles.length > 0 && (
+          <div className="rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] px-4 py-3 flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              {locale === 'fa' ? 'پروفایل صدا:' : 'Voice profile:'}
+            </span>
+            <select
+              value={activeVoiceProfileId}
+              onChange={(event) => void handleSelectVoiceProfile(event.target.value)}
+              className="h-9 min-w-44 rounded-md border border-zinc-300 dark:border-zinc-700 bg-transparent px-2 text-zinc-900 dark:text-zinc-100"
+              aria-label={locale === 'fa' ? 'انتخاب پروفایل صدا' : 'Select voice profile'}
+            >
+              {voiceProfiles.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleCreateVoiceProfile()}
+              className="h-9 px-3 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 font-semibold"
+            >
+              {locale === 'fa' ? 'پروفایل تازه' : 'New profile'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRenameVoiceProfile()}
+              className="h-9 px-3 rounded-md border border-zinc-300 dark:border-zinc-700 font-medium text-zinc-800 dark:text-zinc-200"
+            >
+              {locale === 'fa' ? 'تغییر نام' : 'Rename'}
+            </button>
+            {activeVoiceProfile && (
+              <span className="text-zinc-500 dark:text-zinc-400" dir="auto">
+                {locale === 'fa'
+                  ? `مدل‌های این پروفایل: ${activeVoiceProfile.singingExpName} و ${activeVoiceProfile.speakingExpName} — ضبط، دیتاست و آموزش هر پروفایل جداست.`
+                  : `This profile's models: ${activeVoiceProfile.singingExpName} and ${activeVoiceProfile.speakingExpName} — recordings, dataset and training are separate per profile.`}
+              </span>
+            )}
+          </div>
+        )}
         {(() => {
           const plan = dependencyProgress?.installAll;
           const activeId = dependencyProgress?.active[0] ?? '';
@@ -314,6 +538,8 @@ export default function App() {
         })()}
         {activeSection === 'start' && (
           <StartView
+            key={activeVoiceProfileId || 'no-profile'}
+            voiceProfile={activeVoiceProfile}
             dependencyMissingCount={missingDependencyCount}
             dependenciesLoaded={Object.keys(dependencyStatuses).length > 0}
             hasInstrumental={Boolean(mixHandoff?.instrumentalPath)}
@@ -375,6 +601,8 @@ export default function App() {
         )}
         {activeSection === 'recording-studio' && (
           <RecordingStudioView
+            key={activeVoiceProfileId || 'no-profile'}
+            voiceProfile={activeVoiceProfile}
             initialProject={recordingProject}
             onBridgeReceipt={handleBridgeReceipt}
             onContinueToTraining={(expName, datasetDir) => {
@@ -385,6 +613,8 @@ export default function App() {
         )}
         {activeSection === 'training-pipeline' && (
           <TrainingPipelineView
+            key={activeVoiceProfileId || 'no-profile'}
+            voiceProfile={activeVoiceProfile}
             onBridgeReceipt={handleBridgeReceipt}
             initialExpName={trainingHandoff?.expName}
             initialDatasetDir={trainingHandoff?.datasetDir}

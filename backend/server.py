@@ -48,7 +48,10 @@ def sanitize_python_env(environ=None):
     env = os.environ if environ is None else environ
     env["PYTHONHOME"] = sys.prefix
     for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
-                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
+                # A stray PIP_TARGET/PIP_PREFIX would redirect installs
+                # away from the folder the user chose.
+                "PIP_TARGET", "PIP_PREFIX"):
         env.pop(key, None)
     env["PYTHONNOUSERSITE"] = "1"
     return env
@@ -72,9 +75,27 @@ for _env_key, _env_path in (
         ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
         ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
         ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
-        ("XDG_CACHE_HOME", DATA_DIR / "cache")):
+        ("XDG_CACHE_HOME", DATA_DIR / "cache"),
+        ("CUDA_CACHE_PATH", DATA_DIR / "cache" / "cuda"),
+        ("TORCHINDUCTOR_CACHE_DIR", DATA_DIR / "cache" / "torchinductor"),
+        ("TRITON_CACHE_DIR", DATA_DIR / "cache" / "triton"),
+        ("HF_DATASETS_CACHE", DATA_DIR / "cache" / "huggingface" / "datasets"),
+        ("TRANSFORMERS_CACHE", DATA_DIR / "cache" / "huggingface" / "transformers"),
+        ("MODELSCOPE_CACHE", DATA_DIR / "cache" / "modelscope")):
     _env_path.mkdir(parents=True, exist_ok=True)
     os.environ[_env_key] = str(_env_path)
+# Our own empty pip config inside the chosen folder: a pip.ini in the
+# Windows profile must not redirect pip's cache/target back to C:.
+_PIP_INI = DATA_DIR / "cache" / "pip.ini"
+_PIP_INI.parent.mkdir(parents=True, exist_ok=True)
+if not _PIP_INI.exists():
+    _PIP_INI.write_text("", encoding="utf-8")
+os.environ["PIP_CONFIG_FILE"] = str(_PIP_INI)
+# The pre-choice default folder (C: app-data), handed over by the shell so
+# stale absolute config roots written before the user picked another drive
+# can be remapped onto the chosen folder at load (see load_config).
+LEGACY_DATA_DIR = Path(os.getenv("RVC_LEGACY_DATA_DIR", "")).expanduser() \
+    if os.getenv("RVC_LEGACY_DATA_DIR") else None
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")
@@ -205,6 +226,32 @@ def parse_body(schema, value):
     return value
 
 
+def _remap_legacy_path(value):
+    """Map a path under the old default folder onto the chosen folder.
+
+    Config roots (weightRoot, downloadRoot, ...) were stored as absolute
+    paths under the C: app-data folder before the user picked another
+    drive. If such a config is carried over without a migration rewrite,
+    every model download would silently keep going to C: even though the
+    data folder is on E:. Only paths under the legacy folder move; a root
+    the user pointed elsewhere on purpose is untouched.
+    """
+    if not value or LEGACY_DATA_DIR is None:
+        return value
+    legacy = str(LEGACY_DATA_DIR).replace("\\", "/").rstrip("/")
+    if not legacy or legacy.replace("/", os.sep) == str(DATA_DIR):
+        return value
+    normalized = str(value).replace("\\", "/")
+    # Windows paths are case-insensitive and may be stored with either
+    # separator or drive-letter casing.
+    if normalized.casefold() == legacy.casefold():
+        return str(DATA_DIR)
+    if normalized.casefold().startswith(legacy.casefold() + "/"):
+        rest = normalized[len(legacy):].lstrip("/")
+        return str(DATA_DIR / Path(*rest.split("/"))) if rest else str(DATA_DIR)
+    return value
+
+
 def load_config(path=None):
     result = default_config()
     config_path = Path(path or CONFIG_PATH)
@@ -227,6 +274,27 @@ def load_config(path=None):
             raise ValueError("Config contains unknown fields or is not an object")
         parse_body({key: CONFIG_SCHEMA[key] for key in saved}, saved)
         result.update(saved)
+        healed = False
+        for key in ("weightRoot", "weightUvr5Root", "indexRoot",
+                    "downloadRoot", "recordingsRoot", "ffmpegBinaryPath"):
+            remapped = _remap_legacy_path(result.get(key, ""))
+            if remapped != result.get(key, ""):
+                result[key] = remapped
+                healed = True
+        if healed and config_path == CONFIG_PATH:
+            # Persist the healed roots so the old drive is not consulted
+            # again on the next start.
+            try:
+                temporary = config_path.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                os.replace(temporary, config_path)
+                LOGGER.info(
+                    "Config roots that pointed at the old data folder %s "
+                    "were remapped onto %s", LEGACY_DATA_DIR, DATA_DIR)
+            except OSError:
+                pass
     return result
 
 
@@ -4439,7 +4507,10 @@ def _stage_torch_swap_result(dependency_id):
 def _pip_command(dependency_id, opts, specs, force=False):
     command = [sys.executable, "-m", "pip", "install", "--no-input",
                "--disable-pip-version-check", "--break-system-packages",
-               "--timeout", "120", "--retries", "5"]
+               "--timeout", "120", "--retries", "5",
+               # Explicit: pip config in the Windows profile must not send
+               # the wheel cache back to C: when data lives elsewhere.
+               "--cache-dir", str(DATA_DIR / "cache" / "pip")]
     if force:
         command.append("--force-reinstall")
     # User-controlled index (their pip.ini mirror, an explicit URL or local
@@ -5047,9 +5118,8 @@ RECORDING_EXTENSIONS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
 # minutes. Progress is always computed from the real files on disk.
 VOICE_PROJECTS = {
     "singing": {
-        "expName": "PeDitX-Singing",
-        "titleEn": "PeDitX Singing",
-        "titleFa": "PeDitX خوانندگی",
+        "titleEn": "Singing",
+        "titleFa": "خوانندگی",
         "categories": [
             ("natural", "Natural Singing", "خوانندگی طبیعی"),
             ("low-register", "Low Register", "محدوده‌ی بم"),
@@ -5080,9 +5150,8 @@ VOICE_PROJECTS = {
         ],
     },
     "speaking": {
-        "expName": "PeDitX-Speaking",
-        "titleEn": "PeDitX Speaking",
-        "titleFa": "PeDitX گفتار و دوبله",
+        "titleEn": "Speaking",
+        "titleFa": "گفتار و دوبله",
         "categories": [
             ("natural-speech", "Natural Speech", "صحبت روزمره"),
             ("narration", "Narration", "نریشن"),
@@ -5115,6 +5184,275 @@ VOICE_PROJECTS = {
 VOICE_FULL_TARGET_MIN_SECONDS = 30 * 60
 VOICE_FULL_TARGET_MAX_SECONDS = 45 * 60
 
+# --- Voice profiles ---------------------------------------------------------
+# The app is for everyone, not one singer: each person (or studio client)
+# has a profile with its own Singing and Speaking projects, categories,
+# dataset and final models. Nothing is named after the app author.
+#   profiles.json (in DATA_DIR): [{id, name, slug, createdIso}], active id
+#   recordings: <recordingsRoot>/profiles/<profileId>/<project>/<category>/
+#   experiment/model names: <slug>-singing / <slug>-speaking
+# The slug is fixed at creation (ASCII, safe in engine paths); the display
+# name is free text (Persian welcome) and can be renamed any time. Hundreds
+# of profiles are just folders plus one small JSON list.
+def _profiles_path():
+    return DATA_DIR / "profiles.json"
+_PROFILES_LOCK = threading.RLock()
+
+
+def _profile_slug(name, taken):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
+    if not slug:
+        slug = "voice"
+    base = slug
+    suffix = 2
+    while slug in taken:
+        slug = f"{base}-{suffix}"
+        suffix += 1
+    return slug
+
+
+def _save_profiles(state):
+    path = _profiles_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _load_profiles_state():
+    path = _profiles_path()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if type(data) is dict and isinstance(data.get("profiles"), list) \
+                    and data["profiles"]:
+                return data
+        except (OSError, ValueError):
+            LOGGER.warning("Profiles file unreadable; rebuilding it")
+    return None
+
+
+def _migrate_legacy_recordings(profile):
+    """Move pre-profile takes into the first profile, losing nothing.
+
+    Legacy layout was recordings/<project>/<category>/ (plus unassigned
+    recordings/<category>/). Directories are renamed in place inside the
+    same recordings root and index keys follow; external registered takes
+    keep their files and only gain the profile tag.
+    """
+    root = recordings_root()
+    target_root = root / "profiles" / profile["id"]
+    index = _recordings_index()
+    moved = 0
+    if root.is_dir():
+        for project in VOICE_PROJECTS:
+            source = root / project
+            if source.is_dir():
+                target = target_root / project
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    for child in sorted(source.rglob("*")):
+                        if child.is_file():
+                            dest = target / child.relative_to(source)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            if not dest.exists():
+                                child.rename(dest)
+                                moved += 1
+                else:
+                    source.rename(target)
+                    moved += sum(1 for path in target.rglob("*") if path.is_file())
+        # Unassigned legacy category folders (not profiles/projects/index).
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name not in {"profiles", *VOICE_PROJECTS}:
+                target = target_root / child.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    child.rename(target)
+                    moved += sum(1 for path in target.rglob("*") if path.is_file())
+    # Index keys follow the moved files; every legacy entry belongs to the
+    # first profile.
+    root_text = str(root)
+    new_index = {}
+    for key, meta in index.items():
+        meta = dict(meta)
+        meta.setdefault("profileId", profile["id"])
+        new_key = key
+        for project in VOICE_PROJECTS:
+            old_prefix = str(root / project)
+            if key.startswith(old_prefix + os.sep):
+                new_key = str(target_root / project) + key[len(old_prefix):]
+                break
+        else:
+            if key.startswith(root_text + os.sep) \
+                    and not key.startswith(str(root / "profiles") + os.sep):
+                relative = key[len(root_text) + 1:]
+                if os.sep in relative:
+                    new_key = str(target_root / relative)
+        new_index[new_key] = meta
+    _save_recordings_index(new_index)
+    if moved:
+        LOGGER.info("Legacy recordings migrated into profile %s: %d files",
+                    profile["id"], moved)
+    return moved
+
+
+def _migrate_legacy_voice_names(profile):
+    """Rename legacy PeDitX-* dataset/experiment/model artifacts.
+
+    Best effort and never destructive: an artifact is renamed only when
+    the generic target does not exist yet; anything skipped stays where it
+    is and keeps working under its old name.
+    """
+    renamed = []
+    for project, legacy in (("singing", "PeDitX-Singing"),
+                            ("speaking", "PeDitX-Speaking")):
+        generic = f"{profile['slug']}-{project}"
+        pairs = [
+            (DATA_DIR / "datasets" / legacy, DATA_DIR / "datasets" / generic),
+            (ENGINE_DIR / "logs" / legacy, ENGINE_DIR / "logs" / generic),
+            (ENGINE_DIR / "assets" / "weights" / f"{legacy}.pth",
+             ENGINE_DIR / "assets" / "weights" / f"{generic}.pth"),
+        ]
+        weight_root = Path(CONFIG["weightRoot"]).expanduser()
+        if weight_root.is_absolute():
+            pairs.append((weight_root / f"{legacy}.pth",
+                          weight_root / f"{generic}.pth"))
+        for source, target in pairs:
+            try:
+                if source.exists() and not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    source.rename(target)
+                    renamed.append(f"{source} -> {target}")
+            except OSError as error:
+                LOGGER.warning("Legacy voice artifact not renamed %s: %s",
+                               source, error)
+        # Index files carry the experiment name as a prefix.
+        for folder in (ENGINE_DIR / "assets" / "indices",
+                       Path(CONFIG["indexRoot"]).expanduser()):
+            try:
+                if folder.is_dir():
+                    for path in sorted(folder.glob(f"{legacy}*.index")):
+                        target = folder / (generic + path.name[len(legacy):])
+                        if not target.exists():
+                            path.rename(target)
+                            renamed.append(f"{path} -> {target}")
+            except OSError as error:
+                LOGGER.warning("Legacy index not renamed in %s: %s", folder, error)
+    if renamed:
+        LOGGER.info("Legacy voice artifacts renamed: %s", "; ".join(renamed))
+    return renamed
+
+
+def ensure_profiles():
+    """Load profiles, creating + migrating the first one when needed."""
+    with _PROFILES_LOCK:
+        state = _load_profiles_state()
+        if state is not None:
+            ids = {item["id"] for item in state["profiles"]}
+            if state.get("activeProfileId") not in ids:
+                state["activeProfileId"] = state["profiles"][0]["id"]
+                _save_profiles(state)
+            return state
+        profile = {
+            "id": "profile-1",
+            "name": "My Voice",
+            "slug": _profile_slug("My Voice", set()),
+            "createdIso": utc_now(),
+        }
+        state = {"profiles": [profile], "activeProfileId": profile["id"]}
+        _save_profiles(state)
+        # Existing data (the author's included) becomes this profile's;
+        # the name is generic and renameable in the UI.
+        _migrate_legacy_recordings(profile)
+        _migrate_legacy_voice_names(profile)
+        return state
+
+
+def _profile_by_id(state, profile_id):
+    for profile in state["profiles"]:
+        if profile["id"] == profile_id:
+            return profile
+    return None
+
+
+def resolve_profile(profile_id=""):
+    state = ensure_profiles()
+    wanted = str(profile_id or "").strip() or state["activeProfileId"]
+    profile = _profile_by_id(state, wanted)
+    if profile is None:
+        raise HTTPException(400, f"Unknown voice profile: {wanted}")
+    return profile
+
+
+def profile_exp_name(profile, project):
+    return f"{profile['slug']}-{project}"
+
+
+def list_profiles():
+    state = ensure_profiles()
+    return {
+        "profiles": [
+            {**profile,
+             "singingExpName": profile_exp_name(profile, "singing"),
+             "speakingExpName": profile_exp_name(profile, "speaking")}
+            for profile in state["profiles"]
+        ],
+        "activeProfileId": state["activeProfileId"],
+    }
+
+
+def create_profile(body):
+    params = parse_body({"name": str}, body)
+    name = params["name"].strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "Profile name must be 1-80 characters")
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        taken = {item["slug"] for item in state["profiles"]}
+        numbers = [int(item["id"].split("-")[-1]) for item in state["profiles"]
+                   if item["id"].startswith("profile-")
+                   and item["id"].split("-")[-1].isdigit()]
+        profile = {
+            "id": f"profile-{max(numbers, default=0) + 1}",
+            "name": name,
+            "slug": _profile_slug(name, taken),
+            "createdIso": utc_now(),
+        }
+        state["profiles"].append(profile)
+        state["activeProfileId"] = profile["id"]
+        _save_profiles(state)
+    LOGGER.info("Voice profile created: %s (%s)", profile["name"], profile["id"])
+    return {**list_profiles(), "profile": profile}
+
+
+def rename_profile(body):
+    params = parse_body({"id": str, "name": str}, body)
+    name = params["name"].strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "Profile name must be 1-80 characters")
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        profile = _profile_by_id(state, params["id"].strip())
+        if profile is None:
+            raise HTTPException(400, f"Unknown voice profile: {params['id']}")
+        # Display name only: slug/id (and therefore existing datasets and
+        # models) stay stable, so renaming never orphans trained work.
+        profile["name"] = name
+        _save_profiles(state)
+    return {**list_profiles(), "profile": profile}
+
+
+def set_active_profile(body):
+    params = parse_body({"id": str}, body)
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        if _profile_by_id(state, params["id"].strip()) is None:
+            raise HTTPException(400, f"Unknown voice profile: {params['id']}")
+        state["activeProfileId"] = params["id"].strip()
+        _save_profiles(state)
+    return list_profiles()
+
 
 def valid_voice_project(value):
     project = str(value or "").strip().lower()
@@ -5133,8 +5471,24 @@ def _recording_project_of(path, meta):
         parts = path.relative_to(recordings_root()).parts
     except ValueError:
         return ""
+    # profiles/<id>/<project>/<category>/file
+    if len(parts) >= 4 and parts[0] == "profiles" and parts[2] in VOICE_PROJECTS:
+        return parts[2]
     if len(parts) >= 3 and parts[0] in VOICE_PROJECTS:
         return parts[0]
+    return ""
+
+
+def _recording_profile_of(path, meta):
+    profile_id = str(meta.get("profileId") or "").strip()
+    if profile_id:
+        return profile_id
+    try:
+        parts = path.relative_to(recordings_root()).parts
+    except ValueError:
+        return ""
+    if len(parts) >= 3 and parts[0] == "profiles":
+        return parts[1]
     return ""
 
 
@@ -5185,7 +5539,7 @@ def _recording_duration_seconds(path):
     return duration
 
 
-def _voice_projects_summary(recordings):
+def _voice_projects_summary(recordings, profile):
     summary = []
     for project_id, spec in VOICE_PROJECTS.items():
         mine = [item for item in recordings if item["project"] == project_id]
@@ -5209,8 +5563,9 @@ def _voice_projects_summary(recordings):
                 "done": seconds >= target,
             })
         summary.append({
-            "id": project_id, "expName": spec["expName"],
-            "titleEn": spec["titleEn"], "titleFa": spec["titleFa"],
+            "id": project_id, "expName": profile_exp_name(profile, project_id),
+            "titleEn": f"{profile['name']} — {spec['titleEn']}",
+            "titleFa": f"{profile['name']} — {spec['titleFa']}",
             "count": len(mine),
             "totalSeconds": round(sum(item["durationSeconds"] or 0 for item in mine), 1),
             "selectedSeconds": round(sum(
@@ -5278,7 +5633,9 @@ def valid_category(value):
 
 def save_recording(body):
     params = parse_body({"category": str, "tags": str, "format": str,
-                         "audioBase64": str, "project": str}, body)
+                         "audioBase64": str, "project": str,
+                         "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     project = valid_voice_project(params["project"])
     category = valid_category(params["category"])
     extension = "." + params["format"].strip().lower().lstrip(".")
@@ -5290,9 +5647,11 @@ def save_recording(body):
         raise HTTPException(400, "audioBase64 is not valid base64") from error
     if not audio or len(audio) > 100 * 1024 * 1024:
         raise HTTPException(400, "Recording is empty or larger than 100 MB")
-    # Template projects keep their own tree (recordings/singing/<category>)
-    # so a singing take can never silently land in the speaking dataset.
-    folder = recordings_root() / project / category if project else recordings_root() / category
+    # Each profile keeps its own tree
+    # (recordings/profiles/<id>/<project>/<category>) so one person's
+    # takes can never land in another profile's dataset.
+    base = recordings_root() / "profiles" / profile["id"]
+    folder = base / project / category if project else base / category
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = folder / f"take-{stamp}-{uuid.uuid4().hex[:6]}{extension}"
@@ -5300,16 +5659,19 @@ def save_recording(body):
     index = _recordings_index()
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index[str(path)] = {"category": category, "tags": tags, "selected": False,
-                        "project": project, "createdIso": utc_now()}
+                        "project": project, "profileId": profile["id"],
+                        "createdIso": utc_now()}
     _save_recordings_index(index)
-    LOGGER.info("Recording saved: %s (%d bytes, project %s, category %s)",
-                path, len(audio), project or "-", category)
+    LOGGER.info("Recording saved: %s (%d bytes, profile %s, project %s, category %s)",
+                path, len(audio), profile["id"], project or "-", category)
     return {"path": str(path), "category": category, "tags": tags,
-            "project": project, "sizeBytes": len(audio),
+            "project": project, "profileId": profile["id"],
+            "sizeBytes": len(audio),
             "durationSeconds": _recording_duration_seconds(path)}
 
 
-def list_recordings():
+def list_recordings(profile_id=""):
+    profile = resolve_profile(profile_id)
     index = _recordings_index()
     recordings = []
     root = recordings_root()
@@ -5321,6 +5683,7 @@ def list_recordings():
                     "path": str(path), "fileName": path.name,
                     "category": meta.get("category", path.parent.name),
                     "project": _recording_project_of(path, meta),
+                    "profileId": _recording_profile_of(path, meta),
                     "tags": meta.get("tags", []),
                     "selected": bool(meta.get("selected", False)),
                     "createdIso": meta.get("createdIso", ""),
@@ -5341,6 +5704,7 @@ def list_recordings():
             "path": str(path), "fileName": path.name,
             "category": meta.get("category", path.parent.name),
             "project": _recording_project_of(path, meta),
+            "profileId": _recording_profile_of(path, meta),
             "tags": meta.get("tags", []),
             "selected": bool(meta.get("selected", False)),
             "createdIso": meta.get("createdIso", ""),
@@ -5348,10 +5712,14 @@ def list_recordings():
             "durationSeconds": _recording_duration_seconds(path),
             "external": True,
         })
+    # One profile at a time: other people's takes never appear here.
+    recordings = [item for item in recordings
+                  if item["profileId"] == profile["id"]]
     categories = sorted({item["category"] for item in recordings})
     return {"recordings": recordings, "categories": categories,
             "selectedCount": sum(1 for item in recordings if item["selected"]),
-            "projects": _voice_projects_summary(recordings),
+            "projects": _voice_projects_summary(recordings, profile),
+            "profile": profile,
             "recordingsRoot": str(root)}
 
 
@@ -5394,7 +5762,9 @@ def update_recording(body):
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index = _recordings_index()
     meta = index.pop(str(path), {})
-    folder = recordings_root() / project / category if project else recordings_root() / category
+    profile = resolve_profile(_recording_profile_of(path, meta))
+    base = recordings_root() / "profiles" / profile["id"]
+    folder = base / project / category if project else base / category
     if meta.get("external"):
         # Registered in place: only the label changes, the file never moves.
         folder = path.parent
@@ -5405,12 +5775,13 @@ def update_recording(body):
             target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
         path.rename(target)
         path = target
-    meta.update({"category": category, "tags": tags, "project": project})
+    meta.update({"category": category, "tags": tags, "project": project,
+                 "profileId": profile["id"]})
     meta.setdefault("selected", False)
     index[str(path)] = meta
     _save_recordings_index(index)
     return {"path": str(path), "category": category, "tags": tags,
-            "project": project}
+            "project": project, "profileId": profile["id"]}
 
 
 def send_recordings_to_dataset(body):
@@ -5421,14 +5792,15 @@ def send_recordings_to_dataset(body):
     both projects is refused instead of silently mixing them.
     """
     params = parse_body({"expName": str, "category": str, "project": str,
-                         "allProject": bool}, body)
+                         "allProject": bool, "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     project = valid_voice_project(params["project"])
     # Validation order is fixed: first the singing/speaking mix check,
     # then the experiment-name check, then the empty-selection check.
     # When singing and speaking takes are mixed, that is the real problem
     # the user must see, even if the experiment name is also invalid; and
     # an invalid experiment name is reported before an empty selection.
-    listing = list_recordings()["recordings"]
+    listing = list_recordings(profile["id"])["recordings"]
     if params["allProject"]:
         if not project:
             raise HTTPException(
@@ -5451,11 +5823,11 @@ def send_recordings_to_dataset(body):
         raise HTTPException(
             400,
             "Singing and speaking takes are selected together. They are two "
-            "separate models (PeDitX-Singing and PeDitX-Speaking) and must "
+            "separate models (Singing and Speaking) and must "
             "never share one dataset; send each project separately.")
     exp_raw = params["expName"].strip()
     if not exp_raw and project:
-        exp_raw = VOICE_PROJECTS[project]["expName"]
+        exp_raw = profile_exp_name(profile, project)
     try:
         exp_name = valid_name(exp_raw, "expName")
     except HTTPException:
@@ -5488,7 +5860,7 @@ def send_recordings_to_dataset(body):
         copied.append(str(target))
     LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
     return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied,
-            "format": "wav", "project": project,
+            "format": "wav", "project": project, "profileId": profile["id"],
             "totalSeconds": round(sum(
                 item["durationSeconds"] or 0 for item in chosen), 1)}
 
@@ -5620,7 +5992,8 @@ def import_recordings(body):
     path. Every file is reported as imported or skipped with a reason.
     """
     params = parse_body({"paths": list, "project": str, "category": str,
-                         "mode": str}, body)
+                         "mode": str, "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     fallback_project = valid_voice_project(params["project"])
     fallback_category = params["category"].strip()
     mode = params["mode"].strip().lower()
@@ -5669,13 +6042,14 @@ def import_recordings(body):
                 continue
             index[str(path)] = {"category": category, "tags": [],
                                 "selected": False, "project": project,
+                                "profileId": profile["id"],
                                 "external": True, "createdIso": utc_now()}
             imported.append({"source": str(path), "path": str(path),
                              "project": project, "category": category,
                              "mode": mode})
             continue
-        folder = (recordings_root() / project / category if project
-                  else recordings_root() / category)
+        base = recordings_root() / "profiles" / profile["id"]
+        folder = base / project / category if project else base / category
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / path.name
         if target.exists() and target.stat().st_size == path.stat().st_size:
@@ -5687,6 +6061,7 @@ def import_recordings(body):
         shutil.copy2(path, target)
         index[str(target)] = {"category": category, "tags": [],
                               "selected": False, "project": project,
+                              "profileId": profile["id"],
                               "createdIso": utc_now()}
         imported.append({"source": str(path), "path": str(target),
                          "project": project, "category": category,
@@ -5695,12 +6070,35 @@ def import_recordings(body):
     LOGGER.info("Recordings import (%s): %d imported, %d skipped",
                 mode, len(imported), len(skipped))
     return {"imported": imported, "skipped": skipped, "mode": mode,
+            "profileId": profile["id"],
             "recordingsRoot": str(recordings_root())}
 
 
+@app.get("/api/profiles")
+def profiles_list():
+    return envelope("profiles.list", "Voice profiles listed", list_profiles())
+
+
+@app.post("/api/profiles")
+def profiles_create(body: dict):
+    return envelope("profiles.create", "Voice profile created", create_profile(body))
+
+
+@app.post("/api/profiles/rename")
+def profiles_rename(body: dict):
+    return envelope("profiles.rename", "Voice profile renamed", rename_profile(body))
+
+
+@app.post("/api/profiles/active")
+def profiles_active(body: dict):
+    return envelope("profiles.active", "Active voice profile set",
+                    set_active_profile(body))
+
+
 @app.get("/api/recordings")
-def recordings_list():
-    return envelope("recordings.list", "Recordings listed", list_recordings())
+def recordings_list(profileId: str = ""):
+    return envelope("recordings.list", "Recordings listed",
+                    list_recordings(profileId))
 
 
 @app.post("/api/recordings")

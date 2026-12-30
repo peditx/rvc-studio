@@ -20,6 +20,7 @@ import {
   RvcSampleRate,
   TrainingMode,
   RvcVersion,
+  VoiceProfile,
   VoiceProjectSummary,
 } from '../../types/rvc';
 import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
@@ -38,6 +39,7 @@ import {useI18n} from '../../i18n/translations';
 import {RVC_VERSIONS_FA, SAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface TrainingPipelineViewProps {
+  voiceProfile?: VoiceProfile | null;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   initialExpName?: string;
   initialDatasetDir?: string;
@@ -47,12 +49,12 @@ interface TrainingPipelineViewProps {
 
 type TrainingStageTab = 'dataset' | 'features' | 'train' | 'index';
 
-export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
+export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
   const {locale, tr} = useI18n();
   const [stage, setStage] = useState<TrainingStageTab>('dataset');
 
   const [project, setProject] = useState<'singing' | 'speaking'>('singing');
-  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [expName, setExpName] = useState(voiceProfile?.singingExpName ?? 'my-voice-singing');
   const [voiceProjects, setVoiceProjects] = useState<VoiceProjectSummary[]>([]);
   const [recordingsRoot, setRecordingsRoot] = useState('');
   const [sampleRate, setSampleRate] = useState<RvcSampleRate>('40k');
@@ -141,7 +143,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   };
 
   const refreshVoiceProjects = async () => {
-    const res = await rvcBackendBridge.listRecordings();
+    const res = await rvcBackendBridge.listRecordings(voiceProfile?.id ?? '');
     const payload = res.payloadPreview as
       | {projects?: VoiceProjectSummary[]; recordingsRoot?: string}
       | undefined;
@@ -316,12 +318,12 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const fmtMin = (seconds?: number) => `${Math.round((seconds ?? 0) / 60)} ${tr('min','دقیقه')}`;
   const selectVoiceProject = (next: 'singing' | 'speaking') => {
     setProject(next);
-    setExpName(next === 'singing' ? 'PeDitX-Singing' : 'PeDitX-Speaking');
+    setExpName(next === 'singing' ? (voiceProfile?.singingExpName ?? 'my-voice-singing') : (voiceProfile?.speakingExpName ?? 'my-voice-speaking'));
     setDataset((d) => ({...d, trainsetDir: ''}));
     setResumeMode('');
   };
   const buildDataset = async () => {
-    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true);
+    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true, voiceProfile?.id ?? '');
     onBridgeReceipt(res);
     const payload = res.payloadPreview as {datasetDir?: string} | undefined;
     if (res.accepted && payload?.datasetDir) {
@@ -375,13 +377,13 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
               className={`text-start rounded-xl border p-4 space-y-1 ${project === id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
               <span className="block text-base font-bold">
                 {id === 'singing'
-                  ? tr('🎤 PeDitX Singing — singing (priority)','🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)')
-                  : tr('🗣 PeDitX Speaking — speech & dubbing','🗣 PeDitX گفتار — صحبت و دوبله')}
+                  ? tr(`🎤 ${voiceProfile?.name ?? 'My Voice'} — Singing (priority)`,`🎤 ${voiceProfile?.name ?? 'صدای من'} — خوانندگی (اولویت‌دار)`)
+                  : tr(`🗣 ${voiceProfile?.name ?? 'My Voice'} — Speaking & dubbing`,`🗣 ${voiceProfile?.name ?? 'صدای من'} — گفتار و دوبله`)}
               </span>
               <span className="block text-xs text-zinc-500 dark:text-zinc-400">
                 {id === 'singing'
-                  ? tr('All singing categories -> ONE dataset -> PeDitX-Singing.pth + Index','همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← PeDitX-Singing.pth + ایندکس')
-                  : tr('All speaking categories -> ONE dataset -> PeDitX-Speaking.pth + Index','همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← PeDitX-Speaking.pth + ایندکس')}
+                  ? tr(`All singing categories -> ONE dataset -> ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + Index`,`همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + ایندکس`)
+                  : tr(`All speaking categories -> ONE dataset -> ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + Index`,`همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + ایندکس`)}
               </span>
               <span className="block text-xs font-semibold">
                 {tr('Recorded','ضبط‌شده')}: {fmtMin(voiceProjects.find((v) => v.id === id)?.totalSeconds)}
@@ -423,7 +425,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
         <div className="space-y-1.5 text-xs">
           <h2 className="text-sm font-semibold">{tr('Training folders','پوشه‌های آموزش')}</h2>
           {[
-            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
+            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\profiles\\${voiceProfile?.id ?? ''}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
             [tr('02 Approved takes','۰۲ برداشت‌های تأییدشده'), tr('selected takes in the recording studio','برداشت‌های انتخاب‌شده در استودیو ضبط')],
             [tr('03 Training dataset (one combined)','۰۳ دیتاست آموزش (یک دیتاست واحد)'), dataset.trainsetDir || `datasets/${expName}`],
             [tr('04 Trained model','۰۴ مدل آموزش‌دیده'), `assets/weights/${expName}_e*.pth + Index`],

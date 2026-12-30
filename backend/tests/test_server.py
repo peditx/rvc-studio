@@ -1376,14 +1376,14 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "session-1", "tags": "warmup, clean", "format": "wav", "project": "",
+                    "category": "session-1", "tags": "warmup, clean", "format": "wav", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"RIFF-fake-wav").decode(),
                 })
                 listing = server.list_recordings()
                 self.assertEqual(listing["categories"], ["session-1"])
                 self.assertEqual(listing["recordings"][0]["tags"], ["warmup", "clean"])
                 server.select_recording({"path": saved["path"], "selected": True})
-                result = server.send_recordings_to_dataset({"expName": "my-voice", "category": "", "project": "", "allProject": False})
+                result = server.send_recordings_to_dataset({"expName": "my-voice", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertEqual(len(result["copied"]), 1)
                 self.assertTrue(Path(result["datasetDir"]).is_dir())
                 server.delete_recording({"path": saved["path"]})
@@ -1498,7 +1498,7 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "session-1", "tags": "", "format": "webm", "project": "",
+                    "category": "session-1", "tags": "", "format": "webm", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"webm-bytes").decode(),
                 })
                 server.select_recording({"path": saved["path"], "selected": True})
@@ -1507,7 +1507,7 @@ class SyncRegressionTests(unittest.TestCase):
                     return Path(target)
                 with mock.patch.object(server, "_convert_audio_to_wav", side_effect=fake_convert):
                     result = server.send_recordings_to_dataset(
-                        {"expName": "my-voice", "category": "", "project": "", "allProject": False})
+                        {"expName": "my-voice", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertTrue(result["copied"][0].endswith(".wav"))
                 self.assertEqual(result["format"], "wav")
                 with mock.patch.object(server, "_ffmpeg_executable", return_value=None):
@@ -1999,11 +1999,47 @@ class SyncRegressionTests(unittest.TestCase):
     def test_heavy_caches_and_temp_live_under_data_dir(self):
         import os
         for key in ("PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME",
-                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR"):
+                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR",
+                    "CUDA_CACHE_PATH", "TORCHINDUCTOR_CACHE_DIR",
+                    "TRITON_CACHE_DIR", "PIP_CONFIG_FILE"):
             value = os.environ.get(key, "")
             self.assertTrue(
                 value.startswith(str(server.DATA_DIR)),
                 f"{key}={value} escapes the chosen data folder")
+        self.assertNotIn("PIP_TARGET", os.environ)
+        self.assertNotIn("PIP_PREFIX", os.environ)
+
+    def test_stale_config_roots_on_old_drive_remap_to_chosen_folder(self):
+        # Config written while data lived in the C: app-data folder, then
+        # carried to the chosen E: folder without a migration rewrite:
+        # roots must follow the chosen folder, not keep downloading to C:.
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "old-app-data"
+            config_path = Path(tmp) / "config.json"
+            saved = server.default_config()
+            saved["weightRoot"] = str(legacy / "engine" / "assets" / "weights")
+            saved["downloadRoot"] = str(legacy / "downloads").replace("\\", "/")
+            saved["recordingsRoot"] = str(Path(tmp) / "my-samples")
+            config_path.write_text(json.dumps(saved), encoding="utf-8")
+            with mock.patch.object(server, "LEGACY_DATA_DIR", legacy):
+                loaded = server.load_config(config_path)
+            self.assertEqual(
+                loaded["weightRoot"],
+                str(server.DATA_DIR / "engine" / "assets" / "weights"))
+            self.assertEqual(
+                loaded["downloadRoot"], str(server.DATA_DIR / "downloads"))
+            # A root the user pointed elsewhere on purpose stays put.
+            self.assertEqual(
+                loaded["recordingsRoot"], str(Path(tmp) / "my-samples"))
+
+    def test_pip_install_cache_dir_is_inside_chosen_folder(self):
+        opts = {"localWheelPaths": [], "indexUrl": ""}
+        command = server._pip_command("training-toolkit", opts, ["scipy"])
+        self.assertIn("--cache-dir", command)
+        cache_dir = command[command.index("--cache-dir") + 1]
+        self.assertTrue(
+            cache_dir.startswith(str(server.DATA_DIR)),
+            f"pip cache {cache_dir} escapes the chosen data folder")
 
     def test_disk_space_precheck_blocks_cuda_before_download(self):
         with mock.patch.object(server, "_free_disk_bytes",
@@ -2150,7 +2186,7 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "جلسه‌ی اول", "tags": "آرام", "format": "wav", "project": "",
+                    "category": "جلسه‌ی اول", "tags": "آرام", "format": "wav", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"wav").decode()})
                 self.assertEqual(saved["category"], "جلسه‌ی اول")
                 updated = server.update_recording(
@@ -2159,7 +2195,7 @@ class SyncRegressionTests(unittest.TestCase):
                 self.assertEqual(updated["tags"], ["نهایی"])
                 with self.assertRaises(server.HTTPException) as caught:
                     server.send_recordings_to_dataset(
-                        {"expName": "آزمایش", "category": "", "project": "", "allProject": False})
+                        {"expName": "آزمایش", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertIn("ASCII", caught.exception.detail)
             finally:
                 server.DATA_DIR = old_data
@@ -2182,14 +2218,14 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 saved = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(30)})
                 self.assertIn("singing", Path(saved["path"]).parts)
                 self.assertAlmostEqual(saved["durationSeconds"], 30.0, places=1)
                 listing = server.list_recordings()
                 projects = {item["id"]: item for item in listing["projects"]}
-                self.assertEqual(projects["singing"]["expName"], "PeDitX-Singing")
-                self.assertEqual(projects["speaking"]["expName"], "PeDitX-Speaking")
+                self.assertEqual(projects["singing"]["expName"], "my-voice-singing")
+                self.assertEqual(projects["speaking"]["expName"], "my-voice-speaking")
                 self.assertEqual(len(projects["singing"]["categories"]), 17)
                 self.assertEqual(len(projects["speaking"]["categories"]), 18)
                 self.assertEqual(projects["singing"]["fullTargetMinSeconds"], 1800)
@@ -2201,7 +2237,7 @@ class SyncRegressionTests(unittest.TestCase):
                 with self.assertRaises(server.HTTPException):
                     server.save_recording({
                         "category": "natural", "tags": "", "format": "wav",
-                        "project": "mixed", "audioBase64": self._wav_base64(1)})
+                        "project": "mixed", "profileId": "", "audioBase64": self._wav_base64(1)})
             finally:
                 server.DATA_DIR = old_data
 
@@ -2212,34 +2248,107 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 singing = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(2)})
                 speaking = server.save_recording({
                     "category": "narration", "tags": "", "format": "wav",
-                    "project": "speaking",
+                    "project": "speaking", "profileId": "",
                     "audioBase64": self._wav_base64(3)})
                 for take in (singing, speaking):
                     server.select_recording({"path": take["path"], "selected": True})
                 with self.assertRaises(server.HTTPException) as caught:
                     server.send_recordings_to_dataset(
                         {"expName": "", "category": "", "project": "",
-                         "allProject": False})
+                         "allProject": False, "profileId": ""})
                 self.assertIn("never share one dataset", caught.exception.detail)
                 # Each project sends separately, with its default experiment
                 # name, and only its own takes land in the dataset.
                 result = server.send_recordings_to_dataset(
                     {"expName": "", "category": "", "project": "singing",
-                     "allProject": True})
-                self.assertEqual(result["expName"], "PeDitX-Singing")
+                     "allProject": True, "profileId": ""})
+                self.assertEqual(result["expName"], "my-voice-singing")
                 self.assertEqual(len(result["copied"]), 1)
                 self.assertAlmostEqual(result["totalSeconds"], 2.0, places=1)
                 result = server.send_recordings_to_dataset(
                     {"expName": "", "category": "", "project": "speaking",
-                     "allProject": False})
-                self.assertEqual(result["expName"], "PeDitX-Speaking")
+                     "allProject": False, "profileId": ""})
+                self.assertEqual(result["expName"], "my-voice-speaking")
                 self.assertEqual(len(result["copied"]), 1)
             finally:
                 server.DATA_DIR = old_data
+
+    def test_voice_profiles_are_isolated_and_renameable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data, old_config = server.DATA_DIR, server.CONFIG
+            server.DATA_DIR = Path(temporary)
+            server.CONFIG = server.default_config()
+            try:
+                first = server.list_profiles()
+                self.assertEqual(first["profiles"][0]["name"], "My Voice")
+                self.assertEqual(
+                    first["profiles"][0]["singingExpName"], "my-voice-singing")
+                mine = server.save_recording({
+                    "category": "natural", "tags": "", "format": "wav",
+                    "project": "singing", "profileId": "",
+                    "audioBase64": self._wav_base64(1)})
+                created = server.create_profile({"name": "Sara"})
+                sara = created["profile"]
+                self.assertEqual(sara["slug"], "sara")
+                self.assertEqual(created["activeProfileId"], sara["id"])
+                # Sara sees none of the first profile's takes.
+                self.assertEqual(server.list_recordings()["recordings"], [])
+                hers = server.save_recording({
+                    "category": "natural", "tags": "", "format": "wav",
+                    "project": "singing", "profileId": sara["id"],
+                    "audioBase64": self._wav_base64(1)})
+                self.assertIn(sara["id"], Path(hers["path"]).parts)
+                server.select_recording(
+                    {"path": hers["path"], "selected": True})
+                result = server.send_recordings_to_dataset(
+                    {"expName": "", "category": "", "project": "singing",
+                     "allProject": True, "profileId": sara["id"]})
+                self.assertEqual(result["expName"], "sara-singing")
+                self.assertEqual(len(result["copied"]), 1)
+                # Renaming changes the display name only; data stays put.
+                renamed = server.rename_profile(
+                    {"id": sara["id"], "name": "سارا"})
+                self.assertEqual(renamed["profile"]["name"], "سارا")
+                self.assertEqual(renamed["profile"]["slug"], "sara")
+                self.assertEqual(
+                    len(server.list_recordings(sara["id"])["recordings"]), 1)
+                self.assertEqual(
+                    len(server.list_recordings(
+                        first["activeProfileId"])["recordings"]), 1)
+                self.assertTrue(Path(mine["path"]).is_file())
+            finally:
+                server.DATA_DIR, server.CONFIG = old_data, old_config
+
+    def test_legacy_recordings_migrate_into_first_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data, old_config = server.DATA_DIR, server.CONFIG
+            server.DATA_DIR = Path(temporary)
+            server.CONFIG = server.default_config()
+            try:
+                legacy = (Path(temporary) / "recordings" / "singing"
+                          / "natural")
+                legacy.mkdir(parents=True)
+                take = legacy / "old-take.wav"
+                import base64 as base64_module
+                take.write_bytes(base64_module.b64decode(self._wav_base64(1)))
+                index = {str(take): {"category": "natural", "tags": [],
+                                     "selected": True, "project": "singing"}}
+                (Path(temporary) / "recordings" / "index.json").write_text(
+                    json.dumps(index), encoding="utf-8")
+                listing = server.list_recordings()
+                self.assertEqual(len(listing["recordings"]), 1)
+                moved = Path(listing["recordings"][0]["path"])
+                self.assertTrue(moved.is_file())
+                self.assertIn("profiles", moved.parts)
+                self.assertTrue(listing["recordings"][0]["selected"])
+                self.assertEqual(
+                    listing["projects"][0]["expName"], "my-voice-singing")
+            finally:
+                server.DATA_DIR, server.CONFIG = old_data, old_config
 
     def test_recordings_root_change_move_or_leave(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2251,7 +2360,7 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 saved = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(1)})
                 elsewhere = Path(temporary) / "samples"
                 result = server.change_recordings_root(
@@ -2266,7 +2375,7 @@ class SyncRegressionTests(unittest.TestCase):
                 back = Path(temporary) / "moved-samples"
                 server.save_recording({
                     "category": "narration", "tags": "", "format": "wav",
-                    "project": "speaking",
+                    "project": "speaking", "profileId": "",
                     "audioBase64": self._wav_base64(1)})
                 result = server.change_recordings_root(
                     {"path": str(back), "moveExisting": True})
@@ -2296,7 +2405,7 @@ class SyncRegressionTests(unittest.TestCase):
                 (tree / "notes.txt").write_text("not audio", encoding="utf-8")
                 result = server.import_recordings(
                     {"paths": [str(tree)], "project": "", "category": "",
-                     "mode": "copy"})
+                     "mode": "copy", "profileId": ""})
                 self.assertEqual(len(result["imported"]), 2)
                 self.assertEqual(len(result["skipped"]), 1)
                 self.assertIn("unsupported", result["skipped"][0]["reason"])
@@ -2309,14 +2418,15 @@ class SyncRegressionTests(unittest.TestCase):
                 self.assertTrue(low.is_file())
                 again = server.import_recordings(
                     {"paths": [str(tree)], "project": "", "category": "",
-                     "mode": "copy"})
+                     "mode": "copy", "profileId": ""})
                 self.assertEqual(len(again["imported"]), 0)
                 # Register mode scans in place without copying.
                 external = Path(temporary) / "elsewhere.wav"
                 external.write_bytes(wav)
                 result = server.import_recordings(
                     {"paths": [str(external)], "project": "speaking",
-                     "category": "natural-speech", "mode": "register"})
+                     "category": "natural-speech", "mode": "register",
+                     "profileId": ""})
                 self.assertEqual(len(result["imported"]), 1)
                 listing = server.list_recordings()["recordings"]
                 registered = [item for item in listing if item["external"]]

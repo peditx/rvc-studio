@@ -1,11 +1,12 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {ArrowLeft, ArrowRight, CheckCircle2, Circle, Loader2, RefreshCw} from 'lucide-react';
-import {WorkspaceSectionId} from '../../types/rvc';
+import {VoiceProfile, WorkspaceSectionId} from '../../types/rvc';
 import {rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {SectionHeader} from '../shared/AudioControls';
 import {useI18n} from '../../i18n/translations';
 
 interface StartViewProps {
+  voiceProfile?: VoiceProfile | null;
   dependencyMissingCount: number;
   dependenciesLoaded: boolean;
   hasInstrumental: boolean;
@@ -57,6 +58,7 @@ const EMPTY_FACTS: StepFacts = {
  * recordings list, task states) — nothing is marked done by guessing.
  */
 export function StartView({
+  voiceProfile,
   dependencyMissingCount,
   dependenciesLoaded,
   hasInstrumental,
@@ -72,7 +74,7 @@ export function StartView({
     setLoading(true);
     const [inventory, recordings, tasks, separation] = await Promise.all([
       rvcBackendBridge.refreshModelInventory(),
-      rvcBackendBridge.listRecordings(),
+      rvcBackendBridge.listRecordings(voiceProfile?.id ?? ''),
       rvcBackendBridge.tasks(),
       rvcBackendBridge.uvr5Status(),
     ]);
@@ -224,8 +226,8 @@ export function StartView({
       id: 'recording-studio',
       titleEn: 'Record and sort your voice',
       titleFa: 'ضبط و دسته‌بندی صدای خودت',
-      descEn: 'Two separate models: PeDitX Singing (priority) and PeDitX Speaking. Record into their ready-made categories; categories only organise quality, each model trains from one combined dataset.',
-      descFa: 'دو مدل جدا: PeDitX خوانندگی (اولویت‌دار) و PeDitX گفتار. در دسته‌های آماده‌شان ضبط کن؛ دسته‌ها فقط برای مدیریت کیفیت‌اند و هر مدل از یک دیتاست ترکیبی واحد آموزش می‌بیند.',
+      descEn: `Two separate models for the selected profile${voiceProfile ? ` (${voiceProfile.name})` : ''}: Singing (priority) and Speaking. Record into their ready-made categories; categories only organise quality, each model trains from one combined dataset.`,
+      descFa: `دو مدل جدا برای پروفایل انتخابی${voiceProfile ? ` (${voiceProfile.name})` : ''}: خوانندگی (اولویت‌دار) و گفتار. در دسته‌های آماده‌شان ضبط کن؛ دسته‌ها فقط برای مدیریت کیفیت‌اند و هر مدل از یک دیتاست ترکیبی واحد آموزش می‌بیند.`,
       buttonEn: 'Go to recording',
       buttonFa: 'برو به ضبط صدا',
       done: facts.recordings == null ? null : facts.recordings > 0,
@@ -439,7 +441,7 @@ export function StartView({
         {([
           {
             id: 'singing' as const,
-            title: tr('🎤 PeDitX Singing — singing (priority)', '🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)'),
+            title: tr(`🎤 ${voiceProfile?.name ?? 'My Voice'} — Singing (priority)`, `🎤 ${voiceProfile?.name ?? 'صدای من'} — خوانندگی (اولویت‌دار)`),
             desc: tr('Your singing clone: record singing categories, train one dataset, convert song vocals to your voice.',
                      'کلون خوانندگی تو: دسته‌های خوانندگی را ضبط کن، یک دیتاست آموزش بده و وکال آهنگ را به صدای خودت تبدیل کن.'),
             seconds: facts.singingSeconds,
@@ -447,7 +449,7 @@ export function StartView({
           },
           {
             id: 'speaking' as const,
-            title: tr('🗣 PeDitX Speaking — speech & dubbing', '🗣 PeDitX گفتار — صحبت و دوبله'),
+            title: tr(`🗣 ${voiceProfile?.name ?? 'My Voice'} — Speaking & dubbing`, `🗣 ${voiceProfile?.name ?? 'صدای من'} — گفتار و دوبله`),
             desc: tr('Your speaking clone: record speech categories, train one dataset, use it for dubbing and narration.',
                      'کلون گفتاری تو: دسته‌های صحبت را ضبط کن، یک دیتاست آموزش بده و برای دوبله و نریشن استفاده کن.'),
             seconds: facts.speakingSeconds,

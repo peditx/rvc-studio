@@ -47,6 +47,26 @@ export async function openPath(path: string): Promise<void> {
   await invoke<void>('open_path', {path});
 }
 
+export interface StorageState {
+  /** False on first run: nothing installs until the user picks a folder. */
+  chosen: boolean;
+  currentDir: string;
+  defaultDir: string;
+  legacyDir: string;
+  legacyPresent: boolean;
+  legacyMigrationPending: boolean;
+}
+
+export async function getStorageState(): Promise<StorageState | null> {
+  if (!isDesktop) return null;
+  return invoke<StorageState>('get_storage_state');
+}
+
+export async function dismissLegacyMigration(): Promise<void> {
+  if (!isDesktop) return;
+  await invoke<void>('dismiss_legacy_migration');
+}
+
 export async function restartBackend(): Promise<unknown> {
   if (!isDesktop) return null;
   return invoke<unknown>('restart_backend');

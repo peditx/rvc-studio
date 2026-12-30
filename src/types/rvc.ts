@@ -492,11 +492,21 @@ export interface DependencyRuntimeView {
   errorDetails?: string;
 }
 
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  slug: string;
+  createdIso: string;
+  singingExpName: string;
+  speakingExpName: string;
+}
+
 export interface RecordingEntry {
   path: string;
   fileName: string;
   category: string;
   project: string;
+  profileId: string;
   tags: string[];
   selected: boolean;
   createdIso: string;

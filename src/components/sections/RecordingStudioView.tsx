@@ -1,12 +1,13 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Mic, Pause, Play, RefreshCw, Square, Trash2, Upload} from 'lucide-react';
-import {RecordingEntry, VoiceProjectSummary} from '../../types/rvc';
+import {RecordingEntry, VoiceProfile, VoiceProjectSummary} from '../../types/rvc';
 import {pickFiles, pickFolder} from '../../bridges/desktopBridge';
 import {BridgeDispatchResult, audioObjectUrl, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {SectionHeader} from '../shared/AudioControls';
 import {useI18n} from '../../i18n/translations';
 
 interface RecordingStudioViewProps {
+  voiceProfile?: VoiceProfile | null;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   onContinueToTraining?: (expName: string, datasetDir: string) => void;
   initialProject?: string;
@@ -18,27 +19,27 @@ interface RecordingStudioViewProps {
 // showed no Singing/Speaking choice at all and looked voice-only.
 const FALLBACK_PROJECTS: VoiceProjectSummary[] = [
   {
-    id: 'singing', expName: 'PeDitX-Singing',
-    titleEn: 'PeDitX Singing', titleFa: 'PeDitX خوانندگی',
+    id: 'singing', expName: 'my-voice-singing',
+    titleEn: 'Singing', titleFa: 'خوانندگی',
     count: 0, totalSeconds: 0, selectedSeconds: 0,
     fullTargetMinSeconds: 1800, fullTargetMaxSeconds: 2700,
     categories: [], pilot: [],
   },
   {
-    id: 'speaking', expName: 'PeDitX-Speaking',
-    titleEn: 'PeDitX Speaking', titleFa: 'PeDitX گفتار',
+    id: 'speaking', expName: 'my-voice-speaking',
+    titleEn: 'Speaking', titleFa: 'گفتار',
     count: 0, totalSeconds: 0, selectedSeconds: 0,
     fullTargetMinSeconds: 1800, fullTargetMaxSeconds: 2700,
     categories: [], pilot: [],
   },
 ];
 
-export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, initialProject}: RecordingStudioViewProps) {
+export function RecordingStudioView({voiceProfile, onBridgeReceipt, onContinueToTraining, initialProject}: RecordingStudioViewProps) {
   const {tr} = useI18n();
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
   const [category, setCategory] = useState('natural');
   const [tags, setTags] = useState('');
-  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [expName, setExpName] = useState(voiceProfile?.singingExpName ?? 'my-voice-singing');
   const [projects, setProjects] = useState<VoiceProjectSummary[]>([]);
   const [projectTab, setProjectTab] = useState<string>(initialProject || 'singing');
   const [recordingsRoot, setRecordingsRoot] = useState('');
@@ -88,7 +89,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
   };
 
   const refresh = async () => {
-    const res = await rvcBackendBridge.listRecordings();
+    const res = await rvcBackendBridge.listRecordings(voiceProfile?.id ?? '');
     const payload = res.payloadPreview as {
       recordings?: RecordingEntry[];
       projects?: VoiceProjectSummary[];
@@ -108,7 +109,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
   useEffect(() => {
     if (initialProject) {
       setProjectTab(initialProject);
-      setExpName(initialProject === 'speaking' ? 'PeDitX-Speaking' : 'PeDitX-Singing');
+      setExpName(initialProject === 'speaking' ? (voiceProfile?.speakingExpName ?? 'my-voice-speaking') : (voiceProfile?.singingExpName ?? 'my-voice-singing'));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialProject]);
@@ -210,7 +211,8 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
         tags,
         format,
         btoa(binary),
-        projectTab
+        projectTab,
+        voiceProfile?.id ?? ''
       );
       onBridgeReceipt(res);
       if (res.accepted) await refresh();
@@ -238,7 +240,8 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
         tags,
         format,
         btoa(binary),
-        projectTab
+        projectTab,
+        voiceProfile?.id ?? ''
       );
       onBridgeReceipt(res);
       if (res.accepted) await refresh();
@@ -256,7 +259,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
 
   const sendToDataset = async (categoryName: string, allProject = false) => {
     const res = await rvcBackendBridge.sendRecordingsToDataset(
-      expName.trim(), categoryName, projectTab, allProject);
+      expName.trim(), categoryName, projectTab, allProject, voiceProfile?.id ?? '');
     onBridgeReceipt(res);
     const payload = res.payloadPreview as {expName?: string; datasetDir?: string} | undefined;
     if (res.accepted && payload?.datasetDir) {
@@ -287,7 +290,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
     if (!paths.length) return;
     setBusy(true);
     try {
-      const res = await rvcBackendBridge.importRecordings(paths, projectTab, category, importMode);
+      const res = await rvcBackendBridge.importRecordings(paths, projectTab, category, importMode, voiceProfile?.id ?? '');
       onBridgeReceipt(res);
       const payload = res.payloadPreview as typeof importReport;
       if (res.accepted && payload) setImportReport(payload);
@@ -338,15 +341,15 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
               className={`text-start rounded-xl border p-4 space-y-1 ${projectTab === item.id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
               <span className="block text-base font-bold">
                 {item.id === 'singing'
-                  ? tr('🎤 PeDitX Singing — singing voice (priority)', '🎤 PeDitX خوانندگی — صدای خوانندگی (اولویت‌دار)')
-                  : tr('🗣 PeDitX Speaking — speaking voice', '🗣 PeDitX گفتار — صدای صحبت و دوبله')}
+                  ? tr(`🎤 ${voiceProfile?.name ?? 'My Voice'} — Singing (priority)`, `🎤 ${voiceProfile?.name ?? 'صدای من'} — خوانندگی (اولویت‌دار)`)
+                  : tr(`🗣 ${voiceProfile?.name ?? 'My Voice'} — Speaking`, `🗣 ${voiceProfile?.name ?? 'صدای من'} — گفتار و دوبله`)}
               </span>
               <span className="block text-xs text-zinc-500 dark:text-zinc-400">
                 {item.id === 'singing'
-                  ? tr('Record singing here: natural, low/mid/high, vibrato, falsetto, belt, rap, rock/metal… All categories combine into ONE dataset -> PeDitX-Singing model.',
-                       'خوانندگی را اینجا ضبط کن: طبیعی، بم/میانی/اوج، ویبره، فالستو، بلت، رپ، راک/متال… همه‌ی دسته‌ها یک دیتاست واحد می‌شوند و مدل PeDitX-Singing را می‌سازند.')
-                  : tr('Record speech here: natural speech, narration, dubbing, characters, emotions… All categories combine into ONE dataset -> PeDitX-Speaking model.',
-                       'صحبت را اینجا ضبط کن: صحبت طبیعی، نریشن، دوبله، شخصیت‌ها، احساس‌ها… همه‌ی دسته‌ها یک دیتاست واحد می‌شوند و مدل PeDitX-Speaking را می‌سازند.')}
+                  ? tr('Record singing here: natural, low/mid/high, vibrato, falsetto, belt, rap, rock/metal… All categories combine into ONE dataset for this profile.',
+                       'خوانندگی را اینجا ضبط کن: طبیعی، بم/میانی/اوج، ویبره، فالستو، بلت، رپ، راک/متال… همه‌ی دسته‌ها یک دیتاست واحد برای همین پروفایل می‌شوند.')
+                  : tr('Record speech here: natural speech, narration, dubbing, characters, emotions… All categories combine into ONE dataset for this profile.',
+                       'صحبت را اینجا ضبط کن: صحبت طبیعی، نریشن، دوبله، شخصیت‌ها، احساس‌ها… همه‌ی دسته‌ها یک دیتاست واحد برای همین پروفایل می‌شوند.')}
               </span>
               <span className="block text-xs font-semibold">
                 {tr('Recorded so far', 'تا حالا ضبط شده')}: {formatSeconds(item.totalSeconds)}
@@ -361,8 +364,8 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, init
         </button>
         <p className="text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
           {tr(
-            'Two independent models, never mixed: all Singing categories combine into one Singing training dataset -> PeDitX-Singing.pth + index; all Speaking categories combine into one Speaking training dataset -> PeDitX-Speaking.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.',
-            'دو مدل مستقل و هرگز مخلوط‌نشدنی: همه‌ی دسته‌های خوانندگی به یک دیتاست واحد آموزش خوانندگی وصل می‌شوند و خروجی PeDitX-Singing.pth + ایندکس است؛ همه‌ی دسته‌های گفتار هم به یک دیتاست واحد گفتار و خروجی PeDitX-Speaking.pth + ایندکس. دسته‌ها فقط برای مدیریت و کنترل کیفیت‌اند؛ RVC استاندارد لیبل دسته را یاد نمی‌گیرد و هیچ دسته‌ای مدل جدا نمی‌سازد.'
+            `Two independent models for this profile, never mixed: all Singing categories combine into one Singing training dataset -> ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + index; all Speaking categories combine into one Speaking training dataset -> ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.',
+            `دو مدل مستقل برای همین پروفایل و هرگز مخلوط‌نشدنی: همه‌ی دسته‌های خوانندگی به یک دیتاست واحد آموزش خوانندگی وصل می‌شوند و خروجی ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + ایندکس است؛ همه‌ی دسته‌های گفتار هم به یک دیتاست واحد گفتار و خروجی ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + ایندکس. دسته‌ها فقط برای مدیریت و کنترل کیفیت‌اند؛ RVC استاندارد لیبل دسته را یاد نمی‌گیرد و هیچ دسته‌ای مدل جدا نمی‌سازد.'
           )}
         </p>
         {activeProject && (

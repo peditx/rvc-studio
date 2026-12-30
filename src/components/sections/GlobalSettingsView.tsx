@@ -92,6 +92,14 @@ export function GlobalSettingsView({
         ),
       );
     } catch (error) {
+      // The shell stops the backend before copying so no locked runtime
+      // files are skipped; if the change failed, bring the backend back
+      // on the previous location instead of leaving the app dead.
+      try {
+        await restartBackend();
+      } catch {
+        /* backend may still be waiting for a first-run choice */
+      }
       onBridgeReceipt(
         storageReceipt(
           false,
