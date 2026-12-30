@@ -269,6 +269,7 @@ class AdapterTests(unittest.TestCase):
                     "sampleRate": "40k", "ifF0": flag, "version": "v2", "info": "test",
                 }
                 with mock.patch.dict(sys.modules, {"train": package, "train.process_ckpt": module}), \
+                     mock.patch.object(server, "require_dependencies"), \
                      mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
                     result = server.model_merge(body)
                 self.assertEqual(merge.args[4], "Yes" if flag else "No")
@@ -918,6 +919,119 @@ class SyncRegressionTests(unittest.TestCase):
             server._prepare_vc({"modelPath": "model.pth", "speakerId": 0, "indexRate": 0.5,
                                 "autoMatchIndex": True, "indexPath": "picked.index"})
         self.assertEqual(cli.resolve_index.call_args.args[0], "picked.index")
+
+    def _write_zip(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with __import__("zipfile").ZipFile(path, "w") as bundle:
+            bundle.writestr("weights", b"ok")
+
+    def test_inventory_scans_model_folders_and_pairs_same_folder_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "weights"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(root / "logs"))
+            self._write_zip(weights / "top.pth")
+            self._write_zip(weights / "singer" / "voice.pth")
+            (weights / "singer" / "added_IVF1_Flat_nprobe_1_v2.index").write_bytes(b"index")
+            (weights / "singer" / "readme.txt").write_text("extra", encoding="utf-8")
+            self._write_zip(weights / "duo" / "a.pth")
+            self._write_zip(weights / "duo" / "b.pth")
+            self._write_zip(weights / "duo" / "G_100.pth")
+            self._write_zip(weights / "duo" / "D_100.pth")
+            self._write_zip(weights / "pretrained_v2" / "f0G40k.pth")
+            exp = server.ENGINE_DIR / "logs" / "exp1"
+            self._write_zip(exp / "G_100.pth")
+            self._write_zip(exp / "D_100.pth")
+            checkpoint = {"version": "v2", "sr": 40000, "f0": 1, "config": [0, 40000], "info": ""}
+            with mock.patch.object(server, "_torch_load", return_value=checkpoint):
+                inventory = server.model_inventory()
+            by_name = {model["name"]: model for model in inventory["models"]}
+            self.assertIn("top", by_name)
+            self.assertIn("singer", by_name)
+            self.assertTrue(by_name["singer"]["associatedIndexPath"].endswith(".index"))
+            self.assertIn("duo / a", by_name)
+            self.assertIn("duo / b", by_name)
+            self.assertFalse(any("G_100" in name or "f0G40k" in name for name in by_name))
+            self.assertEqual([c["expName"] for c in inventory["checkpoints"]], ["exp1"])
+
+    def test_inventory_identifies_models_without_torch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "weights"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(root / "logs"))
+            self._write_zip(weights / "singer" / "voice.pth")
+            with mock.patch.object(server, "_torch_load", side_effect=ModuleNotFoundError("No module named 'torch'")):
+                inventory = server.model_inventory()
+            self.assertEqual(len(inventory["models"]), 1)
+            model = inventory["models"][0]
+            self.assertEqual(model["name"], "singer")
+            self.assertFalse(model["metadataKnown"])
+            self.assertEqual(model["version"], "unknown")
+            self.assertIn("PyTorch Core", model["note"])
+
+    def test_pretrained_variants_recognised_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            assets = server.ENGINE_DIR / "assets"
+            # Hand-downloaded pack, nested from an extracted archive.
+            for kind in ("G", "D"):
+                for rate in ("32k", "40k", "48k"):
+                    self._write_zip(assets / "pretrained_v2" / "pretrained_v2" / f"f0{kind}{rate}.pth")
+                    self._write_zip(assets / "pretrained_v2" / f"{kind}{rate}.pth")
+                    self._write_zip(assets / "pretrained" / f"f0{kind}{rate}.pth")
+            mute = server.ENGINE_DIR / "logs" / "mute"
+            for relative in ("0_gt_wavs/mute40k.wav", "3_feature768/mute.npy",
+                             "2a_f0/mute.wav.npy", "2b-f0nsf/mute.wav.npy"):
+                target = mute / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+            inventory = server.pretrained_inventory()
+            self.assertEqual(inventory["presentCount"], 18)
+            self.assertEqual(inventory["totalCount"], 24)
+            by_key = {(v["version"], v["ifF0"], v["sampleRate"], v["kind"]): v for v in inventory["variants"]}
+            self.assertTrue(by_key[("v2", True, "40k", "G")]["present"])
+            self.assertTrue(by_key[("v2", False, "48k", "D")]["present"])
+            self.assertTrue(by_key[("v1", True, "32k", "G")]["present"])
+            self.assertFalse(by_key[("v1", False, "40k", "G")]["present"])
+            # Verification passes from the user's files; the downloader
+            # targets those same files so nothing is downloaded again.
+            result = server.verify_dependency("pretrained-v2-f0", load=False)
+            self.assertIn("18 / 24", result["checks"]["pretrainedVariants"])
+            destinations = [str(dest) for _url, dest in server._dependency_files("pretrained-v2-f0")]
+            self.assertTrue(any("pretrained_v2/pretrained_v2/f0G40k.pth" in d.replace("\\", "/") for d in destinations))
+            # Training resolves the recognised v1 file, and a missing
+            # manual-only variant fails readably instead of a raw 404.
+            params = {"version": "v1", "ifF0": True, "sampleRate": "40k",
+                      "pretrainedGPath": "assets/pretrained/f0G40k.pth"}
+            self.assertEqual(server._resolve_pretrained(params, "pretrainedGPath", "G").name, "f0G40k.pth")
+            missing = {"version": "v1", "ifF0": False, "sampleRate": "40k",
+                       "pretrainedGPath": "assets/pretrained/G40k.pth"}
+            with self.assertRaises(server.HTTPException) as caught:
+                server._resolve_pretrained(missing, "pretrainedGPath", "G")
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("no in-app downloader", caught.exception.detail)
+
+    def test_heavy_endpoints_gate_missing_torch_readably(self):
+        def fake_verify(dependency_id, load=True):
+            if dependency_id == "pytorch-core":
+                raise ImportError("No module named 'torch'")
+            return {"dependencyId": dependency_id, "verified": True, "checks": {}}
+
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
+                mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
+            with self.assertRaises(server.HTTPException) as caught:
+                server.model_inspect({"modelPath": "model.pth"})
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("pytorch-core", caught.exception.detail)
+            self.assertIn("System & Dependencies", caught.exception.detail)
+            with self.assertRaises(server.HTTPException) as caught:
+                server.single_conversion(self.voice())
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("voice conversion", caught.exception.detail)
+
 
 
 if __name__ == "__main__":

@@ -147,8 +147,8 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
               <div>
                 <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   {tr(
-                    'Inference Voice Models (assets/weights/*.pth)',
-                    'مدل‌های صدای آماده اجرا (assets/weights/*.pth)'
+                    'Inference Voice Models (assets/weights/**/*.pth)',
+                    'مدل‌های صدای آماده اجرا (assets/weights/**/*.pth)'
                   )}
                 </h2>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -192,8 +192,8 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
                   {tr(
-                    'Place inference models in assets/weights or select one with the native file picker below.',
-                    'مدل‌های استنتاج را در assets/weights قرار دهید یا از انتخابگر فایل زیر استفاده کنید.'
+                    'Place inference models in assets/weights (a model folder with its .pth and .index inside works too) or select one with the native file picker below.',
+                    'مدل‌های استنتاج را در assets/weights قرار دهید (پوشه‌ی مدل با فایل‌های .pth و .index داخلش هم شناسایی می‌شود) یا از انتخابگر فایل زیر استفاده کنید.'
                   )}
                 </p>
               </div>
@@ -278,7 +278,7 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                 >
                   <span className="text-xs font-medium">{checkpoint.expName}</span>
                   <span dir="ltr" className="font-mono text-[11px] text-zinc-500 truncate">
-                    {checkpoint.generatorFile} · epoch {checkpoint.epoch} · {checkpoint.sizeLabel}
+                    {checkpoint.generatorFile} · epoch {checkpoint.epoch ?? 'unknown'} · {checkpoint.sizeLabel}
                   </span>
                 </button>
               ))}

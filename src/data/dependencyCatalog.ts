@@ -161,7 +161,7 @@ export const DEPENDENCY_CATALOG: DependencyCatalogItem[] = [
     name: 'RVC v2 Pretrained Base Weights (F0)',
     category: 'Model Training',
     importance: 'required',
-    shortDescription: 'Generator & Discriminator base checkpoints (f0G/f0D 32k, 40k, 48k) plus the mute bundle.',
+    shortDescription: 'Generator & Discriminator base checkpoints (f0G/f0D 32k, 40k, 48k) plus the mute bundle. Hand-placed v1/v2, F0/no-F0 files in assets/pretrained and assets/pretrained_v2 (including subfolders) are recognised and never re-downloaded; only v2 F0 has an in-app downloader, the other variants are manual-placement only.',
     whyRequired: 'Required starting weights for fine-tuning custom RVC v2 pitch-guided voice models.',
     dependentFeatures: ['Model Training'],
     requiredVersionRange: 'RVC v2 (32k / 40k / 48k)',

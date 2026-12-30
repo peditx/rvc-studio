@@ -118,7 +118,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   },
   'pretrained-v2-f0': {
     name: 'وزن‌های پایه پیش‌آموزش‌دیده RVC v2 (با F0)',
-    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k.',
+    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k. فایل‌های دستی v1/v2 با F0 و بدون F0 در assets/pretrained و assets/pretrained_v2 (از جمله زیرپوشه‌ها) شناسایی می‌شوند و دوباره دانلود نمی‌شوند؛ فقط v2 با F0 دانلودر داخل برنامه دارد و بقیه‌ی واریانت‌ها فقط دستی قابل تأمین‌اند.',
     whyRequired: 'وزن‌های شروع ضروری برای تنظیم دقیق (Fine-Tuning) مدل‌های جدید RVC v2.',
     downloadSourceLabel: 'HuggingFace · pretrained_v2',
   },

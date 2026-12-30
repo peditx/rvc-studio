@@ -184,9 +184,13 @@ export interface ModelInventoryEntry {
   name: string;
   fileName: string;
   filePath: string;
-  version: RvcVersion;
-  sampleRate: RvcSampleRate;
-  ifF0: boolean;
+  relativePath: string;
+  // 'unknown' when the file is identified but PyTorch is not installed
+  // to read its metadata; never guessed.
+  version: RvcVersion | 'unknown';
+  sampleRate: RvcSampleRate | 'unknown';
+  ifF0: boolean | null;
+  metadataKnown: boolean;
   associatedIndexPath: string;
   sizeLabel: string;
   modifiedLabel: string;
@@ -198,11 +202,11 @@ export interface CheckpointEntry {
   expName: string;
   generatorFile: string;
   discriminatorFile: string;
-  epoch: number;
+  epoch: number | null;
   step: number;
   sampleRate: RvcSampleRate;
   version: RvcVersion;
-  ifF0: boolean;
+  ifF0: boolean | null;
   sizeLabel: string;
 }
 
@@ -211,7 +215,7 @@ export interface IndexFileEntry {
   fileName: string;
   filePath: string;
   expName: string;
-  version: RvcVersion;
+  version: RvcVersion | 'unknown';
   vectorCount: string;
   sizeLabel: string;
 }

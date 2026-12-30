@@ -91,8 +91,8 @@ This is a Windows-only app. Linux and macOS are not supported.
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
 | **PyMSS (UVR5) Separation** | Implemented (weights download per model, or use your own); end-to-end verification pending |
 | **Faiss Index Build** | Implemented; end-to-end verification pending |
-| **Model Training** | Implemented for v2 F0 pretrained weights; v1 / no-F0 pretrained weights have no downloader yet, and a full training run is not yet verified end-to-end |
-| **Model Inventory Scan** | Implemented (`.pth` / `.index` detection) |
+| **Model Training** | Implemented; hand-placed v1/v2 F0 and no-F0 pretrained weights in `assets/pretrained` / `assets/pretrained_v2` (including subfolders) are recognised and reused, only v2 F0 has an in-app downloader, and a full training run is not yet verified end-to-end |
+| **Model Inventory Scan** | Implemented (recursive `.pth` / `.index` detection, model folders paired with their same-folder index; files are identified even before PyTorch is installed, with metadata marked unknown) |
 | **System Probe** | Implemented (CPU/GPU/DirectML detection; NVIDIA cards detected via nvidia-smi even before CUDA is active) |
 | **GPU Acceleration (CUDA)** | Implemented (CUDA PyTorch wheel torch 2.4.1+cu124 from System & Dependencies; CPU runtime remains the fallback); GPU verification pending |
 | **Config Persistence** | Implemented (JSON config with UI) |
@@ -137,7 +137,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (42 tests)
+# Backend tests (46 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

@@ -228,13 +228,23 @@ export function VoiceConversionView({
           value={mode === 'single' ? single.modelPath : batch.modelPath}
           options={[
             {value: '', label: '—'},
-            ...models.map((model) => ({value: model.filePath, label: model.name})),
+            ...models.map((model) => ({
+              value: model.filePath,
+              label: model.name === model.fileName.replace(/\.pth$/i, '')
+                ? model.name
+                : `${model.name} (${model.fileName})`,
+            })),
           ]}
-          onChange={(v) =>
-            mode === 'single'
-              ? setSingle((s) => ({...s, modelPath: v}))
-              : setBatch((b) => ({...b, modelPath: v}))
-          }
+          onChange={(v) => {
+            // Pair the .index found beside the model (same folder) so a
+            // folder-shaped download converts with retrieval immediately.
+            const paired = models.find((model) => model.filePath === v)?.associatedIndexPath ?? '';
+            if (mode === 'single') {
+              setSingle((s) => ({...s, modelPath: v, indexPath: paired || s.indexPath}));
+            } else {
+              setBatch((b) => ({...b, modelPath: v, indexPath: paired || b.indexPath}));
+            }
+          }}
         />
       )}
 
@@ -261,7 +271,7 @@ export function VoiceConversionView({
                     {tr('Voice Model & Input Routing', 'مسیر مدل صدا و فایل ورودی')}
                   </h2>
                   <span dir="ltr" className="font-mono text-[11px] text-zinc-500 dark:text-zinc-500">
-                    assets/weights/*.pth
+                    assets/weights/**/*.pth
                   </span>
                 </div>
 

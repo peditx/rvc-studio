@@ -75,7 +75,7 @@ os.chdir(ENGINE_DIR)
 def ensure_dirs():
     for path in (DATA_DIR / "outputs", DATA_DIR / "logs", DATA_DIR / "tasks", DATA_DIR / "downloads"):
         path.mkdir(parents=True, exist_ok=True)
-    for path in ("assets/weights", "assets/indices", "assets/rmvpe", "assets/hubert_base", "assets/pretrained_v2", "logs"):
+    for path in ("assets/weights", "assets/indices", "assets/rmvpe", "assets/hubert_base", "assets/pretrained", "assets/pretrained_v2", "logs"):
         (ENGINE_DIR / path).mkdir(parents=True, exist_ok=True)
 
 
@@ -573,6 +573,7 @@ def _convert_one(vc, speaker_id, index_path, params, input_path, output_path):
 
 def single_conversion(params):
     validate_inference(params)
+    require_dependencies("voice conversion", _inference_dependencies(params))
     input_path = existing_file(params["inputAudioPath"])
     if input_path.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(415, "Unsupported input audio extension")
@@ -638,6 +639,7 @@ def inference_batch(body: dict):
     output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
     if output_dir == input_dir:
         raise HTTPException(400, "outputDir must differ from inputDir")
+    require_dependencies("batch voice conversion", _inference_dependencies(params))
     ensure_dirs()
     task_suffix = uuid.uuid4().hex
     request_path = DATA_DIR / "tasks" / f"batch-{task_suffix}.json"
@@ -748,6 +750,16 @@ def realtime_devices(hostApi: str = ""):
 def realtime_start(body: dict):
     params = parse_body(REALTIME_SCHEMA, body)
     validate_realtime(params)
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile", "sounddevice-portaudio"]
+    if params["f0Method"] == "rmvpe":
+        required.append("rmvpe-weights")
+    elif params["f0Method"] == "fcpe":
+        required.append("fcpe-realtime-weights")
+    elif params["f0Method"] == "pm":
+        required.append("pitch-extractors-pack")
+    if params["indexRate"]:
+        required.append("faiss-index")
+    require_dependencies("real-time conversion", required)
     if not REALTIME_WORKER.is_file():
         raise HTTPException(500, f"Real-time worker not found: {REALTIME_WORKER}")
     snapshot = _realtime_audio_snapshot(params["hostApi"])
@@ -826,7 +838,24 @@ DEPENDENCY_DISPLAY_NAMES = {
     "faiss-index": "Faiss", "pitch-extractors-pack": "Pitch extractors pack",
     "training-toolkit": "TensorBoard, SciPy, scikit-learn & Matplotlib",
     "librosa-soundfile": "Librosa & SoundFile",
+    "sounddevice-portaudio": "SoundDevice / PortAudio",
+    "fcpe-realtime-weights": "FCPE realtime weights",
+    "uvr5-weights-pack": "PyMSS separation weights",
+    "cuda-pytorch-wheel": "CUDA PyTorch wheel",
+    "directml-runtime": "DirectML runtime",
 }
+
+
+def _inference_dependencies(params):
+    """Heavy modules/weights conversion imports, checked before any work."""
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
+    if params["f0Method"] == "rmvpe":
+        required.append("rmvpe-weights")
+    elif params["f0Method"] in {"pm", "fcpe"}:
+        required.append("pitch-extractors-pack")
+    if params["indexRate"]:
+        required.append("faiss-index")
+    return required
 
 
 def require_dependencies(stage, dependency_ids):
@@ -991,6 +1020,10 @@ def prepare_training(params):
 
 
 def training_command(params):
+    pretrained = {
+        "-pg": _resolve_pretrained(params, "pretrainedGPath", "G"),
+        "-pd": _resolve_pretrained(params, "pretrainedDPath", "D"),
+    }
     prepare_training(params)
     gpus = params["gpus"]
     device = _training_device()
@@ -1003,9 +1036,9 @@ def training_command(params):
         "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
         "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
     ]
-    for flag, key in (("-pg", "pretrainedGPath"), ("-pd", "pretrainedDPath")):
-        if params[key]:
-            command += [flag, str(existing_file(params[key], ".pth"))]
+    for flag, path in pretrained.items():
+        if path is not None:
+            command += [flag, str(path)]
     return command
 
 
@@ -1272,6 +1305,7 @@ def uvr5_separate(body: dict):
         raise HTTPException(400, f"Unknown current PyMSS model ID: {params['modelName']}")
     if not 0 <= params["aggressiveness"] <= 20:
         raise HTTPException(400, "aggressiveness must be 0..20")
+    require_dependencies("audio separation", ["pytorch-core", "librosa-soundfile", "uvr5-weights-pack"])
     from tools import pymss_webui
     _apply_runtime_config(pymss_webui.config)
     pymss_webui.weight_pymss_root = pymss_root()
@@ -1342,6 +1376,7 @@ def model_merge(body: dict):
     upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
     if target.exists() or upstream_target.exists():
         raise HTTPException(409, f"Output model already exists: {target}")
+    require_dependencies("model merging", ["pytorch-core"])
     with CKPT_LOCK:
         from train import process_ckpt
         # Upstream compares f0 with i18n("是"), not with a bool.
@@ -1366,6 +1401,7 @@ def model_extract(body: dict):
     upstream_target = ENGINE_DIR / "assets/weights" / f"{name}.pth"
     if target.exists() or upstream_target.exists():
         raise HTTPException(409, f"Output model already exists: {target}")
+    require_dependencies("model extraction", ["pytorch-core"])
     with CKPT_LOCK:
         from train.process_ckpt import extract_small_model
         result = extract_small_model(
@@ -1380,6 +1416,7 @@ def model_extract(body: dict):
 def model_inspect(body: dict):
     params = parse_body({"modelPath": str}, body)
     model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
+    require_dependencies("model inspection", ["pytorch-core"])
     from train.process_ckpt import show_info
     info = show_info(str(model_path))
     if "Traceback (most recent call last)" in info:
@@ -1505,6 +1542,7 @@ def model_export_onnx(body: dict):
     if output.exists():
         raise HTTPException(409, f"Output file already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
+    require_dependencies("ONNX export", ["pytorch-core"])
     with CKPT_LOCK:
         result = _export_model_onnx(model_path, output, SAMPLE_RATES[params["sampleRate"]], int(params["opsetVersion"]))
     return envelope("ckpt.export_onnx", "ONNX graph exported", result)
@@ -1528,27 +1566,184 @@ def _sr_label(value):
         raise ValueError(f"Unknown model sample rate: {value}")
 
 
+# Official pretrained base weights: assets/pretrained is v1, assets/pretrained_v2
+# is v2; each holds f0/no-f0 x G/D x 32k/40k/48k (12 files, 24 in total).
+PRETRAINED_NAME = re.compile(r"^(f0)?([GD])(32k|40k|48k)\.pth$", re.IGNORECASE)
+PRETRAINED_DIRS = {"v1": "assets/pretrained", "v2": "assets/pretrained_v2"}
+# Training checkpoints (G_2333333.pth) and pretrained files are never voice models.
+_TRAINING_CKPT_NAME = re.compile(r"^[GD]_\d+\.pth$", re.IGNORECASE)
+_MODEL_SCAN_SKIP_DIRS = {"pretrained", "pretrained_v2", "logs", "mute", "__pycache__", ".git"}
+
+
+def _walk_limited(root, max_depth):
+    """Yield files under root up to max_depth directory levels; no symlinks."""
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.relative_to(root).parts) if current != root else 0
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if depth < max_depth and not (current / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            yield current / name
+
+
+def pretrained_inventory():
+    """Map every standard pretrained variant to the user's file, if present.
+
+    Files the user downloaded by hand are recognised in assets/pretrained
+    (v1) and assets/pretrained_v2 (v2), including nested copies such as
+    pretrained_v2/pretrained_v2/... from an extracted archive. The nearest
+    pretrained/pretrained_v2 ancestor decides the version.
+    """
+    found = {}
+    for version, relative in PRETRAINED_DIRS.items():
+        root = ENGINE_DIR / relative
+        for path in _walk_limited(root, 3):
+            match = PRETRAINED_NAME.match(path.name)
+            if not match or not _file_looks_complete(path):
+                continue
+            file_version = version
+            for ancestor in path.parents:
+                if ancestor.name == "pretrained_v2":
+                    file_version = "v2"
+                    break
+                if ancestor.name == "pretrained":
+                    file_version = "v1"
+                    break
+                if ancestor == root:
+                    break
+            key = (file_version, bool(match.group(1)), match.group(3).lower(), match.group(2).upper())
+            # Prefer the canonical location over a nested duplicate.
+            canonical = ENGINE_DIR / PRETRAINED_DIRS[file_version] / path.name
+            if key not in found or path == canonical:
+                found[key] = path
+    variants = []
+    for version in ("v1", "v2"):
+        for if_f0 in (True, False):
+            for rate in ("32k", "40k", "48k"):
+                for kind in ("G", "D"):
+                    path = found.get((version, if_f0, rate, kind))
+                    variants.append({
+                        "version": version, "ifF0": if_f0, "sampleRate": rate, "kind": kind,
+                        "fileName": f"{'f0' if if_f0 else ''}{kind}{rate}.pth",
+                        "present": path is not None,
+                        "filePath": str(path) if path else "",
+                    })
+    present = sum(1 for variant in variants if variant["present"])
+    return {
+        "variants": variants, "presentCount": present, "totalCount": len(variants),
+        # Only v2 F0 (+ mute) has an in-app downloader; the rest are
+        # recognised when placed by hand and never re-downloaded.
+        "downloadable": "v2 F0 only; v1 and no-F0 variants are manual-placement only",
+    }
+
+
+def _pretrained_path(version, if_f0, sample_rate, kind):
+    for variant in pretrained_inventory()["variants"]:
+        if (variant["version"], variant["ifF0"], variant["sampleRate"], variant["kind"]) == (version, if_f0, sample_rate, kind):
+            return Path(variant["filePath"]) if variant["present"] else None
+    return None
+
+
+def _resolve_pretrained(params, key, kind):
+    """Use the user's existing pretrained file; never demand a re-download."""
+    value = params[key]
+    if not value:
+        return None  # explicit train-from-scratch stays allowed
+    try:
+        return existing_file(value, ".pth")
+    except HTTPException:
+        pass
+    found = _pretrained_path(params["version"], params["ifF0"], params["sampleRate"], kind)
+    if found is not None:
+        return found
+    name = f"{'f0' if params['ifF0'] else ''}{kind}{params['sampleRate']}.pth"
+    folder = PRETRAINED_DIRS[params["version"]]
+    hint = ("download pretrained-v2-f0 from System & Dependencies"
+            if params["version"] == "v2" and params["ifF0"] else
+            f"place it by hand in {folder}/ (this variant has no in-app downloader)")
+    raise HTTPException(
+        409,
+        f"Pretrained {kind} weights not found: {value}. Expected {name} for "
+        f"{params['version']} {'F0' if params['ifF0'] else 'no-F0'} {params['sampleRate']}; {hint}, "
+        "or clear the path to train from scratch.",
+    )
+
+
+def _model_files(weight_root):
+    """Voice-model .pth files, recursive to a bounded depth.
+
+    Downloaded voice models commonly arrive as a folder (model .pth plus
+    .index and extras), so a top-level-only scan misses them entirely.
+    Pretrained folders, training logs and G_/D_ checkpoints are excluded.
+    """
+    files = []
+    if not weight_root.is_dir():
+        return files
+    for dirpath, dirnames, filenames in os.walk(weight_root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.relative_to(weight_root).parts) if current != weight_root else 0
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if depth < 4 and name.lower() not in _MODEL_SCAN_SKIP_DIRS
+            and not (current / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            if not name.lower().endswith(".pth"):
+                continue
+            if _TRAINING_CKPT_NAME.match(name) or PRETRAINED_NAME.match(name):
+                continue
+            files.append(current / name)
+    return sorted(files)
+
+
 def model_inventory():
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
-    for path in sorted(weight_root.glob("*.pth")) if weight_root.is_dir() else []:
+    model_files = _model_files(weight_root)
+    per_folder = {}
+    for path in model_files:
+        per_folder[path.parent] = per_folder.get(path.parent, 0) + 1
+    for path in model_files:
+        relative = path.relative_to(weight_root)
+        if path.parent == weight_root:
+            name = path.stem
+        elif per_folder[path.parent] == 1:
+            name = str(relative.parent)
+        else:
+            # Several .pth in one folder: each is listed, folder + file.
+            name = f"{relative.parent} / {path.stem}"
+        model = {
+            "id": hashlib.sha1(str(path).encode()).hexdigest()[:16], "name": name,
+            "fileName": path.name, "filePath": str(path), "relativePath": str(relative),
+            "version": "unknown", "sampleRate": "unknown", "ifF0": None,
+            "metadataKnown": False, "associatedIndexPath": "",
+            "sizeLabel": _size_label(path.stat().st_size), "modifiedLabel": _modified_label(path),
+            "note": "",
+        }
         try:
             checkpoint = _torch_load(path)
             version = checkpoint.get("version", "v1")
             if version not in {"v1", "v2"}:
                 raise ValueError(f"Unknown model version: {version}")
             model_config = checkpoint.get("config") or [None]
-            sample_rate = _sr_label(checkpoint.get("sr") if checkpoint.get("sr") is not None else model_config[-1])
-            model = {
-                "id": hashlib.sha1(str(path).encode()).hexdigest()[:16], "name": path.stem,
-                "fileName": path.name, "filePath": str(path), "version": version, "sampleRate": sample_rate,
-                "ifF0": bool(checkpoint.get("f0", 1)), "associatedIndexPath": "",
-                "sizeLabel": _size_label(path.stat().st_size), "modifiedLabel": _modified_label(path),
+            model.update({
+                "version": version,
+                "sampleRate": _sr_label(checkpoint.get("sr") if checkpoint.get("sr") is not None else model_config[-1]),
+                "ifF0": bool(checkpoint.get("f0", 1)), "metadataKnown": True,
                 "note": str(checkpoint.get("info", "")),
-            }
-            models.append(model)
+            })
+        except ModuleNotFoundError:
+            # Without torch the file is still identified; metadata is
+            # honestly unknown instead of the model vanishing from the list.
+            model["note"] = "Metadata unread: PyTorch Core is not installed (System & Dependencies)"
         except Exception as error:
             errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+            continue
+        models.append(model)
     logs_root = ENGINE_DIR / "logs"
     for exp_dir in sorted(path for path in logs_root.iterdir() if path.is_dir()) if logs_root.is_dir() else []:
         try:
@@ -1560,15 +1755,20 @@ def model_inventory():
                 step_text = generator.stem[2:]
                 if not step_text.isdigit():
                     continue
-                data = _torch_load(generator)
-                epoch = int(data.get("iteration", 0))
-                weights = data.get("model", {})
-                if_f0 = bool(adapter["ifF0"]) if "ifF0" in adapter else any("emb_pitch" in key for key in weights)
                 step = int(step_text)
-                if step == 2333333:
-                    extracted = sorted(weight_root.glob(f"{exp_dir.name}_e{epoch}_s*.pth"))
-                    match = re.search(r"_s(\d+)\.pth$", extracted[-1].name) if extracted else None
-                    step = int(match.group(1)) if match else -1
+                epoch, if_f0 = None, bool(adapter["ifF0"]) if "ifF0" in adapter else None
+                try:
+                    data = _torch_load(generator)
+                    epoch = int(data.get("iteration", 0))
+                    weights = data.get("model", {})
+                    if if_f0 is None:
+                        if_f0 = any("emb_pitch" in key for key in weights)
+                    if step == 2333333:
+                        extracted = sorted(weight_root.glob(f"{exp_dir.name}_e{epoch}_s*.pth"))
+                        match = re.search(r"_s(\d+)\.pth$", extracted[-1].name) if extracted else None
+                        step = int(match.group(1)) if match else -1
+                except ModuleNotFoundError:
+                    pass  # checkpoint still listed; epoch/F0 honestly unknown
                 discriminator = exp_dir / f"D_{step_text}.pth"
                 checkpoints.append({
                     "id": hashlib.sha1(str(generator).encode()).hexdigest()[:16], "expName": exp_dir.name,
@@ -1579,7 +1779,7 @@ def model_inventory():
         except Exception as error:
             errors.append({"filePath": str(exp_dir), "error": f"{type(error).__name__}: {error}"})
     index_roots = []
-    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root):
+    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root):
         root = root.resolve()
         if root.is_dir() and root not in index_roots:
             index_roots.append(root)
@@ -1590,27 +1790,44 @@ def model_inventory():
             if resolved in seen_indices:
                 continue
             seen_indices.add(resolved)
+            version = "v2" if "v2" in path.name else "v1" if "v1" in path.name else "unknown"
+            vector_count = "unknown"
             try:
                 import faiss
                 index = faiss.read_index(str(path))
-                version = {256: "v1", 768: "v2"}.get(index.d) or ("v2" if "v2" in path.name else "v1" if "v1" in path.name else None)
-                if not version:
+                version = {256: "v1", 768: "v2"}.get(index.d) or version
+                if version == "unknown":
                     raise ValueError(f"Unknown index dimension: {index.d}")
                 vector_count = str(index.ntotal)
-                exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
-                indices.append({
-                    "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
-                    "filePath": str(resolved), "expName": exp_name, "version": version,
-                    "vectorCount": vector_count, "sizeLabel": _size_label(path.stat().st_size),
-                })
+            except ModuleNotFoundError:
+                pass  # identified by file; dimension unread without Faiss
             except Exception as error:
                 errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
+                continue
+            exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
+            indices.append({
+                "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
+                "filePath": str(resolved), "expName": exp_name, "version": version,
+                "vectorCount": vector_count, "sizeLabel": _size_label(path.stat().st_size),
+            })
     for model in models:
+        folder = Path(model["filePath"]).parent
+        same_folder = [item for item in indices if Path(item["filePath"]).parent == folder]
         model_stem = Path(model["fileName"]).stem
+        ranked = sorted(same_folder, key=lambda item: (
+            0 if model_stem in item["fileName"] else 1 if "_added_" in item["fileName"] else 2,
+            item["fileName"],
+        ))
+        if ranked:
+            model["associatedIndexPath"] = ranked[0]["filePath"]
+            continue
         matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
         if matches:
             model["associatedIndexPath"] = matches[0]["filePath"]
-    return {"models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors}
+    return {
+        "models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors,
+        "pretrained": pretrained_inventory(),
+    }
 
 
 @app.get("/api/models/inventory")
@@ -1694,7 +1911,7 @@ def system_profile():
         "acceleratorBackend": "cpu", "acceleratorVersion": "CPU", "acceleratorCompatibility": "CPU inference supported",
         "pythonVersion": platform.python_version(), "pytorchVersion": "Unavailable", "torchaudioVersion": "Unavailable",
         "ffmpegStatus": _command_version("ffmpeg"), "ffprobeStatus": _command_version("ffprobe"),
-        "pretrainedWeightsStatus": "0 / 6 v2 F0 files present",
+        "pretrainedWeightsStatus": "0 / 24 pretrained files recognised (v2 F0: 0 / 6)",
     }
     try:
         import torch
@@ -1741,9 +1958,13 @@ def system_profile():
                 "NVIDIA GPU detected via nvidia-smi, but the installed PyTorch runtime has no CUDA support; "
                 "install the CUDA PyTorch wheel (GPU Acceleration) to enable GPU inference and training"
             )
-    pretrained = ENGINE_DIR / "assets/pretrained_v2"
-    present = sum((pretrained / f"f0{kind}{rate}.pth").is_file() for kind in ("G", "D") for rate in ("32k", "40k", "48k"))
-    profile["pretrainedWeightsStatus"] = f"{present} / 6 v2 F0 files present"
+    inventory = pretrained_inventory()
+    v2_f0_present = sum(
+        1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
+    profile["pretrainedWeightsStatus"] = (
+        f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+        f"(v2 F0: {v2_f0_present} / 6)"
+    )
     profile["label"] = f"{platform.system()} · {profile['gpuModel']} · {profile['acceleratorBackend'].upper()}"
     return profile
 
@@ -2011,10 +2232,12 @@ def _dependency_files(dependency_id):
     if dependency_id == "rmvpe-weights":
         return [(f"{HF_ROOT}/rmvpe.pt", rmvpe_path())]
     if dependency_id == "pretrained-v2-f0":
-        files = [
-            (f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
-            for kind in ("G", "D") for rate in ("32k", "40k", "48k")
-        ]
+        files = []
+        for kind in ("G", "D"):
+            for rate in ("32k", "40k", "48k"):
+                destination = _pretrained_path("v2", True, rate, kind) or (
+                    ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
+                files.append((f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", destination))
         files.append((f"{HF_ROOT}/mute.zip", DATA_DIR / "downloads/mute.zip"))
         return files
     return []
@@ -2302,10 +2525,21 @@ def verify_dependency(dependency_id, load=True):
     elif dependency_id == "pretrained-v2-f0":
         # The mute bundle is part of this dependency: without it training
         # stops later even though all six checkpoints are present.
+        inventory = pretrained_inventory()
+        v2_f0 = [v for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"]]
+        checks["pretrainedVariants"] = (
+            f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+            f"(v2 F0: {sum(1 for v in v2_f0 if v['present'])} / 6); {inventory['downloadable']}"
+        )
+        missing = [v["fileName"] for v in v2_f0 if not v["present"]]
+        if missing:
+            raise RuntimeError(
+                f"Missing v2 F0 pretrained files: {missing}; download this dependency or place "
+                "them by hand in assets/pretrained_v2/"
+            )
         mute = ENGINE_DIR / "logs/mute"
         checks["files"] = _require_files([
-            *[ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth"
-              for kind in ("G", "D") for rate in ("32k", "40k", "48k")],
+            *[Path(v["filePath"]) for v in v2_f0],
             mute / "0_gt_wavs/mute40k.wav",
             mute / "3_feature768/mute.npy",
             mute / "2a_f0/mute.wav.npy",
