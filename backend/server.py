@@ -1985,6 +1985,8 @@ def download_voice_model(body):
                 extracted = _extract_model_zip(target, destination_dir)
         else:
             for relative in _hf_repo_files(source):
+                if Path(relative).suffix.lower() not in MODEL_DOWNLOAD_EXTENSIONS:
+                    continue
                 target = destination_dir.joinpath(*PurePosixPath(_safe_archive_name(relative)).parts)
                 if not _file_looks_complete(target):
                     url = f"https://huggingface.co/{source}/resolve/main/{urllib.parse.quote(relative)}"

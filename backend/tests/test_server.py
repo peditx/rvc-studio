@@ -1028,7 +1028,11 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertIn("pytorch-core", caught.exception.detail)
             self.assertIn("System & Dependencies", caught.exception.detail)
             with self.assertRaises(server.HTTPException) as caught:
-                server.single_conversion(self.voice())
+                server.single_conversion({
+                    "f0Method": "rmvpe", "f0FilePath": "", "outputFormat": "wav",
+                    "indexRate": 0.5, "rmsMixRate": 0.25, "protect": 0.33,
+                    "resampleSr": 0,
+                })
             self.assertEqual(caught.exception.status_code, 409)
             self.assertIn("voice conversion", caught.exception.detail)
 
