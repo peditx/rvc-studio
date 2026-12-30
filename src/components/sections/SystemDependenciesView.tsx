@@ -109,10 +109,14 @@ export function SystemDependenciesView({
         lifecycleState: 'not_installed' as const,
         detectedVersion: 'Not installed',
         verificationStatus: 'Pending Verification' as const,
-        errorDetails: real.detail ? `Verification failed: ${real.detail}` : undefined,
+        errorDetails: real.lastError
+          ? real.lastError
+          : real.detail
+            ? `${tr('Not installed yet', 'هنوز نصب نشده')}: ${real.detail}`
+            : undefined,
       };
     });
-  }, [activeProfile, dependencyStatuses]);
+  }, [activeProfile, dependencyStatuses, tr]);
 
   const filteredDependencies = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -220,7 +224,7 @@ export function SystemDependenciesView({
       void (async () => {
         const res = await rvcBackendBridge.dependencyProgress();
         const payload = res.payloadPreview as {
-          installAll?: {state?: string; current?: string; completed?: string[]; failed?: string; total?: number};
+          installAll?: {state?: string; current?: string; completed?: Array<{dependencyId: string; detail: string}>; failed?: Array<{dependencyId: string; error: string}>; optionalFailed?: Array<{dependencyId: string; error: string}>; total?: number};
           operations?: Record<string, {file?: string; percent?: number | null; detail?: string; downloadedBytes?: number; totalBytes?: number | null}>;
         } | undefined;
         const plan = payload?.installAll;
@@ -234,12 +238,16 @@ export function SystemDependenciesView({
             operation?.detail ?? '',
           ].filter(Boolean).join(' · ')
         );
-        if (plan && plan.state !== 'running') {
+        if (plan && plan.state !== 'running' && plan.state !== 'cancelling') {
           setInstallAllBusy(false);
+          const failures = [...(plan.failed ?? []), ...(plan.optionalFailed ?? [])]
+            .map((entry) => `${entry.dependencyId}: ${entry.error}`)
+            .join(' · ');
           setInstallProgress(
             plan.state === 'succeeded'
-              ? tr('All required dependencies installed and verified.', 'همه‌ی وابستگی‌های لازم نصب و راستی‌آزمایی شدند.')
-              : `${plan.state}${plan.failed ? `: ${plan.failed}` : ''}`
+              ? tr('All required dependencies installed and verified.', 'همه‌ی وابستگی‌های لازم نصب و راستی‌آزمایی شدند.') +
+                (failures ? ` ${tr('Optional failures', 'شکست‌های اختیاری')}: ${failures}` : '')
+              : `${tr('Some dependencies failed; the rest were still installed. Real causes', 'بعضی وابستگی‌ها شکست خوردند؛ بقیه نصب شدند. علت واقعی')}: ${failures || plan.state}`
           );
         }
       })();

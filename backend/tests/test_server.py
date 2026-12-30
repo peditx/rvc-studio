@@ -1878,12 +1878,97 @@ class SyncRegressionTests(unittest.TestCase):
             return {"verified": True}
         with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
              mock.patch.object(server, "download_dependency",
-                               lambda dep: installed.append(dep)):
+                               lambda dep: installed.append(dep)), \
+             mock.patch.object(server, "_file_looks_complete", return_value=True):
             server._install_all_worker(False, False)
         self.assertEqual(installed, ["hubert-base"])
         self.assertEqual(server.INSTALL_ALL_STATE["state"], "succeeded")
+        # required dependencies plus the default separation model step
         self.assertEqual(len(server.INSTALL_ALL_STATE["completed"]),
-                         len(server.INSTALL_ALL_REQUIRED))
+                         len(server.INSTALL_ALL_REQUIRED) + 1)
+        self.assertIn("pretrained-v2-f0", server.INSTALL_ALL_REQUIRED)
+        self.assertNotIn("pretrained-all", server.INSTALL_ALL_REQUIRED)
+
+    def test_install_all_continues_past_failures_with_real_causes(self):
+        attempted = []
+        def fake_verify(dependency_id, load=True):
+            raise RuntimeError("missing")
+        def fake_download(dependency_id):
+            attempted.append(dependency_id)
+            if dependency_id in {"pytorch-core", "uvr5-weights-pack"}:
+                raise RuntimeError(
+                    "Could not download torch from download.pytorch.org: HTTP 429")
+            return {}
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
+             mock.patch.object(server, "download_dependency", side_effect=fake_download), \
+             mock.patch.object(server, "_file_looks_complete", return_value=True):
+            server._install_all_worker(True, False)
+        # every required step was attempted despite the first failure
+        for dependency_id in server.INSTALL_ALL_REQUIRED:
+            self.assertIn(dependency_id, attempted)
+        self.assertEqual(server.INSTALL_ALL_STATE["state"], "failed")
+        failed = {entry["dependencyId"]: entry["error"]
+                  for entry in server.INSTALL_ALL_STATE["failed"]}
+        self.assertIn("download.pytorch.org", failed["pytorch-core"])
+        # the optional pack failure is reported separately, not as a
+        # main-path failure
+        optional = {entry["dependencyId"]
+                    for entry in server.INSTALL_ALL_STATE["optionalFailed"]}
+        self.assertEqual(optional, {"uvr5-weights-pack"})
+
+    def test_download_and_verify_share_destinations_and_last_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            server.ENGINE_DIR = Path(temporary) / "engine"
+            destinations = [dest for _url, dest in server._dependency_files("hubert-base")]
+            with self.assertRaises(RuntimeError) as caught:
+                server.verify_dependency("hubert-base", load=False)
+            for dest in destinations:
+                self.assertIn(str(dest), str(caught.exception))
+            # a failed download records its real cause for the status page
+            def boom(url, destination, event, **kwargs):
+                raise RuntimeError(
+                    "Could not download config.json from huggingface.co: HTTP 429")
+            with mock.patch.object(server, "_stream_download", side_effect=boom), \
+                 mock.patch.object(server, "_legacy_data_roots", return_value=[]):
+                with self.assertRaises(RuntimeError):
+                    server.download_dependency("hubert-base")
+            self.assertIn("huggingface.co",
+                          server.LAST_DEPENDENCY_ERRORS["hubert-base"])
+            status = server.dependency_status()["payload"]["hubert-base"]
+            self.assertIn("huggingface.co", status["lastError"])
+
+    def test_legacy_data_folder_files_are_adopted_not_redownloaded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "new" / "engine"
+            legacy = root / "old"
+            hubert = legacy / "engine" / "assets" / "hubert_base"
+            hubert.mkdir(parents=True)
+            (hubert / "config.json").write_text("{}", encoding="utf-8")
+            (hubert / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+            (hubert / "pytorch_model.bin").write_bytes(b"weights")
+            pretrained = legacy / "engine" / "assets" / "pretrained_v2"
+            pretrained.mkdir(parents=True)
+            import zipfile as zipfile_module
+            with zipfile_module.ZipFile(pretrained / "f0G40k.pth", "w") as bundle:
+                bundle.writestr("model", b"x")
+            with mock.patch.object(server, "_legacy_data_roots",
+                                   return_value=[legacy]), \
+                 mock.patch.object(server, "_stream_download",
+                                   side_effect=AssertionError("must not download")):
+                downloaded, skipped = server._download_files(
+                    server._dependency_files("hubert-base"),
+                    server.threading.Event())
+                inventory = server.pretrained_inventory()
+            self.assertEqual(downloaded, [])
+            self.assertEqual(len(skipped), 3)
+            self.assertTrue((server.ENGINE_DIR / "assets/hubert_base/pytorch_model.bin").is_file())
+            # originals untouched
+            self.assertTrue((hubert / "pytorch_model.bin").is_file())
+            variant = [v for v in inventory["variants"]
+                       if v["version"] == "v2" and v["ifF0"]
+                       and v["sampleRate"] == "40k" and v["kind"] == "G"][0]
+            self.assertTrue(variant["present"])
 
     def test_hf_download_honours_selected_files(self):
         with tempfile.TemporaryDirectory() as temporary:

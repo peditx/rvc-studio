@@ -424,6 +424,9 @@ export interface DependencyStatusEntry {
   active?: boolean;
   detectedVersion: string;
   detail: string;
+  // Real cause of the last failed download/install (host, HTTP reason,
+  // pip tail); empty when no attempt has failed yet.
+  lastError?: string;
 }
 
 export interface TaskProgress {

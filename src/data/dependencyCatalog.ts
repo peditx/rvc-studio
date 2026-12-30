@@ -160,7 +160,7 @@ export const DEPENDENCY_CATALOG: DependencyCatalogItem[] = [
     id: 'pretrained-all',
     name: 'All Pretrained Variants (v1/v2, F0/no-F0)',
     category: 'Model Training',
-    importance: 'required',
+    importance: 'optional',
     shortDescription: 'All 24 official pretrained G/D variants (v1 + v2, F0 and no-F0, 32k/40k/48k) plus the mute bundle, from the official upstream Hugging Face repository. Files already placed by hand are recognised and never re-downloaded.',
     whyRequired: 'Fine-tuning any version/pitch combination starts from its matching pretrained pair.',
     dependentFeatures: ['Model Training'],

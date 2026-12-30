@@ -3072,27 +3072,30 @@ def pretrained_inventory():
     pretrained/pretrained_v2 ancestor decides the version.
     """
     found = {}
+    legacy_roots = _legacy_data_roots() if "_legacy_data_roots" in globals() else []
     for version, relative in PRETRAINED_DIRS.items():
-        root = ENGINE_DIR / relative
-        for path in _walk_limited(root, 3):
-            match = PRETRAINED_NAME.match(path.name)
-            if not match or not _file_looks_complete(path):
-                continue
-            file_version = version
-            for ancestor in path.parents:
-                if ancestor.name == "pretrained_v2":
-                    file_version = "v2"
-                    break
-                if ancestor.name == "pretrained":
-                    file_version = "v1"
-                    break
-                if ancestor == root:
-                    break
-            key = (file_version, bool(match.group(1)), match.group(3).lower(), match.group(2).upper())
-            # Prefer the canonical location over a nested duplicate.
-            canonical = ENGINE_DIR / PRETRAINED_DIRS[file_version] / path.name
-            if key not in found or path == canonical:
-                found[key] = path
+        roots = [ENGINE_DIR / relative] + [
+            legacy / "engine" / relative for legacy in legacy_roots]
+        for root in roots:
+            for path in _walk_limited(root, 3):
+                match = PRETRAINED_NAME.match(path.name)
+                if not match or not _file_looks_complete(path):
+                    continue
+                file_version = version
+                for ancestor in path.parents:
+                    if ancestor.name == "pretrained_v2":
+                        file_version = "v2"
+                        break
+                    if ancestor.name == "pretrained":
+                        file_version = "v1"
+                        break
+                    if ancestor == root:
+                        break
+                key = (file_version, bool(match.group(1)), match.group(3).lower(), match.group(2).upper())
+                # Prefer the canonical location over a nested/legacy duplicate.
+                canonical = ENGINE_DIR / PRETRAINED_DIRS[file_version] / path.name
+                if key not in found or path == canonical:
+                    found[key] = path
     variants = []
     for version in ("v1", "v2"):
         for if_f0 in (True, False):
@@ -3688,7 +3691,7 @@ MODULE_DEPENDENCIES = {
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
-    "faiss-index": ["faiss-cpu>=1.13.0,<2"],
+    "faiss-index": ["faiss-cpu>=1.13.0,<2", "numpy>=1.26.4,<2"],
     "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2", "scikit-learn>=1.6.0,<2", "matplotlib>=3.8.2,<4"],
     "librosa-soundfile": [
         "librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16",
@@ -3709,7 +3712,11 @@ DOWNLOADS = {}
 DOWNLOADS_LOCK = threading.RLock()
 DOWNLOAD_PROGRESS = {}
 INSTALL_ALL_STATE = {"state": "idle", "current": "", "completed": [],
-                     "failed": [], "total": 0, "detail": ""}
+                     "failed": [], "optionalFailed": [], "total": 0, "detail": ""}
+# The real cause of the last failed install/download per dependency
+# (host, HTTP reason, pip tail). Status used to show only the follow-up
+# "missing files" verification line, hiding why the download failed.
+LAST_DEPENDENCY_ERRORS = {}
 INSTALL_ALL_THREAD = None
 
 
@@ -3916,6 +3923,52 @@ def _stream_download(url, destination, event, max_bytes=2 * 1024**3, expected_si
     raise _download_error(url, last_error) from last_error
 
 
+def _legacy_data_roots():
+    """Previous data folders whose complete files are adopted, not re-downloaded.
+
+    The data root can move (Settings > data folder, a reinstall that lost
+    settings.json): the user's hand-placed pretrained weights and earlier
+    downloads then sit in the old tree while verification looks in the new
+    one and everything reads as missing. Known previous locations are
+    searched and complete files copied over; originals are never touched.
+    """
+    roots = []
+    for raw in os.getenv("RVC_LEGACY_DATA_DIRS", "").split(os.pathsep):
+        if raw.strip():
+            roots.append(Path(raw.strip()).expanduser())
+    if os.name == "nt":
+        for drive in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            roots.append(Path(f"{drive}:\\ai\\PeDitX-RVC-Studio-Data"))
+            roots.append(Path(f"{drive}:\\PeDitX-RVC-Studio-Data"))
+    seen, unique = set(), []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved != DATA_DIR and str(resolved) not in seen and resolved.is_dir():
+            seen.add(str(resolved))
+            unique.append(resolved)
+    return unique
+
+
+def _adopt_legacy_file(destination):
+    """Copy a complete copy of destination from a previous data folder."""
+    try:
+        relative = destination.resolve().relative_to(ENGINE_DIR.resolve())
+    except ValueError:
+        return False
+    for root in _legacy_data_roots():
+        for candidate in (root / "engine" / relative, root / relative):
+            if _file_looks_complete(candidate):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(candidate, destination)
+                LOGGER.info("Adopted %s from previous data folder %s",
+                            destination.name, candidate)
+                return True
+    return False
+
+
 def _download_files(files, event, force=False):
     downloaded, skipped = [], []
     for entry in files:
@@ -3925,6 +3978,9 @@ def _download_files(files, event, force=False):
         # weights the user placed themselves are never overwritten. The
         # pinned size only integrity-checks files this app downloads.
         if not force and _file_looks_complete(destination):
+            skipped.append(str(destination))
+            continue
+        if not force and _adopt_legacy_file(destination):
             skipped.append(str(destination))
             continue
         _stream_download(url, destination, event, expected_size=expected_size)
@@ -4173,6 +4229,7 @@ def download_dependency(dependency_id, force=False, options=None):
     try:
         if dependency_id in MODULE_DEPENDENCIES:
             verification = _install_python_packages(dependency_id, event, force, options)
+            LAST_DEPENDENCY_ERRORS.pop(dependency_id, None)
             LOGGER.info("Dependency operation succeeded: %s", dependency_id)
             return {
                 "dependencyId": dependency_id, "verification": verification,
@@ -4205,6 +4262,7 @@ def download_dependency(dependency_id, force=False, options=None):
             raise RuntimeError(
                 f"{dependency_id} download finished but verification failed: {error}"
             ) from error
+        LAST_DEPENDENCY_ERRORS.pop(dependency_id, None)
         LOGGER.info(
             "Dependency operation succeeded: %s (downloaded %d, already present %d)",
             dependency_id, len(downloaded), len(skipped),
@@ -4216,12 +4274,15 @@ def download_dependency(dependency_id, force=False, options=None):
         }
     except urllib.error.URLError as error:
         LOGGER.error("Dependency operation failed: %s: %s", dependency_id, error)
+        LAST_DEPENDENCY_ERRORS[dependency_id] = f"Dependency download failed: {error}"
         raise RuntimeError(f"Dependency download failed: {error}") from error
     except Exception as error:
         LOGGER.error(
             "Dependency operation failed: %s: %s: %s",
             dependency_id, type(error).__name__, error,
         )
+        if not isinstance(error, HTTPException):  # cancellation is not a failure cause
+            LAST_DEPENDENCY_ERRORS[dependency_id] = f"{type(error).__name__}: {error}"
         raise
     finally:
         with DOWNLOADS_LOCK:
@@ -4304,10 +4365,13 @@ def verify_dependency(dependency_id, load=True):
         raise HTTPException(404, f"Unknown dependency: {dependency_id}")
     checks = {}
     if dependency_id == "hubert-base":
-        root = ENGINE_DIR / "assets/hubert_base"
-        checks["files"] = _require_files([root / name for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")])
-        for name in ("config.json", "preprocessor_config.json"):
-            json.loads((root / name).read_text(encoding="utf-8"))
+        # Same destination list the downloader writes to: download and
+        # verification can never point at different folders.
+        destinations = [dest for _url, dest in _dependency_files("hubert-base")]
+        checks["files"] = _require_files(destinations)
+        for path in destinations:
+            if path.suffix == ".json":
+                json.loads(path.read_text(encoding="utf-8"))
     elif dependency_id == ASTRAF0_DEPENDENCY_ID:
         path = astraf0_path()
         checks["astraf0"] = f"AstraF0 0.1.0 checkpoint ({ASTRAF0_SIZE} bytes)"
@@ -4351,7 +4415,8 @@ def verify_dependency(dependency_id, load=True):
         checks["executable"] = sys.executable
         checks["version"] = platform.python_version()
     elif dependency_id == "uvr5-weights-pack":
-        checks["files"] = _require_files([pymss_root() / name for name in PYMSS_REQUIRED_FILES])
+        checks["files"] = _require_files(
+            [dest for _url, dest, _size in _pymss_entries(PYMSS_MODEL_DOWNLOADS)])
     else:
         for name, distribution, spec in MODULE_CHECKS[dependency_id]:
             if not load and importlib.util.find_spec(name) is None:
@@ -4460,45 +4525,66 @@ def dependency_action(action, dependency_id, body):
 
 # Everything the main path needs, in dependency order. GPU packs and the
 # optional separation/ONNX packs are opt-in flags, never forced.
+# pretrained-v2-f0 is what the main clone/train path needs; all 24 variants
+# stay an optional row instead of blocking install-all behind ~1.7 GB.
 INSTALL_ALL_REQUIRED = [
     "pytorch-core", "fairseq-core", "hubert-base", ASTRAF0_DEPENDENCY_ID,
-    "faiss-index", "pretrained-all", "training-toolkit", "ffmpeg-ffprobe",
+    "faiss-index", "pretrained-v2-f0", "training-toolkit", "ffmpeg-ffprobe",
     "librosa-soundfile", "sounddevice-portaudio",
 ]
+# The default separation model is part of the main path; the full
+# five-model PyMSS pack remains optional.
+INSTALL_ALL_DEFAULT_PYMSS_MODEL = "vocals-bs-roformer-368"
 
 
 def _install_all_worker(include_optional, include_gpu):
-    plan = list(INSTALL_ALL_REQUIRED)
+    # (kind, id, required) — a failure never stops the remaining steps:
+    # one filtered host used to leave every later row unattempted while
+    # the UI showed a bare "missing files" line for each of them.
+    plan = [("dependency", dependency_id, True) for dependency_id in INSTALL_ALL_REQUIRED]
+    plan.append(("pymss-model", INSTALL_ALL_DEFAULT_PYMSS_MODEL, True))
     if include_gpu:
-        plan.append("cuda-pytorch-wheel")
+        plan.append(("dependency", "cuda-pytorch-wheel", False))
     if include_optional:
-        plan += ["uvr5-weights-pack", "onnx-export"]
+        plan += [("dependency", "uvr5-weights-pack", False),
+                 ("dependency", "pretrained-all", False),
+                 ("dependency", "onnx-export", False)]
     with DOWNLOADS_LOCK:
         INSTALL_ALL_STATE.update({"state": "running", "current": "",
                                   "completed": [], "failed": [],
+                                  "optionalFailed": [],
                                   "total": len(plan), "detail": ""})
-    for dependency_id in plan:
+    for kind, item_id, required in plan:
         with DOWNLOADS_LOCK:
             if INSTALL_ALL_STATE["state"] == "cancelling":
                 break
-            INSTALL_ALL_STATE["current"] = dependency_id
+            INSTALL_ALL_STATE["current"] = item_id
         try:
-            try:
-                verify_dependency(dependency_id, load=False)
-                detail = "already installed"
-            except Exception:
-                download_dependency(dependency_id)
-                detail = "installed"
+            if kind == "pymss-model":
+                missing = [dest.name for _url, dest, _size in _pymss_entries([item_id])
+                           if not _file_looks_complete(dest)]
+                if missing:
+                    download_pymss_weights([item_id])
+                    detail = "installed"
+                else:
+                    detail = "already installed"
+            else:
+                try:
+                    verify_dependency(item_id, load=False)
+                    detail = "already installed"
+                except Exception:
+                    download_dependency(item_id)
+                    detail = "installed"
             with DOWNLOADS_LOCK:
                 INSTALL_ALL_STATE["completed"].append(
-                    {"dependencyId": dependency_id, "detail": detail})
+                    {"dependencyId": item_id, "detail": detail})
         except Exception as error:
-            LOGGER.error("Install-all failed at %s: %s", dependency_id, error)
+            LOGGER.error("Install-all failed at %s: %s", item_id, error)
+            entry = {"dependencyId": item_id,
+                     "error": f"{type(error).__name__}: {error}"[:2000]}
             with DOWNLOADS_LOCK:
-                INSTALL_ALL_STATE["failed"].append(
-                    {"dependencyId": dependency_id,
-                     "error": f"{type(error).__name__}: {error}"[:500]})
-            break
+                INSTALL_ALL_STATE["failed" if required else "optionalFailed"].append(entry)
+            # keep going: later steps may still succeed
     with DOWNLOADS_LOCK:
         cancelled = INSTALL_ALL_STATE["state"] == "cancelling"
         INSTALL_ALL_STATE.update({
@@ -4572,6 +4658,7 @@ def dependency_status():
                 "verified": False,
                 "detectedVersion": "Not installed",
                 "detail": f"{type(error).__name__}: {error}"[:300],
+                "lastError": LAST_DEPENDENCY_ERRORS.get(dependency_id, ""),
             }
     return envelope("dependencies.status", "Local dependency status", statuses)
 
