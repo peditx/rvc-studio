@@ -4990,18 +4990,9 @@ def send_recordings_to_dataset(body):
     params = parse_body({"expName": str, "category": str, "project": str,
                          "allProject": bool}, body)
     project = valid_voice_project(params["project"])
-    exp_raw = params["expName"].strip()
-    if not exp_raw and project:
-        exp_raw = VOICE_PROJECTS[project]["expName"]
-    try:
-        exp_name = valid_name(exp_raw, "expName")
-    except HTTPException:
-        raise HTTPException(
-            400,
-            "Experiment name must use ASCII letters, digits, dot, underscore "
-            "or dash (the training engine uses it in file paths and logs, "
-            "where Persian names break upstream tools). The recording "
-            "category itself may be Persian.") from None
+    # Selection checks come before the experiment-name check: when singing
+    # and speaking takes are mixed, that is the real problem the user must
+    # see, even if the experiment name is also missing or invalid.
     listing = list_recordings()["recordings"]
     if params["allProject"]:
         if not project:
@@ -5034,6 +5025,18 @@ def send_recordings_to_dataset(body):
             "never share one dataset; send each project separately.")
     if not chosen:
         raise HTTPException(400, "No recordings chosen: select takes or give a category first")
+    exp_raw = params["expName"].strip()
+    if not exp_raw and project:
+        exp_raw = VOICE_PROJECTS[project]["expName"]
+    try:
+        exp_name = valid_name(exp_raw, "expName")
+    except HTTPException:
+        raise HTTPException(
+            400,
+            "Experiment name must use ASCII letters, digits, dot, underscore "
+            "or dash (the training engine uses it in file paths and logs, "
+            "where Persian names break upstream tools). The recording "
+            "category itself may be Persian.") from None
     dataset_dir = (DATA_DIR / "datasets" / exp_name).resolve()
     dataset_dir.mkdir(parents=True, exist_ok=True)
     copied = []
