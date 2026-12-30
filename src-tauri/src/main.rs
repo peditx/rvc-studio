@@ -320,8 +320,63 @@ fn get_data_dir(app: AppHandle) -> Result<String, String> {
     Ok(resolve_data_dir(&app)?.to_string_lossy().into_owned())
 }
 
+/// Copy (never move/delete) the existing data tree to the newly chosen
+/// location, skipping files already there, and rewrite config roots that
+/// pointed under the old location so nothing silently keeps using C:.
+fn migrate_data_tree(old_dir: &Path, new_dir: &Path) -> Result<String, String> {
+    fn walk(source: &Path, dest: &Path, copied: &mut u64, skipped: &mut u64, bytes: &mut u64) {
+        let Ok(entries) = fs::read_dir(source) else { return };
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let to = dest.join(entry.file_name());
+            if from.is_dir() {
+                let _ = fs::create_dir_all(&to);
+                walk(&from, &to, copied, skipped, bytes);
+            } else if to.exists() {
+                *skipped += 1;
+            } else {
+                if let Some(parent) = to.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                match fs::copy(&from, &to) {
+                    Ok(size) => {
+                        *copied += 1;
+                        *bytes += size;
+                    }
+                    Err(_) => *skipped += 1,
+                }
+            }
+        }
+    }
+    let (mut copied, mut skipped, mut bytes) = (0u64, 0u64, 0u64);
+    walk(old_dir, new_dir, &mut copied, &mut skipped, &mut bytes);
+    // Rewrite absolute roots in the copied config.json that pointed under
+    // the old location (weightRoot etc. would otherwise keep models on C:).
+    let config_path = new_dir.join("config.json");
+    if let Ok(text) = fs::read_to_string(&config_path) {
+        let old_text = old_dir.to_string_lossy().replace('\\', "\\\\");
+        let new_text = new_dir.to_string_lossy().replace('\\', "\\\\");
+        if text.contains(&old_text) {
+            let _ = fs::write(&config_path, text.replace(&old_text, &new_text));
+        }
+        let old_fwd = old_dir.to_string_lossy().replace('\\', "/");
+        if let Ok(text) = fs::read_to_string(&config_path) {
+            if text.contains(&old_fwd) {
+                let new_fwd = new_dir.to_string_lossy().replace('\\', "/");
+                let _ = fs::write(&config_path, text.replace(&old_fwd, &new_fwd));
+            }
+        }
+    }
+    Ok(format!(
+        "copied {copied} files ({:.1} GB) from {} to {}; {skipped} already present or unreadable and left as-is; nothing was deleted from the old folder",
+        bytes as f64 / 1_073_741_824.0,
+        old_dir.display(),
+        new_dir.display()
+    ))
+}
+
 #[tauri::command]
-fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
+fn set_data_dir(app: AppHandle, path: String, move_existing: bool) -> Result<String, String> {
     let path = PathBuf::from(path.trim());
     if !path.is_absolute() {
         return Err("Please choose an absolute folder path".to_string());
@@ -330,13 +385,22 @@ fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
     let probe = path.join(".peditx-write-test");
     fs::write(&probe, b"ok").map_err(|error| format!("Folder is not writable: {error}"))?;
     let _ = fs::remove_file(&probe);
+    let old_dir = resolve_data_dir(&app)?;
+    let mut report = String::new();
+    if move_existing && old_dir != path && old_dir.is_dir() {
+        report = migrate_data_tree(&old_dir, &path)?;
+    }
     let settings_dir = app_data(&app)?;
     fs::create_dir_all(&settings_dir)
         .map_err(|error| format!("Could not create the settings directory: {error}"))?;
     let body = serde_json::json!({"dataDir": path.to_string_lossy()}).to_string();
     fs::write(settings_dir.join("settings.json"), body)
         .map_err(|error| format!("Could not save settings.json: {error}"))?;
-    Ok(path.to_string_lossy().into_owned())
+    if report.is_empty() {
+        Ok(path.to_string_lossy().into_owned())
+    } else {
+        Ok(format!("{}|{report}", path.to_string_lossy()))
+    }
 }
 
 #[tauri::command]
@@ -420,6 +484,27 @@ fn apply_isolated_python_env(command: &mut Command, home: &Path) {
     }
     command.env("PYTHONHOME", home);
     command.env("PYTHONNOUSERSITE", "1");
+    // The chosen data drive governs everything heavy: pip's wheel cache
+    // and build temp otherwise default to the Windows profile on C:
+    // (the multi-GB CUDA wheel lands there even when the user pointed
+    // data at E:), as do the HF/torch/numba/matplotlib caches. home is
+    // <data>/python-runtime/python, so the data dir is two levels up.
+    if let Some(data_dir) = home.parent().and_then(|parent| parent.parent()) {
+        for (key, path) in [
+            ("PIP_CACHE_DIR", data_dir.join("cache").join("pip")),
+            ("TMP", data_dir.join("tmp")),
+            ("TEMP", data_dir.join("tmp")),
+            ("TMPDIR", data_dir.join("tmp")),
+            ("HF_HOME", data_dir.join("cache").join("huggingface")),
+            ("TORCH_HOME", data_dir.join("cache").join("torch")),
+            ("NUMBA_CACHE_DIR", data_dir.join("cache").join("numba")),
+            ("MPLCONFIGDIR", data_dir.join("cache").join("matplotlib")),
+            ("XDG_CACHE_HOME", data_dir.join("cache")),
+        ] {
+            let _ = fs::create_dir_all(&path);
+            command.env(key, &path);
+        }
+    }
 }
 
 

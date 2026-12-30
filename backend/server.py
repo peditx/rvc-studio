@@ -57,6 +57,24 @@ def sanitize_python_env(environ=None):
 sanitize_python_env()
 
 DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser().resolve()
+# The user's chosen data drive governs EVERYTHING heavy, not just models:
+# pip's wheel cache and build temp default to the Windows profile on C:
+# (the multi-GB CUDA wheel lands there even when data lives on E:, which
+# is how a full C: killed installs the user had pointed at E:), and the
+# Hugging Face / torch / numba / matplotlib caches do the same. Pin them
+# all under DATA_DIR so child processes (pip, training, conversion)
+# inherit the chosen drive.
+for _env_key, _env_path in (
+        ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
+        ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
+        ("TMPDIR", DATA_DIR / "tmp"),
+        ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
+        ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
+        ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
+        ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
+        ("XDG_CACHE_HOME", DATA_DIR / "cache")):
+    _env_path.mkdir(parents=True, exist_ok=True)
+    os.environ[_env_key] = str(_env_path)
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")

@@ -37,9 +37,9 @@ export async function getDataDir(): Promise<string> {
   return invoke<string>('get_data_dir');
 }
 
-export async function setDataDir(path: string): Promise<string> {
+export async function setDataDir(path: string, moveExisting: boolean): Promise<string> {
   if (!isDesktop) throw new Error('Storage settings require the desktop app.');
-  return invoke<string>('set_data_dir', {path});
+  return invoke<string>('set_data_dir', {path, moveExisting});
 }
 
 export async function openPath(path: string): Promise<void> {

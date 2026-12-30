@@ -1996,6 +1996,15 @@ class SyncRegressionTests(unittest.TestCase):
         self.assertIn("restart the app", summary)
         self.assertLess(len(summary), 700)
 
+    def test_heavy_caches_and_temp_live_under_data_dir(self):
+        import os
+        for key in ("PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME",
+                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR"):
+            value = os.environ.get(key, "")
+            self.assertTrue(
+                value.startswith(str(server.DATA_DIR)),
+                f"{key}={value} escapes the chosen data folder")
+
     def test_disk_space_precheck_blocks_cuda_before_download(self):
         with mock.patch.object(server, "_free_disk_bytes",
                                return_value=2 * 1024 ** 3):
