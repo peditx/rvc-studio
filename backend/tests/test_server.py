@@ -1916,6 +1916,95 @@ class SyncRegressionTests(unittest.TestCase):
                     for entry in server.INSTALL_ALL_STATE["optionalFailed"]}
         self.assertEqual(optional, {"uvr5-weights-pack"})
 
+
+    def test_cuda_swap_over_cpu_torch_is_staged_not_uninstalled_live(self):
+        captured = []
+
+        class FakeProcess:
+            returncode = 0
+            args = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(command, **kwargs):
+            captured.append(command)
+            if "--target" in command:
+                site = Path(command[command.index("--target") + 1])
+                (site / "torch").mkdir(parents=True, exist_ok=True)
+                (site / "torch" / "__init__.py").write_text("# cuda", encoding="utf-8")
+                (site / "torch-2.4.1+cu124.dist-info").mkdir(exist_ok=True)
+            return FakeProcess()
+
+        versions = {"torch": "2.4.1+cpu", "torchaudio": "2.4.1+cpu"}
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data = server.DATA_DIR
+            server.DATA_DIR = Path(tmp)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", fake_popen), \
+                     mock.patch.object(server, "_distribution_version",
+                                       side_effect=lambda name: versions.get(name)):
+                    result = server._install_python_packages(
+                        "cuda-pytorch-wheel", threading.Event())
+                    # second click: already staged, no second download
+                    again = server._install_python_packages(
+                        "cuda-pytorch-wheel", threading.Event())
+            finally:
+                server.DATA_DIR = old_data
+        self.assertTrue(result["restartRequired"])
+        self.assertTrue(again["restartRequired"])
+        self.assertEqual(len(captured), 1)
+        self.assertIn("--target", captured[0])
+        self.assertIn("--ignore-installed", captured[0])
+        self.assertIn("torch==2.4.1+cu124", captured[0])
+
+    def test_pip_error_summary_hides_rollback_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "pip.log"
+            lines = [f"Moving to C:\\site-packages\\torch\\file{i}.py from "
+                     f"C:\\Temp\\pip-uninstall-x\\file{i}.py" for i in range(50)]
+            lines.append("ERROR: Could not install packages due to an OSError: "
+                         "[WinError 5] Access is denied: 'torch\\_C.cp312-win_amd64.pyd'")
+            log.write_text("\n".join(lines), encoding="utf-8")
+            summary = server._pip_error_summary(log, "cuda-pytorch-wheel", 1)
+        self.assertNotIn("Moving to", summary)
+        self.assertIn("WinError 5", summary)
+        self.assertIn("restart the app", summary)
+        self.assertLess(len(summary), 700)
+
+    def test_install_all_with_gpu_installs_cuda_before_cpu_core(self):
+        attempted = []
+
+        def fake_verify(dependency_id, load=True):
+            raise RuntimeError("missing")
+
+        def fake_download(dependency_id):
+            attempted.append(dependency_id)
+            return {}
+
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
+             mock.patch.object(server, "download_dependency", side_effect=fake_download), \
+             mock.patch.object(server, "_file_looks_complete", return_value=True):
+            server._install_all_worker(False, True)
+        self.assertEqual(attempted[0], "cuda-pytorch-wheel")
+        self.assertLess(attempted.index("cuda-pytorch-wheel"),
+                        attempted.index("pytorch-core"))
+
     def test_download_and_verify_share_destinations_and_last_error(self):
         with tempfile.TemporaryDirectory() as temporary:
             server.ENGINE_DIR = Path(temporary) / "engine"

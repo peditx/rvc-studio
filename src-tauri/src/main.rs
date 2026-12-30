@@ -162,6 +162,11 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
         let log_path = log_dir.join("backend.log");
         let bootstrap = |force_reinstall: bool| {
             ensure_python_runtime(app, &log_path, force_reinstall).and_then(|python| {
+                // A staged PyTorch flavour swap (CPU <-> CUDA) is applied
+                // here, before the backend imports torch and locks its
+                // DLLs against replacement. Failure rolls back to the
+                // previous build and the backend still starts.
+                apply_pending_torch_swap(&data_dir, &python, &log_path);
                 bootstrap_python_packages(&python, &backend_dir, &log_path).map(|()| python)
             })
         };
@@ -415,6 +420,143 @@ fn apply_isolated_python_env(command: &mut Command, home: &Path) {
     }
     command.env("PYTHONHOME", home);
     command.env("PYTHONNOUSERSITE", "1");
+}
+
+
+/// Swap a staged PyTorch build into the runtime site-packages.
+///
+/// The backend stages the other flavour with `pip --target` because pip
+/// cannot uninstall torch while the running backend holds its DLLs open
+/// (the reported CPU -> CUDA failure died mid-uninstall on Windows).
+/// This runs before the backend starts, moves every staged top-level
+/// entry into place (backing up what it replaces), and rolls everything
+/// back if any move fails, so a broken half-swap never remains. The
+/// marker is kept on failure so the next start retries; the previous
+/// build keeps working meanwhile.
+fn apply_pending_torch_swap(data_dir: &Path, python: &Path, log_path: &Path) {
+    let marker = data_dir.join("pending-torch-swap.json");
+    let Ok(text) = fs::read_to_string(&marker) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        append_log(log_path, "[torch-swap] unreadable marker; leaving PyTorch as is");
+        return;
+    };
+    let Some(staging) = value.get("staging").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let staging = PathBuf::from(staging);
+    // Only ever swap from inside our own data folder.
+    if !staging.starts_with(data_dir) {
+        append_log(log_path, "[torch-swap] staging path outside data folder; refusing");
+        return;
+    }
+    let staged_site = staging.join("site-packages");
+    if !staged_site.join("torch").join("__init__.py").is_file() {
+        append_log(log_path, "[torch-swap] staged torch incomplete; leaving PyTorch as is");
+        return;
+    }
+    let home = python_home_for(python);
+    let site = if cfg!(windows) {
+        home.join("Lib").join("site-packages")
+    } else {
+        home.join("lib").join("python3.12").join("site-packages")
+    };
+    if fs::create_dir_all(&site).is_err() {
+        return;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = data_dir.join(format!("pending-torch-swap-backup-{stamp}"));
+    if fs::create_dir_all(&backup).is_err() {
+        return;
+    }
+    // Entries to replace: everything staged, plus stale torch/torchaudio
+    // dist-info (and nvidia payloads when swapping back to CPU) that the
+    // staged build does not carry.
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&staged_site) {
+        for entry in entries.flatten() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let staged_names = names.clone();
+    if let Ok(entries) = fs::read_dir(&site) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stale = (name.starts_with("torch-") || name.starts_with("torchaudio-"))
+                && name.ends_with(".dist-info")
+                || (name.starts_with("nvidia") && !staged_names.iter().any(|n| n == &name));
+            if stale && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let mut moved: Vec<String> = Vec::new();
+    let mut backed_up: Vec<String> = Vec::new();
+    let mut failure: Option<String> = None;
+    for name in &names {
+        let dest = site.join(name);
+        if dest.exists() {
+            if let Err(error) = fs::rename(&dest, backup.join(name)) {
+                failure = Some(format!("could not back up {name}: {error}"));
+                break;
+            }
+            backed_up.push(name.clone());
+        }
+        let source = staged_site.join(name);
+        if source.exists() {
+            // rename across volumes can fail; fall back to copy+remove.
+            let moved_ok = fs::rename(&source, &dest).is_ok()
+                || copy_tree(&source, &dest).is_ok();
+            if !moved_ok {
+                failure = Some(format!("could not move staged {name} into place"));
+                break;
+            }
+            moved.push(name.clone());
+        }
+    }
+    if let Some(failure) = failure {
+        append_log(
+            log_path,
+            &format!("[torch-swap] {failure}; rolling back to the previous PyTorch"),
+        );
+        for name in &moved {
+            let dest = site.join(name);
+            if dest.is_dir() {
+                let _ = fs::remove_dir_all(&dest);
+            } else {
+                let _ = fs::remove_file(&dest);
+            }
+        }
+        for name in &backed_up {
+            let _ = fs::rename(backup.join(name), site.join(name));
+        }
+        let _ = fs::remove_dir_all(&backup);
+        return;
+    }
+    append_log(log_path, "[torch-swap] staged PyTorch activated");
+    let _ = fs::remove_file(&marker);
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&backup);
+}
+
+fn copy_tree(source: &Path, dest: &Path) -> std::io::Result<()> {
+    if source.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, dest).map(|_| ())
+    }
 }
 
 fn append_log(log_path: &Path, line: &str) {
@@ -921,5 +1063,48 @@ mod tests {
         }
         assert!(runtime_missing_parts(&runtime).is_empty());
         let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn pending_torch_swap_replaces_live_build_and_clears_marker() {
+        let data = temp_runtime("torch-swap");
+        let home = data.join("python-runtime").join("python");
+        let site = if cfg!(windows) {
+            home.join("Lib").join("site-packages")
+        } else {
+            home.join("lib").join("python3.12").join("site-packages")
+        };
+        fs::create_dir_all(site.join("torch")).unwrap();
+        fs::write(site.join("torch").join("__init__.py"), b"cpu").unwrap();
+        fs::create_dir_all(site.join("torch-2.4.1+cpu.dist-info")).unwrap();
+        let staging = data.join("pending-torch-swap");
+        let staged = staging.join("site-packages");
+        fs::create_dir_all(staged.join("torch")).unwrap();
+        fs::write(staged.join("torch").join("__init__.py"), b"cuda").unwrap();
+        fs::create_dir_all(staged.join("torch-2.4.1+cu124.dist-info")).unwrap();
+        fs::write(
+            data.join("pending-torch-swap.json"),
+            serde_json::json!({
+                "dependencyId": "cuda-pytorch-wheel",
+                "flavour": "cu",
+                "staging": staging.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let python = if cfg!(windows) {
+            home.join("python.exe")
+        } else {
+            home.join("bin").join("python")
+        };
+        apply_pending_torch_swap(&data, &python, &data.join("backend.log"));
+        assert_eq!(
+            fs::read(site.join("torch").join("__init__.py")).unwrap(),
+            b"cuda"
+        );
+        assert!(site.join("torch-2.4.1+cu124.dist-info").is_dir());
+        assert!(!site.join("torch-2.4.1+cpu.dist-info").exists());
+        assert!(!data.join("pending-torch-swap.json").exists());
+        let _ = fs::remove_dir_all(&data);
     }
 }

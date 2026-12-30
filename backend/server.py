@@ -4153,13 +4153,165 @@ def _ensure_pip():
         f"python-runtime folder in the data folder and restart.\n{tail}")
 
 
-def _install_python_packages(dependency_id, event, force=False, options=None):
-    if dependency_id == "directml-runtime" and os.name != "nt":
-        raise HTTPException(501, "DirectML runtime is Windows-only")
-    opts = _module_install_options(options)
-    _ensure_pip()
-    command = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
-               "--break-system-packages", "--timeout", "120", "--retries", "5"]
+# --- Safe PyTorch flavour swaps -------------------------------------------
+# pip cannot uninstall the torch build this long-running backend has already
+# imported: on Windows its DLLs are locked, so a CPU -> CUDA install used to
+# die mid-uninstall ("Moving to ... from pip-uninstall-...") and could leave
+# a half-removed torch. A flavour swap therefore never touches the live
+# site-packages: the new build is staged with pip --target, a marker is
+# written, and the Rust shell swaps it in on the next start, before the
+# backend (and its torch import) exists, with rollback if the swap fails.
+TORCH_DEPENDENCIES = {"pytorch-core": "cpu", "cuda-pytorch-wheel": "cu"}
+
+
+def _distribution_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _torch_flavour(version):
+    if not version:
+        return None
+    if "+cu" in version:
+        return "cu"
+    if "+cpu" in version:
+        return "cpu"
+    return "other"
+
+
+def _torch_disk_state():
+    torch_version = _distribution_version("torch")
+    audio_version = _distribution_version("torchaudio")
+    return {
+        "torch": torch_version,
+        "torchaudio": audio_version,
+        "flavour": _torch_flavour(torch_version),
+        "audioFlavour": _torch_flavour(audio_version),
+        "loaded": "torch" in sys.modules,
+    }
+
+
+def _pending_torch_swap():
+    marker = DATA_DIR / "pending-torch-swap.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("dependencyId") not in TORCH_DEPENDENCIES:
+        return None
+    staging = Path(str(data.get("staging", "")))
+    if not (staging / "site-packages" / "torch" / "__init__.py").is_file():
+        return None
+    return data
+
+
+def _pip_error_summary(log_path, dependency_id, returncode):
+    """Readable cause from a pip log, not hundreds of rollback lines."""
+    try:
+        text = log_path.read_bytes()[-60000:].decode("utf-8", "replace")
+    except OSError:
+        text = ""
+    markers = ("ERROR:", "PermissionError", "WinError", "OSError",
+               "Could not install", "No matching distribution",
+               "timed out", "Connection", "No space left",
+               "externally-managed", "Access is denied")
+    picked = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("Moving to ", "Successfully uninstalled")):
+            continue
+        if any(marker in line for marker in markers) and line not in picked:
+            picked.append(line[:300])
+    if not picked:
+        picked = [line.strip()[:300] for line in text.splitlines()
+                  if line.strip() and not line.strip().startswith("Moving to ")][-3:]
+    cause = " | ".join(picked[-4:]) or "pip gave no error line; see the full log"
+    hint = ""
+    if any(word in cause for word in ("PermissionError", "WinError", "Access is denied")):
+        hint = (" Existing package files are in use; restart the app and retry "
+                "so the swap happens before PyTorch is loaded.")
+    elif any(word in cause for word in ("timed out", "Connection", "No matching")):
+        hint = (" The package index (pypi.org / download.pytorch.org) may be "
+                "slow or filtered on this network; check the connection or "
+                "proxy/VPN and retry.")
+    return (f"pip install failed for {dependency_id} (exit code {returncode}). "
+            f"Cause: {cause}.{hint} Full log: {log_path}")
+
+
+def _run_pip(command, dependency_id, event, log_path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        _set_download_progress(dependency_id, file=f"pip install {dependency_id}",
+                               percent=None, detail="pip running; see log tail")
+        try:
+            while process.poll() is None:
+                _check_cancel(event)
+                tail = _log_tail(log_path, 2000).strip()
+                _set_download_progress(
+                    dependency_id,
+                    detail=tail.splitlines()[-1] if tail else "pip running")
+                time.sleep(0.5)
+        except BaseException:
+            _kill_tree(process)
+            raise
+    return process.returncode
+
+
+def _stage_torch_swap(dependency_id, command, event):
+    """Install the other torch flavour beside the live one; swap on restart."""
+    staging = DATA_DIR / "pending-torch-swap"
+    site = staging / "site-packages"
+    shutil.rmtree(staging, ignore_errors=True)
+    site.mkdir(parents=True, exist_ok=True)
+    staged_command = [*command, "--ignore-installed", "--target", str(site)]
+    log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
+    returncode = _run_pip(staged_command, dependency_id, event, log_path)
+    if returncode != 0:
+        # One retry: a filtered/slow index is the common cause, and the
+        # live torch was never touched, so retrying cannot corrupt it.
+        returncode = _run_pip(staged_command, dependency_id, event, log_path)
+    flavour = TORCH_DEPENDENCIES[dependency_id]
+    staged_ok = (site / "torch" / "__init__.py").is_file() and any(
+        f"+{flavour}" in entry.name
+        for entry in site.glob("torch-*.dist-info"))
+    if returncode != 0 or not staged_ok:
+        shutil.rmtree(staging, ignore_errors=True)
+        if returncode != 0:
+            raise RuntimeError(_pip_error_summary(log_path, dependency_id, returncode))
+        raise RuntimeError(
+            f"Staged PyTorch for {dependency_id} did not verify on disk; "
+            "the existing PyTorch was left untouched, retry the install")
+    marker = {"dependencyId": dependency_id, "flavour": flavour,
+              "staging": str(staging)}
+    (DATA_DIR / "pending-torch-swap.json").write_text(
+        json.dumps(marker), encoding="utf-8")
+    label = "CUDA" if flavour == "cu" else "CPU"
+    return {"dependencyId": dependency_id, "verified": False,
+            "restartRequired": True,
+            "checks": {"activation": (
+                f"{label} PyTorch is downloaded and staged; restart the app "
+                "to activate it safely (the running PyTorch cannot be "
+                "replaced while its files are in use)")}}
+
+
+def _stage_torch_swap_result(dependency_id):
+    flavour = TORCH_DEPENDENCIES[dependency_id]
+    label = "CUDA" if flavour == "cu" else "CPU"
+    return {"dependencyId": dependency_id, "verified": False,
+            "restartRequired": True,
+            "checks": {"activation": (
+                f"{label} PyTorch is downloaded and staged; restart the app "
+                "to activate it safely (the running PyTorch cannot be "
+                "replaced while its files are in use)")}}
+
+
+def _pip_command(dependency_id, opts, specs, force=False):
+    command = [sys.executable, "-m", "pip", "install", "--no-input",
+               "--disable-pip-version-check", "--break-system-packages",
+               "--timeout", "120", "--retries", "5"]
     if force:
         command.append("--force-reinstall")
     # User-controlled index (their pip.ini mirror, an explicit URL or local
@@ -4176,33 +4328,54 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
             index_url = CPU_TORCH_INDEX
         if index_url:
             command += ["--extra-index-url", index_url]
-        command += MODULE_DEPENDENCIES[dependency_id]
+        command += specs
+    return command
+
+
+def _install_python_packages(dependency_id, event, force=False, options=None):
+    if dependency_id == "directml-runtime" and os.name != "nt":
+        raise HTTPException(501, "DirectML runtime is Windows-only")
+    opts = _module_install_options(options)
+    _ensure_pip()
+    specs = list(MODULE_DEPENDENCIES[dependency_id])
+    if dependency_id in TORCH_DEPENDENCIES:
+        target = TORCH_DEPENDENCIES[dependency_id]
+        state = _torch_disk_state()
+        pending = _pending_torch_swap()
+        if pending and pending["dependencyId"] == dependency_id and not force:
+            # Already downloaded and staged; do not download it again.
+            return _stage_torch_swap_result(dependency_id)
+        torch_ok = bool(state["torch"]) and _spec_satisfied(state["torch"], "==2.4.1")
+        audio_ok = bool(state["torchaudio"]) and _spec_satisfied(
+            state["torchaudio"], "==2.4.1")
+        # pytorch-core is satisfied by either flavour: installing it must
+        # never downgrade a working CUDA build back to CPU.
+        flavour_ok = torch_ok and audio_ok and (
+            dependency_id == "pytorch-core"
+            or (state["flavour"] == target and state["audioFlavour"] == target))
+        if flavour_ok and not force:
+            try:
+                return verify_dependency(dependency_id, load=False)
+            except Exception:
+                # Only the non-torch extras are missing; install just those
+                # in place instead of reinstalling (and uninstalling) torch.
+                specs = [spec for spec in specs
+                         if not spec.startswith(("torch==", "torchaudio=="))]
+                if not specs:
+                    raise
+        elif state["torch"] or state["loaded"]:
+            # A flavour swap (or repair) over an existing/loaded torch:
+            # stage it and let the shell swap on restart. The live build
+            # stays intact if staging fails or is cancelled.
+            command = _pip_command(dependency_id, opts, specs, force=False)
+            return _stage_torch_swap(dependency_id, command, event)
+    command = _pip_command(dependency_id, opts, specs, force=force)
     log_path = DATA_DIR / "logs" / f"pip-{dependency_id}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
-        _set_download_progress(dependency_id, file=f"pip install {dependency_id}",
-                               percent=None, detail="pip running; see log tail")
-        try:
-            while process.poll() is None:
-                _check_cancel(event)
-                _set_download_progress(
-                    dependency_id,
-                    detail=_log_tail(log_path, 2000).strip().splitlines()[-1]
-                    if _log_tail(log_path, 2000).strip() else "pip running")
-                time.sleep(0.5)
-        except BaseException:
-            _kill_tree(process)
-            raise
-    if process.returncode != 0:
-        tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
-        raise RuntimeError(
-            f"pip install failed for {dependency_id} (exit code {process.returncode}). "
-            "If the log shows connection timeouts, the package index "
-            "(pypi.org / download.pytorch.org) may be slow or filtered on "
-            f"this network; check the connection or proxy/VPN and retry. "
-            f"Full log: {log_path}\n{tail}"
-        )
+    returncode = _run_pip(command, dependency_id, event, log_path)
+    if returncode != 0 and dependency_id in TORCH_DEPENDENCIES:
+        returncode = _run_pip(command, dependency_id, event, log_path)
+    if returncode != 0:
+        raise RuntimeError(_pip_error_summary(log_path, dependency_id, returncode))
     # Newly installed packages live in site-packages; drop import caches so
     # verification (and later inference) sees them in this long-running server.
     importlib.invalidate_caches()
@@ -4233,7 +4406,8 @@ def download_dependency(dependency_id, force=False, options=None):
             LOGGER.info("Dependency operation succeeded: %s", dependency_id)
             return {
                 "dependencyId": dependency_id, "verification": verification,
-                "restartRequired": False, "cancelled": False,
+                "restartRequired": bool(verification.get("restartRequired")),
+                "cancelled": False,
             }
         if dependency_id == "ffmpeg-ffprobe":
             downloaded, skipped = _download_ffmpeg(event, force)
@@ -4437,7 +4611,19 @@ def verify_dependency(dependency_id, load=True):
                 checks[name] = str(getattr(module, "__version__", version))
             else:
                 checks[name] = version
+        if dependency_id in TORCH_DEPENDENCIES:
+            pending = _pending_torch_swap()
+            if pending and pending["dependencyId"] == dependency_id:
+                label = "CUDA" if pending["flavour"] == "cu" else "CPU"
+                raise RuntimeError(
+                    f"{label} PyTorch is downloaded and staged; restart the "
+                    "app to activate it safely")
         if dependency_id == "cuda-pytorch-wheel":
+            audio_dist = _distribution_version("torchaudio") or ""
+            if "+cu" not in audio_dist:
+                raise RuntimeError(
+                    f"Installed torchaudio distribution is {audio_dist or 'missing'}; "
+                    "no CUDA build on disk")
             # Disk truth, not the live module: the probe imports torch into this
             # long-running server, so sys.modules can still hold the previous
             # CPU build after pip replaced it on disk.
@@ -4541,10 +4727,15 @@ def _install_all_worker(include_optional, include_gpu):
     # (kind, id, required) — a failure never stops the remaining steps:
     # one filtered host used to leave every later row unattempted while
     # the UI showed a bare "missing files" line for each of them.
-    plan = [("dependency", dependency_id, True) for dependency_id in INSTALL_ALL_REQUIRED]
-    plan.append(("pymss-model", INSTALL_ALL_DEFAULT_PYMSS_MODEL, True))
+    plan = []
     if include_gpu:
+        # CUDA first: installing the CPU core first and swapping flavours
+        # afterwards downloads torch twice and replaces files the backend
+        # has already loaded. If CUDA fails, the CPU core below is the
+        # fallback; if it succeeds, pytorch-core only adds its extras.
         plan.append(("dependency", "cuda-pytorch-wheel", False))
+    plan += [("dependency", dependency_id, True) for dependency_id in INSTALL_ALL_REQUIRED]
+    plan.append(("pymss-model", INSTALL_ALL_DEFAULT_PYMSS_MODEL, True))
     if include_optional:
         plan += [("dependency", "uvr5-weights-pack", False),
                  ("dependency", "pretrained-all", False),
@@ -4573,8 +4764,9 @@ def _install_all_worker(include_optional, include_gpu):
                     verify_dependency(item_id, load=False)
                     detail = "already installed"
                 except Exception:
-                    download_dependency(item_id)
-                    detail = "installed"
+                    result = download_dependency(item_id)
+                    detail = ("staged; restart the app to activate"
+                              if result.get("restartRequired") else "installed")
             with DOWNLOADS_LOCK:
                 INSTALL_ALL_STATE["completed"].append(
                     {"dependencyId": item_id, "detail": detail})
@@ -4654,11 +4846,14 @@ def dependency_status():
                 "detail": "",
             }
         except Exception as error:
+            pending = _pending_torch_swap()
+            staged = bool(pending and pending["dependencyId"] == dependency_id)
             statuses[dependency_id] = {
                 "verified": False,
-                "detectedVersion": "Not installed",
+                "detectedVersion": "Restart to activate" if staged else "Not installed",
                 "detail": f"{type(error).__name__}: {error}"[:300],
                 "lastError": LAST_DEPENDENCY_ERRORS.get(dependency_id, ""),
+                "pendingRestart": staged,
             }
     return envelope("dependencies.status", "Local dependency status", statuses)
 
