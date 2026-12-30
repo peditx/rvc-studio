@@ -3794,7 +3794,7 @@ MODULE_DEPENDENCIES = {
     # every conversion/realtime/extraction gate already requires.
     "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2",
                      "numba>=0.60,<1", "threadpoolctl>=3.5,<4"],
-    "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"],
+    "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124", "numpy>=1.26.4,<2"],
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
@@ -4504,13 +4504,43 @@ def _stage_torch_swap_result(dependency_id):
                 "replaced while its files are in use)")}}
 
 
+# PyTorch 2.4.1 in this runtime needs numpy 1.x. Several packs installed
+# after it (training toolkit, librosa/av, transformers, onnx, ...) resolve
+# against the newest numpy their metadata allows, and pip happily upgraded
+# numpy to 2.x, breaking verification and the engine. Every pip install
+# therefore carries this as a hard constraint, and a repair explicitly
+# reinstalls the correct numpy instead of leaving the user in an error loop.
+NUMPY_CONSTRAINT = "numpy>=1.26.4,<2"
+
+
+def _pip_constraints_path():
+    path = DATA_DIR / "cache" / "pip-constraints.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(NUMPY_CONSTRAINT + "\n", encoding="utf-8")
+    return path
+
+
+def _specs_with_numpy_guard(specs, installed_numpy, force=False):
+    """Add the correct numpy to the install when it is broken or repairing."""
+    specs = list(specs)
+    if any(spec.startswith("numpy") for spec in specs):
+        return specs
+    broken = bool(installed_numpy) and not _spec_satisfied(
+        installed_numpy, ">=1.26.4,<2")
+    if broken or force:
+        specs.append(NUMPY_CONSTRAINT)
+    return specs
+
+
 def _pip_command(dependency_id, opts, specs, force=False):
     command = [sys.executable, "-m", "pip", "install", "--no-input",
                "--disable-pip-version-check", "--break-system-packages",
                "--timeout", "120", "--retries", "5",
                # Explicit: pip config in the Windows profile must not send
                # the wheel cache back to C: when data lives elsewhere.
-               "--cache-dir", str(DATA_DIR / "cache" / "pip")]
+               "--cache-dir", str(DATA_DIR / "cache" / "pip"),
+               # Hard constraint: no pack may upgrade numpy past 1.x.
+               "-c", str(_pip_constraints_path())]
     if force:
         command.append("--force-reinstall")
     # User-controlled index (their pip.ini mirror, an explicit URL or local
@@ -4536,7 +4566,9 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
         raise HTTPException(501, "DirectML runtime is Windows-only")
     opts = _module_install_options(options)
     _ensure_pip()
-    specs = list(MODULE_DEPENDENCIES[dependency_id])
+    specs = _specs_with_numpy_guard(
+        MODULE_DEPENDENCIES[dependency_id],
+        _distribution_version("numpy"), force=force)
     if dependency_id in TORCH_DEPENDENCIES:
         target = TORCH_DEPENDENCIES[dependency_id]
         state = _torch_disk_state()
@@ -4824,6 +4856,19 @@ def verify_dependency(dependency_id, load=True):
                     f"Package '{distribution}' is not installed (module '{name}' is a leftover)"
                 ) from None
             if not _spec_satisfied(version, spec):
+                if distribution == "numpy":
+                    raise RuntimeError(
+                        f"numpy {version} is installed, but this app needs "
+                        "numpy 1.x (>=1.26.4,<2) for its PyTorch 2.4.1 "
+                        "engine; another package upgraded it. Press Repair "
+                        "on this row: it reinstalls the correct numpy 1.x "
+                        "(restart the app afterwards if it asks). / "
+                        f"نسخه‌ی numpy نصب‌شده {version} است، ولی این برنامه "
+                        "برای موتور PyTorch 2.4.1 به numpy نسخه‌ی ۱ "
+                        "(>=1.26.4,<2) نیاز دارد و یک بسته‌ی دیگر آن را "
+                        "ارتقا داده است. دکمه‌ی تعمیر (Repair) همین ردیف را "
+                        "بزن: numpy درست را دوباره نصب می‌کند (اگر خواست، "
+                        "بعدش برنامه را دوباره راه‌اندازی کن).")
                 raise RuntimeError(
                     f"{distribution} {version} is installed but {spec} is required; "
                     "repair this dependency to reinstall it"

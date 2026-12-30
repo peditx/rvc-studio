@@ -776,9 +776,11 @@ fn apply_pending_torch_swap(data_dir: &Path, python: &Path, log_path: &Path) {
     if fs::create_dir_all(&backup).is_err() {
         return;
     }
-    // Entries to replace: everything staged, plus stale torch/torchaudio
-    // dist-info (and nvidia payloads when swapping back to CPU) that the
-    // staged build does not carry.
+    // Entries to replace: everything staged, plus stale dist-info of any
+    // staged distribution (torch, torchaudio, numpy, ...) and nvidia
+    // payloads when swapping back to CPU. Without this, a repaired numpy
+    // 1.x landed beside the old numpy-2.x dist-info and version checks
+    // kept reporting 2.x forever — the repair error loop.
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&staged_site) {
         for entry in entries.flatten() {
@@ -786,11 +788,21 @@ fn apply_pending_torch_swap(data_dir: &Path, python: &Path, log_path: &Path) {
         }
     }
     let staged_names = names.clone();
+    let staged_distributions: Vec<String> = staged_names
+        .iter()
+        .filter(|name| name.ends_with(".dist-info"))
+        .filter_map(|name| name.split('-').next().map(|dist| dist.to_lowercase()))
+        .collect();
     if let Ok(entries) = fs::read_dir(&site) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let stale = (name.starts_with("torch-") || name.starts_with("torchaudio-"))
-                && name.ends_with(".dist-info")
+            let stale_dist_info = name.ends_with(".dist-info")
+                && name
+                    .split('-')
+                    .next()
+                    .map(|dist| staged_distributions.contains(&dist.to_lowercase()))
+                    .unwrap_or(false);
+            let stale = stale_dist_info
                 || (name.starts_with("nvidia") && !staged_names.iter().any(|n| n == &name));
             if stale && !names.contains(&name) {
                 names.push(name);
@@ -1425,11 +1437,17 @@ mod tests {
         fs::create_dir_all(site.join("torch")).unwrap();
         fs::write(site.join("torch").join("__init__.py"), b"cpu").unwrap();
         fs::create_dir_all(site.join("torch-2.4.1+cpu.dist-info")).unwrap();
+        fs::create_dir_all(site.join("numpy")).unwrap();
+        fs::write(site.join("numpy").join("__init__.py"), b"numpy2").unwrap();
+        fs::create_dir_all(site.join("numpy-2.5.5.dist-info")).unwrap();
         let staging = data.join("pending-torch-swap");
         let staged = staging.join("site-packages");
         fs::create_dir_all(staged.join("torch")).unwrap();
         fs::write(staged.join("torch").join("__init__.py"), b"cuda").unwrap();
         fs::create_dir_all(staged.join("torch-2.4.1+cu124.dist-info")).unwrap();
+        fs::create_dir_all(staged.join("numpy")).unwrap();
+        fs::write(staged.join("numpy").join("__init__.py"), b"numpy1").unwrap();
+        fs::create_dir_all(staged.join("numpy-1.26.4.dist-info")).unwrap();
         fs::write(
             data.join("pending-torch-swap.json"),
             serde_json::json!({
@@ -1452,6 +1470,14 @@ mod tests {
         );
         assert!(site.join("torch-2.4.1+cu124.dist-info").is_dir());
         assert!(!site.join("torch-2.4.1+cpu.dist-info").exists());
+        // Repaired numpy 1.x replaces 2.x and its stale dist-info is gone,
+        // so version checks go green instead of looping on 2.5.5.
+        assert_eq!(
+            fs::read(site.join("numpy").join("__init__.py")).unwrap(),
+            b"numpy1"
+        );
+        assert!(site.join("numpy-1.26.4.dist-info").is_dir());
+        assert!(!site.join("numpy-2.5.5.dist-info").exists());
         assert!(!data.join("pending-torch-swap.json").exists());
         let _ = fs::remove_dir_all(&data);
     }

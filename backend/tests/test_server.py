@@ -2032,6 +2032,27 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertEqual(
                 loaded["recordingsRoot"], str(Path(tmp) / "my-samples"))
 
+    def test_every_pip_install_constrains_numpy_below_2(self):
+        # A later pack (training toolkit/librosa/...) upgraded numpy to
+        # 2.5.5 and broke the torch 2.4.1 runtime. Every pip command must
+        # carry the numpy<2 constraint, and repair must reinstall numpy.
+        opts = {"localWheelPaths": [], "indexUrl": ""}
+        for dependency_id, specs in server.MODULE_DEPENDENCIES.items():
+            command = server._pip_command(dependency_id, opts, list(specs))
+            self.assertIn("-c", command, dependency_id)
+            constraints = Path(command[command.index("-c") + 1])
+            self.assertIn("numpy>=1.26.4,<2",
+                          constraints.read_text(encoding="utf-8"))
+        guarded = server._specs_with_numpy_guard(
+            ["scipy>=1.13.1,<2"], "2.5.5")
+        self.assertIn("numpy>=1.26.4,<2", guarded)
+        repaired = server._specs_with_numpy_guard(
+            ["transformers>=4.49.0,<4.50"], "1.26.4", force=True)
+        self.assertIn("numpy>=1.26.4,<2", repaired)
+        untouched = server._specs_with_numpy_guard(
+            ["sounddevice>=0.5.0,<1"], "1.26.4")
+        self.assertNotIn("numpy>=1.26.4,<2", untouched)
+
     def test_pip_install_cache_dir_is_inside_chosen_folder(self):
         opts = {"localWheelPaths": [], "indexUrl": ""}
         command = server._pip_command("training-toolkit", opts, ["scipy"])
