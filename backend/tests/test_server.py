@@ -413,7 +413,20 @@ class AdapterTests(unittest.TestCase):
         captured = {}
 
         class FakeProcess:
+            # _ensure_pip probes pip via subprocess.run, which drives Popen
+            # as a context manager and reads communicate() output, so the
+            # fake must speak that protocol too, not just poll/wait/kill.
             returncode = 0
+            args = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
 
             def poll(self):
                 return 0
@@ -470,7 +483,20 @@ class AdapterTests(unittest.TestCase):
         captured = {}
 
         class FakeProcess:
+            # _ensure_pip probes pip via subprocess.run, which drives Popen
+            # as a context manager and reads communicate() output, so the
+            # fake must speak that protocol too, not just poll/wait/kill.
             returncode = 0
+            args = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
 
             def poll(self):
                 return 0
@@ -523,7 +549,20 @@ class AdapterTests(unittest.TestCase):
         captured = {}
 
         class FakeProcess:
+            # _ensure_pip probes pip via subprocess.run, which drives Popen
+            # as a context manager and reads communicate() output, so the
+            # fake must speak that protocol too, not just poll/wait/kill.
             returncode = 0
+            args = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
 
             def poll(self):
                 return 0
@@ -575,7 +614,20 @@ class AdapterTests(unittest.TestCase):
         captured = {}
 
         class FakeProcess:
+            # _ensure_pip probes pip via subprocess.run, which drives Popen
+            # as a context manager and reads communicate() output, so the
+            # fake must speak that protocol too, not just poll/wait/kill.
             returncode = 0
+            args = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
 
             def poll(self):
                 return 0
@@ -874,7 +926,16 @@ class SyncRegressionTests(unittest.TestCase):
         # download.pytorch.org is slow/filtered they stalled for nothing.
         captured = {}
         class FakeProcess:
+            # subprocess.run (the _ensure_pip probe) needs the context-manager
+            # protocol plus communicate(); see the other install tests.
             returncode = 0
+            args = []
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def communicate(self, input=None, timeout=None):
+                return ("pip 24.0 from fake-runtime (python 3.12)\n", "")
             def poll(self):
                 return 0
             def wait(self):
