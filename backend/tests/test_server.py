@@ -1793,7 +1793,12 @@ class SyncRegressionTests(unittest.TestCase):
                  mock.patch.object(server, "_convert_one",
                                    lambda vc, sid, idx, p, i, o: o.write_bytes(b"out") or "ok"):
                 result = server.single_conversion(params)
-            self.assertTrue(result["outputPath"].startswith(str(chosen)))
+            # single_conversion resolves the chosen dir, so compare real
+            # paths, not strings: on Windows the temp dir may contain
+            # short (8.3) names that resolve() expands.
+            output_path = Path(result["outputPath"])
+            self.assertEqual(output_path.parent, chosen.resolve())
+            self.assertTrue(output_path.is_file())
 
     def test_merge_compatibility_reports_real_reasons(self):
         def checkpoint(version, rate, pitch):
