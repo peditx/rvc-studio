@@ -2529,12 +2529,46 @@ def _module_install_options(options):
     return parsed
 
 
+def _ensure_pip():
+    """Bootstrap pip lazily, only when a dependency install needs it.
+
+    Read-only endpoints (model inventory, status, ...) must never depend on
+    pip: a runtime whose pip is missing or broken still has to list models.
+    The app owns this Python runtime, so PEP 668's externally-managed marker
+    (present in some standalone builds) must not block installs into it.
+    """
+    probe = subprocess.run([sys.executable, "-m", "pip", "--version"],
+                           capture_output=True, text=True)
+    if probe.returncode == 0:
+        return
+    attempts = []
+    for args in (["-m", "ensurepip", "--upgrade", "--default-pip"],
+                 ["-m", "ensurepip", "--default-pip"]):
+        result = subprocess.run([sys.executable, *args], capture_output=True, text=True)
+        attempts.append(result)
+        if result.returncode == 0:
+            recheck = subprocess.run([sys.executable, "-m", "pip", "--version"],
+                                     capture_output=True, text=True)
+            if recheck.returncode == 0:
+                return
+            attempts.append(recheck)
+    tail = "\n".join(
+        (r.stdout + r.stderr).strip()[-500:] for r in attempts if (r.stdout + r.stderr).strip())
+    raise RuntimeError(
+        "pip is missing or broken in the app Python runtime and ensurepip "
+        "could not restore it, so dependencies cannot be installed. Model "
+        "listing and other read-only pages keep working. Restart the app to "
+        "retry the runtime bootstrap; if it keeps failing, delete the "
+        f"python-runtime folder in the data folder and restart.\n{tail}")
+
+
 def _install_python_packages(dependency_id, event, force=False, options=None):
     if dependency_id == "directml-runtime" and os.name != "nt":
         raise HTTPException(501, "DirectML runtime is Windows-only")
     opts = _module_install_options(options)
+    _ensure_pip()
     command = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
-               "--timeout", "120", "--retries", "5"]
+               "--break-system-packages", "--timeout", "120", "--retries", "5"]
     if force:
         command.append("--force-reinstall")
     # User-controlled index (their pip.ini mirror, an explicit URL or local

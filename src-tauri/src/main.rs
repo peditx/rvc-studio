@@ -160,7 +160,7 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
         // First launch downloads CPython, then installs the adapter packages
         // (fastapi/uvicorn) that server.py needs. Both steps skip when ready.
         let python = ensure_python_runtime(app)
-            .and_then(|python| bootstrap_python_packages(&python, &backend_dir).map(|()| python))?;
+            .and_then(|python| bootstrap_python_packages(&python, &backend_dir, &log_dir.join("backend.log")).map(|()| python))?;
         (backend_dir, vec![(python, vec![OsString::from("-I")])])
     };
 
@@ -441,17 +441,104 @@ fn run_quiet(python: &Path, args: &[&str]) -> Result<bool, String> {
     Ok(status.success())
 }
 
-fn bootstrap_python_packages(python: &Path, backend_dir: &Path) -> Result<(), String> {
-    // Skip when the adapter packages are already installed.
+/// Runs a bootstrap step keeping its real output: appended to backend.log and
+/// returned so a failure message can show the actual cause instead of a
+/// generic line. (Discarding stderr hid why ensurepip failed on Windows.)
+fn run_logged(python: &Path, args: &[&str], log_path: &Path) -> Result<(bool, String), String> {
+    let output = quiet_command(python)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("Could not run Python bootstrap step: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = writeln!(log, "[bootstrap] {} {}\n{}", python.display(), args.join(" "), text);
+    }
+    Ok((output.status.success(), text))
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    let kept: Vec<&str> = text.lines().rev().take(lines).collect();
+    kept.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+/// Last-resort pip bootstrap when ensurepip is absent or broken in the
+/// standalone runtime: the official get-pip.py from bootstrap.pypa.io.
+/// The adapter install needs the network anyway, so this adds no new
+/// requirement; it only runs after both ensurepip attempts failed.
+fn bootstrap_pip_via_get_pip(python: &Path, log_path: &Path) -> Result<bool, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|error| format!("Could not create HTTP client: {error}"))?;
+    let script = client
+        .get("https://bootstrap.pypa.io/get-pip.py")
+        .header("User-Agent", "PeDitX-RVC-Studio")
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.text())
+        .map_err(|error| format!("Could not download get-pip.py: {error}"))?;
+    let script_path = log_path
+        .parent()
+        .map(|dir| dir.join("get-pip.py"))
+        .unwrap_or_else(|| PathBuf::from("get-pip.py"));
+    fs::write(&script_path, script)
+        .map_err(|error| format!("Could not write {}: {error}", script_path.display()))?;
+    let script_arg = script_path.to_string_lossy().into_owned();
+    let (ok, _) = run_logged(
+        python,
+        &["-I", &script_arg, "--no-warn-script-location", "--break-system-packages"],
+        log_path,
+    )?;
+    let _ = fs::remove_file(&script_path);
+    Ok(ok)
+}
+
+fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path) -> Result<(), String> {
+    // Skip when the adapter packages are already installed: pip is only
+    // touched when the backend genuinely cannot start without installing.
     if run_quiet(python, &["-I", "-c", "import fastapi, uvicorn"])? {
         return Ok(());
     }
-    // -I keeps every step inside the runtime: astral-sh runtimes ship without
-    // pip, and a user-home pip must never leak in or out of the bootstrap.
+    // -I keeps every step inside the runtime: a user-home pip must never
+    // leak in or out of the bootstrap.
     if !run_quiet(python, &["-I", "-m", "pip", "--version"])? {
-        // Fresh astral-sh runtimes need pip bootstrapped first.
-        if !run_quiet(python, &["-I", "-m", "ensurepip", "--upgrade"])? {
-            return Err("Failed to initialize pip in the Python runtime".to_string());
+        // Fresh standalone runtimes may ship without a working pip, and
+        // ensurepip itself can be missing or broken; try both forms, then
+        // the official get-pip.py, keeping every attempt's real output.
+        let mut attempts = String::new();
+        let mut restored = false;
+        for args in [
+            vec!["-I", "-m", "ensurepip", "--upgrade", "--default-pip"],
+            vec!["-I", "-m", "ensurepip", "--default-pip"],
+        ] {
+            let (ok, text) = run_logged(python, &args, log_path)?;
+            attempts.push_str(&text);
+            if ok && run_quiet(python, &["-I", "-m", "pip", "--version"])? {
+                restored = true;
+                break;
+            }
+        }
+        if !restored {
+            match bootstrap_pip_via_get_pip(python, log_path) {
+                Ok(true) if run_quiet(python, &["-I", "-m", "pip", "--version"])? => {
+                    restored = true;
+                }
+                Ok(_) => {}
+                Err(error) => attempts.push_str(&error),
+            }
+        }
+        if !restored {
+            return Err(format!(
+                "Failed to initialize pip in the Python runtime. Details are in {}.\n{}",
+                log_path.display(),
+                tail(&attempts, 12)
+            ));
         }
     }
     let requirements = backend_dir.join("requirements-adapter.txt");
@@ -461,32 +548,34 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path) -> Result<(), St
             requirements.display()
         ));
     }
-    let mut command = quiet_command(python);
-    command
-        .args([
+    let requirements_arg = requirements.to_string_lossy().into_owned();
+    // --break-system-packages: this runtime is owned by the app, and some
+    // standalone builds carry PEP 668's externally-managed marker, which
+    // would otherwise refuse every install into it.
+    let (ok, text) = run_logged(
+        python,
+        &[
             "-I",
             "-m",
             "pip",
             "install",
             "--no-input",
             "--disable-pip-version-check",
+            "--break-system-packages",
             "--timeout",
             "120",
             "--retries",
             "5",
             "-r",
-        ])
-        .arg(&requirements)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let status = command
-        .status()
-        .map_err(|error| format!("Could not install adapter packages: {error}"))?;
-    if !status.success() {
+            &requirements_arg,
+        ],
+        log_path,
+    )?;
+    if !ok {
         return Err(format!(
-            "Failed to install adapter packages (pip exit code: {})",
-            status.code().unwrap_or(-1)
+            "Failed to install adapter packages. Details are in {}.\n{}",
+            log_path.display(),
+            tail(&text, 12)
         ));
     }
     Ok(())

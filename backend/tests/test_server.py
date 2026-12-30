@@ -971,6 +971,31 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertEqual(model["version"], "unknown")
             self.assertIn("PyTorch Core", model["note"])
 
+    def test_inventory_works_when_pip_is_broken(self):
+        # Regression: a pip bootstrap failure in the runtime must not take
+        # the read-only model inventory down with it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "weights"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(root / "logs"))
+            self._write_zip(weights / "singer" / "voice.pth")
+            boom = AssertionError("inventory must not invoke pip/subprocess")
+            with mock.patch.object(server.subprocess, "run", side_effect=boom), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=boom), \
+                    mock.patch.object(server, "_torch_load", side_effect=ModuleNotFoundError("torch")):
+                result = server.models_inventory()
+            models = result["payload"]["models"]
+            self.assertEqual([m["name"] for m in models], ["singer"])
+
+    def test_ensure_pip_failure_is_readable_and_lazy(self):
+        failed = types.SimpleNamespace(returncode=1, stdout="", stderr="ensurepip exploded")
+        with mock.patch.object(server.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as caught:
+                server._ensure_pip()
+        self.assertIn("ensurepip could not restore it", str(caught.exception))
+        self.assertIn("ensurepip exploded", str(caught.exception))
+
     def test_pretrained_variants_recognised_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
