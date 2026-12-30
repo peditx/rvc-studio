@@ -462,8 +462,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
               id="fe-rmvpe-gpu"
               label={tr('GPU-Accelerated RMVPE Extraction', 'استخراج شتاب‌یافته RMVPE روی GPU')}
               description={tr(
-                'Run rmvpe.pt inference on selected CUDA/MPS devices for faster F0 extraction.',
-                'اجرای مدل rmvpe.pt روی کارت گرافیک CUDA/MPS برای استخراج بسیار سریع‌تر F0.'
+                'Run rmvpe.pt inference on the selected CUDA device for faster F0 extraction.',
+                'اجرای مدل rmvpe.pt روی کارت گرافیک CUDA برای استخراج بسیار سریع‌تر F0.'
               )}
               checked={features.rmvpeGpuMode}
               onChange={(checked) => setFeatures((f) => ({...f, rmvpeGpuMode: checked}))}
@@ -511,8 +511,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
 
             <Phase1ReadinessNote
               message={tr(
-                'Requires hubert_base.pt and rmvpe.pt from System & Dependencies.',
-                'نیازمند فایل‌های hubert_base.pt و rmvpe.pt از بخش سیستم و وابستگی‌ها است.'
+                'Requires the hubert_base weights and rmvpe.pt from System & Dependencies.',
+                'نیازمند وزن‌های hubert_base و فایل rmvpe.pt از بخش سیستم و وابستگی‌ها است.'
               )}
             />
           </div>

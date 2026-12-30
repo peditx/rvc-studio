@@ -11,9 +11,9 @@
 
 **License: MIT** — [LICENSE](LICENSE) · the upstream RVC engine is also MIT (© 2023 liujing04)
 
-**Native Tauri 2 Desktop App for Windows & Linux — Retrieval-based Voice Conversion (RVC)**
+**Native Tauri 2 Desktop App for Windows — Retrieval-based Voice Conversion (RVC)**
 
-[📥 Download (Windows & Linux)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
+[📥 Download (Windows)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
 
 </div>
 
@@ -21,7 +21,7 @@
 
 ## 🎯 What is this?
 
-**PeDitX RVC Studio** is a **native desktop app for Windows & Linux** that converts **one person's voice into another person's voice** (Voice Conversion).
+**PeDitX RVC Studio** is a **native desktop app for Windows** that converts **one person's voice into another person's voice** (Voice Conversion).
 
 > **Important distinction:** RVC converts **recorded speech** into the target model's voice — it is **not** a text-to-speech engine. For dubbing and narration, you convert the spoken input audio.
 
@@ -29,7 +29,7 @@
 - **Voice dubbing**: recreate game / anime / movie voices with different actors' voices
 - **Music & covers**: simulate singing in the style of famous singers
 - **Content dubbing**: produce YouTube / educational videos with different voices
-- **Fully offline**: everything runs on your own machine — no data ever leaves your PC
+- **Local processing**: conversion and training run on your own machine. The Python runtime, packages, and model weights download on first use; after that, your audio does not leave your PC
 
 ### ⚙️ Technology under the hood
 - **Engine**: [RVC (Retrieval-based Voice Conversion)](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) — official upstream
@@ -54,7 +54,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 5. **Build Index** (optional but recommended) — the retrieval index of the dataset noticeably improves similarity and stability of the converted voice.
 6. **Convert & sing** — in **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), select the trained profile and tune it:
    - **Pitch** (semitones): `0` keeps the register; `+12`/`-12` shift an octave; small adjustments match different vocal ranges.
-   - **Formant shift** and **index rate** fine-tune the timbre.
+   - **Index rate** fine-tunes the timbre; formant shift is available in Real-Time mode.
 
 ### Tips for better singing results
 
@@ -64,19 +64,19 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 ---
 
-## 🪟 Windows & 🐧 Linux Installers
+## 🪟 Windows Installer
 
 Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 
 | Platform | Package |
 |----------|---------|
 | Windows | NSIS `.exe` installer (install directory is selectable) |
-| Linux — Debian/Ubuntu | `.deb` package |
-| Linux — any distro | `.AppImage` (portable, no install) |
+
+This is a Windows-only app. Linux and macOS are not supported.
 
 - **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh; CPU, plus DirectML on Windows)
 - **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
-- **Storage location is selectable** — Settings → Storage & Data Location: move runtime, engine, models and outputs to any drive (e.g. D:), open the data folder in one click, or drop models you downloaded yourself into it
+- **Storage location is selectable** — Settings → Storage & Data Location chooses where new runtime, engine, model, and output data lives (e.g. D:) and can open the data folder in one click. Existing files are not moved automatically; copy them yourself if you change location
 - **Self-downloaded weights work at any size** — files you place yourself (RVC `.pth` / `.index`, PyMSS separation checkpoints — e.g. a multi-GB pack from another app) are used as-is; pinned byte sizes only integrity-check files the app downloads itself from the upstream catalog, and user files are never modified or deleted
 - **Upstream RVC pinned** to commit `81eed5e8f68b6bed1789f682fe78cdd324495afc` (submodule)
 
@@ -86,18 +86,19 @@ Download from [GitHub Releases](https://github.com/peditx/rvc-studio/releases):
 
 | Feature | Status |
 |---------|--------|
-| **Single Inference** | ✅ `pm` • `rmvpe` • `fcpe` pitch extractors |
-| **Batch Conversion** | ✅ Queue multiple files with progress |
-| **Model Merge / Extract** | ✅ Checkpoint operations |
-| **PyMSS (UVR5) Separation** | ✅ Vocal / Instrumental · weights auto-download per model (or use your own) |
-| **Faiss Index Build** | ✅ Timbre retrieval |
-| **Model Inventory Scan** | ✅ Auto-detect `.pth` / `.index` files |
-| **System Probe** | ✅ CPU/GPU/DirectML detection · NVIDIA cards detected via nvidia-smi even before CUDA is active |
-| **GPU Acceleration (CUDA)** | ✅ Install the CUDA PyTorch wheel (torch 2.4.1+cu124) from System & Dependencies — RTX cards accelerate inference and training; the CPU runtime remains the fallback |
-| **Config Persistence** | ✅ JSON config with UI |
-| **Audio Preview/Download** | ✅ WAV • FLAC • MP3 • M4A |
-| **Realtime Conversion** | ✅ sounddevice/PortAudio worker (install the `sounddevice-portaudio` dependency; Linux also needs `libportaudio2`) |
-| **ONNX Export** | ✅ Generator traced to ONNX (opset 16/17, dynamic time axis) |
+| **Single Inference** | Implemented (`pm` • `rmvpe` • `fcpe` pitch extractors); end-to-end verification on a real Windows GPU is still pending |
+| **Batch Conversion** | Implemented; end-to-end verification pending |
+| **Model Merge / Extract** | Implemented; end-to-end verification pending |
+| **PyMSS (UVR5) Separation** | Implemented (weights download per model, or use your own); end-to-end verification pending |
+| **Faiss Index Build** | Implemented; end-to-end verification pending |
+| **Model Training** | Implemented for v2 F0 pretrained weights; v1 / no-F0 pretrained weights have no downloader yet, and a full training run is not yet verified end-to-end |
+| **Model Inventory Scan** | Implemented (`.pth` / `.index` detection) |
+| **System Probe** | Implemented (CPU/GPU/DirectML detection; NVIDIA cards detected via nvidia-smi even before CUDA is active) |
+| **GPU Acceleration (CUDA)** | Implemented (CUDA PyTorch wheel torch 2.4.1+cu124 from System & Dependencies; CPU runtime remains the fallback); GPU verification pending |
+| **Config Persistence** | Implemented (JSON config with UI) |
+| **Audio Preview/Download** | Implemented (WAV • FLAC • MP3 • M4A) |
+| **Realtime Conversion** | Implemented (sounddevice/PortAudio worker; install the `sounddevice-portaudio` dependency); live-audio verification pending |
+| **ONNX Export** | Implemented (generator traced to ONNX, opset 16/17); exported graphs are not yet runtime-validated |
 
 ---
 
@@ -136,14 +137,14 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (26 tests)
+# Backend tests (37 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting
 rustfmt --edition 2021 --check src-tauri/src/*.rs
 ```
 
-> **Windows compilation & installer creation runs only on GitHub Actions.**
+> **Windows compilation & installer creation runs only on the builder account's GitHub Actions (`peditxos-passwall/rvc-studio-builder`), never on this repository's Actions.**
 > Releases are published to this source repository.
 
 ---

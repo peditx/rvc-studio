@@ -20,8 +20,6 @@ import {
 import {
   DEPENDENCY_CATALOG,
   DEPENDENCY_CATEGORIES,
-  SYSTEM_PREVIEW_PROFILES,
-  applyEightStateShowcase,
   evaluateDependencyForProfile,
 } from '../../data/dependencyCatalog';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
@@ -39,21 +37,15 @@ import {
   DEPENDENCY_CATEGORY_LOCALE,
   FEATURE_TAG_LOCALE,
   IMPORTANCE_LOCALE,
-  LIFECYCLE_LOCALE,
   STATUS_INDICATOR_LOCALE,
   VERIFICATION_STATUS_LOCALE,
   useI18n,
 } from '../../i18n/translations';
-import {
-  DEPENDENCY_CATALOG_FA,
-  SYSTEM_PROFILE_LABELS_FA,
-  localizeUnprobedText,
-} from '../../i18n/catalogFa';
+import {DEPENDENCY_CATALOG_FA, localizeUnprobedText} from '../../i18n/catalogFa';
 
 interface SystemDependenciesViewProps {
   activeProfile: SystemProfile;
   dependencyStatuses: import('../../types/rvc').DependencyStatusMap;
-  onSelectProfile: (profileId: string) => void;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
 }
 
@@ -73,7 +65,6 @@ const FEATURE_FILTER_OPTIONS: Array<'All Features' | RvcFeatureTag> = [
 export function SystemDependenciesView({
   activeProfile,
   dependencyStatuses,
-  onSelectProfile,
   onBridgeReceipt,
 }: SystemDependenciesViewProps) {
   const {locale, tr} = useI18n();
@@ -84,26 +75,17 @@ export function SystemDependenciesView({
   const [importanceFilter, setImportanceFilter] = useState<'all' | DependencyImportance>('all');
   const [hideNotRequired, setHideNotRequired] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [showcaseEightStates, setShowcaseEightStates] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [stateOverrides, setStateOverrides] = useState<Record<string, DependencyLifecycleState>>({});
 
   const evaluatedDependencies = useMemo(() => {
-    let list = DEPENDENCY_CATALOG.map((item) => evaluateDependencyForProfile(item, activeProfile));
+    const list = DEPENDENCY_CATALOG.map((item) =>
+      evaluateDependencyForProfile(item, activeProfile)
+    );
 
-    if (showcaseEightStates) {
-      list = applyEightStateShowcase(list, locale);
-    }
-
-    list = list.map((dep) => {
-      const override = stateOverrides[dep.item.id];
-      if (!override) return dep;
-      return applySingleStateOverride(dep, override, locale);
-    });
-
-    // Real backend truth always wins over catalog/demo guesses: when the
-    // dependency status endpoint has replied for this row, show what is
-    // actually installed (or the honest failure detail).
+    // Installed/missing truth comes only from the backend dependency
+    // status endpoint. The backend check is presence on disk (files or
+    // package metadata), not a checksum or import test, and the label
+    // says exactly that.
     return list.map((dep) => {
       const real = dependencyStatuses[dep.item.id];
       if (!real) return dep;
@@ -116,7 +98,7 @@ export function SystemDependenciesView({
           statusIndicator: 'Installed' as const,
           lifecycleState: 'installed' as const,
           detectedVersion: real.detectedVersion,
-          verificationStatus: 'Verified (SHA-256 & Import OK)' as const,
+          verificationStatus: 'Checked on Disk by Backend' as const,
           errorDetails: undefined,
         };
       }
@@ -130,7 +112,7 @@ export function SystemDependenciesView({
         errorDetails: real.detail ? `Verification failed: ${real.detail}` : undefined,
       };
     });
-  }, [activeProfile, showcaseEightStates, stateOverrides, dependencyStatuses, locale]);
+  }, [activeProfile, dependencyStatuses]);
 
   const filteredDependencies = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -161,18 +143,10 @@ export function SystemDependenciesView({
   ]);
 
   const summaryCounts = useMemo(() => {
-    const counts = {
-      installed: 0,
-      missing: 0,
-      updates: 0,
-      incompatible: 0,
-      notRequired: 0,
-    };
+    const counts = {installed: 0, missing: 0, notRequired: 0};
     for (const d of evaluatedDependencies) {
       if (d.statusIndicator === 'Installed') counts.installed++;
       else if (d.statusIndicator === 'Missing') counts.missing++;
-      else if (d.statusIndicator === 'Update Available') counts.updates++;
-      else if (d.statusIndicator === 'Incompatible') counts.incompatible++;
       else if (d.statusIndicator === 'Not Required') counts.notRequired++;
     }
     return counts;
@@ -231,7 +205,7 @@ export function SystemDependenciesView({
     {
       label: tr('Pretrained RVC Weights', 'وزن‌های پیش‌آموزش‌دیده RVC'),
       value: localizeUnprobedText(activeProfile.pretrainedWeightsStatus, locale),
-      sub: 'hubert_base.pt · rmvpe.pt · pretrained_v2',
+      sub: 'hubert_base · rmvpe.pt · pretrained_v2',
     },
   ];
 
@@ -269,52 +243,12 @@ export function SystemDependenciesView({
             </div>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
               {tr(
-                'Run System Probe for real local hardware data. Preview profiles only demonstrate interface states and never represent the current machine.',
-                'برای داده واقعی سخت‌افزار، اسکن سیستم را اجرا کنید. پروفایل‌های پیش‌نمایش فقط برای نمایش حالت‌های رابط هستند و مشخصات دستگاه فعلی نیستند.'
+                'Dependency states below come from the local backend check of this machine. Run System Probe to refresh the hardware data.',
+                'وضعیت وابستگی‌های زیر از بررسی بک‌اند محلی همین دستگاه می‌آید. برای تازه‌کردن داده سخت‌افزار، اسکن سیستم را اجرا کنید.'
               )}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <label htmlFor="hw-preview-select" className="sr-only">
-              {tr('Hardware Preview Profile', 'پروفایل پیش‌نمایش سخت‌افزار')}
-            </label>
-            <select
-              id="hw-preview-select"
-              value={activeProfile.id}
-              onChange={(e) => {
-                setStateOverrides({});
-                onSelectProfile(e.target.value);
-              }}
-              className="h-9 px-3 text-xs rounded-md bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429] text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-500"
-            >
-              {activeProfile.id === 'local' && (
-                <option value="local">{tr('Current system (probed)', 'سیستم فعلی (بررسی‌شده)')}</option>
-              )}
-              {SYSTEM_PREVIEW_PROFILES.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {locale === 'fa' ? SYSTEM_PROFILE_LABELS_FA[p.id] ?? p.label : p.label}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => {
-                setStateOverrides({});
-                setShowcaseEightStates((v) => !v);
-              }}
-              className={`h-9 px-3.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                showcaseEightStates
-                  ? 'bg-[#DC4433]/12 border-[#DC4433]/50 text-[#DC4433]'
-                  : 'bg-zinc-50 dark:bg-[#16161B] border-zinc-200 dark:border-[#26262D] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#1E1E24]'
-              }`}
-            >
-              {showcaseEightStates
-                ? tr('Exit 8-State Gallery', 'خروج از گالری ۸ وضعیت')
-                : tr('Preview All 8 States', 'نمایش هر ۸ وضعیت نصب')}
-            </button>
-          </div>
         </div>
       </div>
 
@@ -330,14 +264,6 @@ export function SystemDependenciesView({
             <span aria-hidden="true">·</span>
             <span>
               {summaryCounts.missing} {tr('Missing', 'نصب‌نشده')}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {summaryCounts.updates} {tr('Updates', 'بروزرسانی')}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {summaryCounts.incompatible} {tr('Incompatible', 'ناسازگار')}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -466,7 +392,7 @@ export function SystemDependenciesView({
         </div>
       </section>
 
-      {!activeProfile.isProbed && !showcaseEightStates && (
+      {!activeProfile.isProbed && (
         <Phase1ReadinessNote
           message={tr(
             'Run System Probe to inspect this machine. Dependency buttons call the local backend; unsupported runtime changes return an explicit error.',
@@ -516,17 +442,6 @@ export function SystemDependenciesView({
                 dep={dep}
                 isExpanded={isExpanded}
                 onToggleExpand={() => toggleExpand(dep.item.id)}
-                onPreviewLifecycleChange={(nextState) =>
-                  setStateOverrides((prev) => ({...prev, [dep.item.id]: nextState}))
-                }
-                onClearOverride={() =>
-                  setStateOverrides((prev) => {
-                    const copy = {...prev};
-                    delete copy[dep.item.id];
-                    return copy;
-                  })
-                }
-                hasOverride={Boolean(stateOverrides[dep.item.id])}
                 onBridgeReceipt={onBridgeReceipt}
               />
             );
@@ -541,9 +456,6 @@ interface DependencyRowCardProps {
   dep: DependencyRuntimeView;
   isExpanded: boolean;
   onToggleExpand: () => void;
-  onPreviewLifecycleChange: (state: DependencyLifecycleState) => void;
-  onClearOverride: () => void;
-  hasOverride: boolean;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
 }
 
@@ -551,9 +463,6 @@ function DependencyRowCard({
   dep,
   isExpanded,
   onToggleExpand,
-  onPreviewLifecycleChange,
-  onClearOverride,
-  hasOverride,
   onBridgeReceipt,
 }: DependencyRowCardProps) {
   const {locale, tr} = useI18n();
@@ -770,25 +679,6 @@ function DependencyRowCard({
           </div>
         </div>
 
-        {(dep.lifecycleState === 'downloading' ||
-          dep.lifecycleState === 'installing' ||
-          dep.lifecycleState === 'failed') && (
-          <div className="pt-2 space-y-2 border-t border-zinc-100 dark:border-[#1E1E24]">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <ProgressTrack
-                label={tr('Download Progress', 'پیشرفت دانلود')}
-                percent={dep.downloadProgress}
-                tone={dep.lifecycleState === 'failed' && dep.downloadProgress < 100 ? 'error' : 'signal'}
-              />
-              <ProgressTrack
-                label={tr('Installation Progress', 'پیشرفت نصب')}
-                percent={dep.installProgress}
-                tone={dep.lifecycleState === 'failed' ? 'error' : 'emerald'}
-              />
-            </div>
-          </div>
-        )}
-
         {dep.errorDetails && (
           <div className="rounded-md border border-red-500/30 bg-red-500/8 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2.5">
             <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0" />
@@ -900,37 +790,107 @@ function DependencyRowCard({
                 </p>
               </div>
 
-              <div className="pt-1 flex flex-wrap items-center gap-2">
-                <label
-                  htmlFor={`preview-state-${item.id}`}
-                  className="text-[11px] text-zinc-500 dark:text-zinc-400"
-                >
-                  {tr('Inspect UI State:', 'بررسی وضعیت بصری:')}
-                </label>
-                <select
-                  id={`preview-state-${item.id}`}
-                  value={dep.lifecycleState}
-                  onChange={(e) =>
-                    onPreviewLifecycleChange(e.target.value as DependencyLifecycleState)
-                  }
-                  className="h-7 px-2 text-[11px] rounded bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#242429] text-zinc-800 dark:text-zinc-200"
-                >
-                  {(Object.keys(LIFECYCLE_LOCALE) as DependencyLifecycleState[]).map((st) => (
-                    <option key={st} value={st}>
-                      {LIFECYCLE_LOCALE[st][locale]}
-                    </option>
-                  ))}
-                </select>
-                {hasOverride && (
-                  <button
-                    type="button"
-                    onClick={onClearOverride}
-                    className="text-[11px] text-[#DC4433] hover:underline"
-                  >
-                    {tr('Reset', 'بازنشانی')}
-                  </button>
-                )}
+            </div>
+          </div>
+        )}
+
+        {isExpanded && (
+          <div className="pt-3 border-t border-zinc-100 dark:border-[#1E1E24] grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-xs">
+            <div className="space-y-2">
+              <div>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('Why Required:', 'علت نیاز:')}{' '}
+                </span>
+                <span className="text-zinc-800 dark:text-zinc-200">{displayWhyRequired}</span>
               </div>
+              <div>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('Used by Features:', 'مورد استفاده در بخش‌های:')}{' '}
+                </span>
+                <span className="text-zinc-800 dark:text-zinc-200">
+                  {item.dependentFeatures
+                    .map((f) => FEATURE_TAG_LOCALE[f][locale])
+                    .join(' · ')}
+                </span>
+              </div>
+              <div>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('System Compatibility:', 'سازگاری سیستم:')}{' '}
+                </span>
+                <span className="text-zinc-800 dark:text-zinc-200">
+                  {localizeUnprobedText(dep.compatibilityNote, locale)}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('Download Source:', 'منبع دانلود:')}{' '}
+                </span>
+                <a
+                  href={item.downloadSourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[#DC4433] hover:underline"
+                >
+                  <span>{displaySourceLabel}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <div>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('Destination Path:', 'مسیر مقصد:')}{' '}
+                </span>
+                <code dir="ltr" className="font-mono text-[11px] text-zinc-800 dark:text-zinc-200">
+                  {item.destinationPath}
+                </code>
+              </div>
+              <div>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  {tr('Verification Status:', 'وضعیت تأیید سلامت:')}{' '}
+                </span>
+                <span className="text-zinc-800 dark:text-zinc-200">
+                  {VERIFICATION_STATUS_LOCALE[dep.verificationStatus][locale]}
+                </span>
+              </div>
+
+              <div className="pt-2 space-y-2 rounded-md border border-zinc-200 dark:border-[#26262D] p-2.5">
+                <p className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
+                  {tr('Install options (user controlled)', 'گزینههای نصب (تحت کنترل کاربر)')}
+                </p>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr('Local wheel files (.whl, separated by ;)', 'فایل‌های wheel محلی (جدا شده با ؛)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={manualWheelPath}
+                    onChange={(e) => setManualWheelPath(e.target.value)}
+                    placeholder="E:\\ai\\cuda-wheels\\torch-2.4.1+cu124...whl"
+                    className="w-full h-8 px-2 text-[11px] font-mono rounded-md bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#26262D] text-zinc-900 dark:text-zinc-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr('Custom pip index (empty = your pip.ini / PyTorch index)', 'ایندکس pip دلخواه (خالی = pip.ini شما / ایندکس PyTorch)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={manualIndexUrl}
+                    onChange={(e) => setManualIndexUrl(e.target.value)}
+                    placeholder="https://mirror.example.com/simple"
+                    className="w-full h-8 px-2 text-[11px] font-mono rounded-md bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-[#26262D] text-zinc-900 dark:text-zinc-100"
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {tr(
+                    'Leave empty to use your pip.ini mirror with bounded retries. Local wheels skip the network entirely.',
+                    'برای استفاده از آینهٔ pip.ini با تعداد تلاش محدود، خالی بگذارید. wheel محلی کاملاً بدون شبکه نصب میشود.'
+                  )}
+                </p>
+              </div>
+
             </div>
           </div>
         )}
@@ -1016,140 +976,5 @@ function StatusBadge({
           <span>{STATUS_INDICATOR_LOCALE[status][locale]}</span>
         </span>
       );
-  }
-}
-
-function ProgressTrack({
-  label,
-  percent,
-  tone,
-}: {
-  label: string;
-  percent: number;
-  tone: 'signal' | 'emerald' | 'error';
-}) {
-  const barColor =
-    tone === 'error'
-      ? 'bg-red-500'
-      : tone === 'emerald'
-      ? 'bg-emerald-500'
-      : 'bg-[#DC4433]';
-
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between text-[11px]">
-        <span className="text-zinc-600 dark:text-zinc-400">{label}</span>
-        <span dir="ltr" className="font-mono text-zinc-800 dark:text-zinc-200 tabular-nums">
-          {percent}%
-        </span>
-      </div>
-      <div dir="ltr" className="h-1.5 w-full rounded-full bg-zinc-100 dark:bg-[#1E1E24] overflow-hidden">
-        <div
-          className={`h-full ${barColor} transition-all duration-200`}
-          style={{width: `${percent}%`}}
-        />
-      </div>
-    </div>
-  );
-}
-
-function applySingleStateOverride(
-  dep: DependencyRuntimeView,
-  state: DependencyLifecycleState,
-  locale: 'en' | 'fa'
-): DependencyRuntimeView {
-  const isFa = locale === 'fa';
-  switch (state) {
-    case 'not_installed':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: dep.item.importance === 'optional' ? 'Optional' : 'Missing',
-        downloadProgress: 0,
-        installProgress: 0,
-        verificationStatus: 'Awaiting Backend',
-        errorDetails: undefined,
-      };
-    case 'ready_to_install':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Missing',
-        downloadProgress: 0,
-        installProgress: 0,
-        verificationStatus: 'Awaiting Backend',
-        detectedVersion: isFa ? 'آماده در صف نصب' : 'Ready in queue',
-        errorDetails: undefined,
-      };
-    case 'downloading':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Missing',
-        downloadProgress: 58,
-        installProgress: 0,
-        verificationStatus: 'Pending Verification',
-        detectedVersion: isFa ? 'در حال دانلود بسته' : 'Downloading artifact',
-        errorDetails: undefined,
-      };
-    case 'installing':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Missing',
-        downloadProgress: 100,
-        installProgress: 74,
-        verificationStatus: 'Pending Verification',
-        detectedVersion: isFa ? 'در حال نصب پکیج' : 'Installing package',
-        errorDetails: undefined,
-      };
-    case 'installed':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Installed',
-        downloadProgress: 100,
-        installProgress: 100,
-        verificationStatus: 'Verified (SHA-256 & Import OK)',
-        detectedVersion: isFa ? 'تأیید و فعال' : 'Verified active',
-        errorDetails: undefined,
-      };
-    case 'failed':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Missing',
-        downloadProgress: 100,
-        installProgress: 42,
-        verificationStatus: 'Verification Failed',
-        detectedVersion: isFa ? 'نصب متوقف شد' : 'Install aborted',
-        errorDetails: isFa
-          ? 'پیش‌نمایش خطای فاز ۱: بررسی صحت فایل یا استخراج پکیج ناموفق بود. برای آزمایش ارسال دستور، روی «تلاش مجدد» کلیک کنید.'
-          : 'Simulated Phase 1 UI preview error: integrity verification or pip wheel extraction failed. Click Retry Install to test dispatch.',
-      };
-    case 'update_available':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Update Available',
-        downloadProgress: 0,
-        installProgress: 0,
-        verificationStatus: 'Verified (SHA-256 & Import OK)',
-        detectedVersion: isFa ? 'نصب‌شده (بروزرسانی موجود)' : 'Installed (Update available)',
-        errorDetails: undefined,
-      };
-    case 'compatibility_error':
-      return {
-        ...dep,
-        lifecycleState: state,
-        statusIndicator: 'Incompatible',
-        downloadProgress: 0,
-        installProgress: 0,
-        verificationStatus: 'Incompatible Build',
-        detectedVersion: isFa ? 'عدم تطابق نسخه اجرا' : 'Runtime mismatch',
-        errorDetails: isFa
-          ? 'پیش‌نمایش خطای فاز ۱: نسخه درایور گرافیکی یا ABI با بازه نسخه مورد نیاز این پکیج سازگار نیست.'
-          : 'Simulated Phase 1 UI preview error: binary ABI or GPU driver version does not satisfy required version range.',
-      };
   }
 }

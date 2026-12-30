@@ -739,13 +739,14 @@ class SyncRegressionTests(unittest.TestCase):
             server.DOWNLOADS.pop("faiss-index")
         self.assertTrue(status["active"])
 
-    def test_plain_torch_is_not_reported_as_rocm_or_mps(self):
-        with mock.patch.object(server.importlib.util, "find_spec", return_value=object()), \
-                mock.patch.object(server.importlib.metadata, "version", return_value="2.4.1+cpu"), \
-                mock.patch.object(server.platform, "system", return_value="Windows"):
-            for dependency_id in ("rocm-pytorch-wheel", "apple-mps-runtime"):
-                with self.subTest(dependency_id), self.assertRaises(RuntimeError):
-                    server.verify_dependency(dependency_id, load=False)
+    def test_dependency_catalog_is_windows_only(self):
+        # Windows-only app: no ROCm/macOS dependency rows exist, and asking
+        # for one is an explicit unknown-dependency error, never a status.
+        self.assertNotIn("rocm-pytorch-wheel", server.DEPENDENCY_IDS)
+        self.assertNotIn("apple-mps-runtime", server.DEPENDENCY_IDS)
+        for dependency_id in ("rocm-pytorch-wheel", "apple-mps-runtime"):
+            with self.subTest(dependency_id), self.assertRaises(server.HTTPException):
+                server.verify_dependency(dependency_id, load=False)
 
     def test_missing_auto_matched_index_turns_retrieval_off(self):
         cli = types.ModuleType("infer.cli")

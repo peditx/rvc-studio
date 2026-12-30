@@ -244,7 +244,7 @@ export interface ModelOnnxExportParams {
 }
 
 export interface GlobalConfigParams {
-  device: 'auto' | 'cuda:0' | 'cuda:1' | 'mps' | 'dml' | 'xpu' | 'cpu';
+  device: 'auto' | 'cuda:0' | 'cuda:1' | 'dml' | 'xpu' | 'cpu';
   isHalf: boolean;
   xPad: number;
   xQuery: number;
@@ -261,10 +261,10 @@ export interface GlobalConfigParams {
 
 /* ---------- System & Dependency Center Types ---------- */
 
-export type OperatingSystem = 'windows' | 'linux' | 'macos' | 'unprobed';
+export type OperatingSystem = 'windows' | 'unprobed';
 export type CpuArch = 'x86_64' | 'arm64' | 'unprobed';
-export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'apple' | 'none' | 'unprobed';
-export type AcceleratorBackend = 'cuda' | 'rocm' | 'directml' | 'xpu' | 'mps' | 'cpu' | 'unprobed';
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unprobed';
+export type AcceleratorBackend = 'cuda' | 'directml' | 'xpu' | 'cpu' | 'unprobed';
 
 export interface SystemProfile {
   id: string;
@@ -327,7 +327,7 @@ export type DependencyLifecycleState =
 export type VerificationStatus =
   | 'Awaiting Backend'
   | 'Pending Verification'
-  | 'Verified (SHA-256 & Import OK)'
+  | 'Checked on Disk by Backend'
   | 'Verification Failed'
   | 'Incompatible Build';
 
@@ -372,8 +372,6 @@ export interface DependencyRuntimeView {
   detectedVersion: string;
   compatibilityNote: string;
   isRelevantToHardware: boolean;
-  downloadProgress: number;
-  installProgress: number;
   verificationStatus: VerificationStatus;
   errorDetails?: string;
 }

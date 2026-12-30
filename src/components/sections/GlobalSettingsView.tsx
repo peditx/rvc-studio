@@ -193,7 +193,6 @@ export function GlobalSettingsView({
               {value: 'auto', label: tr('Auto-Detect Best Accelerator', 'انتخاب خودکار بهترین شتاب‌دهنده')},
               {value: 'cuda:0', label: 'CUDA GPU 0 (cuda:0)'},
               {value: 'cuda:1', label: 'CUDA GPU 1 (cuda:1)'},
-              {value: 'mps', label: 'Apple Silicon Metal (mps)'},
               {value: 'dml', label: 'DirectML (dml)'},
               {value: 'xpu', label: 'Intel XPU (xpu)'},
               {value: 'cpu', label: tr('CPU Only (cpu)', 'فقط پردازنده مرکزی (cpu)')},
@@ -210,8 +209,8 @@ export function GlobalSettingsView({
               'محاسبات نیم‌دقت (is_half / FP16)'
             )}
             description={tr(
-              'Reduces VRAM usage and accelerates inference on RTX/ROCm GPUs. Disable (FP32) on GTX 16xx, DirectML, or CPU-only systems.',
-              'مصرف VRAM را کاهش داده و سرعت پردازش را در کارت‌های RTX و ROCm افزایش می‌دهد. در GTX 16xx، DirectML یا CPU غیرفعال (FP32) شود.'
+              'Reduces VRAM usage and accelerates inference on RTX GPUs. Disable (FP32) on GTX 16xx, DirectML, or CPU-only systems.',
+              'مصرف VRAM را کاهش داده و سرعت پردازش را در کارت‌های RTX افزایش می‌دهد. در GTX 16xx، DirectML یا CPU غیرفعال (FP32) شود.'
             )}
             checked={config.isHalf}
             onChange={(checked) => setConfig((c) => ({...c, isHalf: checked}))}

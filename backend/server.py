@@ -1629,7 +1629,7 @@ def _nvidia_smi_gpu():
 
 
 def system_profile():
-    system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(platform.system(), "unprobed")
+    system = "windows" if platform.system() == "Windows" else "unprobed"
     machine = platform.machine().lower()
     architecture = "arm64" if machine in {"arm64", "aarch64"} else "x86_64" if machine in {"x86_64", "amd64"} else "unprobed"
     cpu_model, cpu_capabilities = _cpu_info()
@@ -1654,17 +1654,15 @@ def system_profile():
         if torch.cuda.is_available():
             properties = torch.cuda.get_device_properties(0)
             profile.update({
-                "gpuVendor": "amd" if getattr(torch.version, "hip", None) else "nvidia",
+                "gpuVendor": "nvidia",
                 "gpuModel": torch.cuda.get_device_name(0), "vramTotal": f"{properties.total_memory / 1024**3:.1f} GiB",
-                "acceleratorBackend": "rocm" if getattr(torch.version, "hip", None) else "cuda",
-                "acceleratorVersion": getattr(torch.version, "hip", None) or getattr(torch.version, "cuda", None) or "Unknown",
+                "acceleratorBackend": "cuda",
+                "acceleratorVersion": getattr(torch.version, "cuda", None) or "Unknown",
                 "acceleratorCompatibility": "Available to the installed PyTorch runtime",
             })
             if profile["gpuVendor"] == "nvidia" and shutil.which("nvidia-smi"):
                 result = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True, timeout=5)
                 profile["gpuDriverVersion"] = result.stdout.strip() or "Unavailable"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            profile.update({"gpuVendor": "apple", "gpuModel": platform.processor() or "Apple Silicon", "vramTotal": "Unified memory", "gpuDriverVersion": "Metal", "acceleratorBackend": "mps", "acceleratorVersion": "PyTorch MPS", "acceleratorCompatibility": "MPS available"})
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             profile.update({"gpuVendor": "intel", "gpuModel": torch.xpu.get_device_name(0), "vramTotal": "Unavailable", "acceleratorBackend": "xpu", "acceleratorVersion": "PyTorch XPU", "acceleratorCompatibility": "XPU available"})
         elif system == "windows":
@@ -1706,18 +1704,18 @@ def probe_system(body: dict):
 DEPENDENCY_IDS = {
     "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "rmvpe-weights", "faiss-index",
     "pitch-extractors-pack", "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
-    "rocm-pytorch-wheel", "directml-runtime", "apple-mps-runtime", "ffmpeg-ffprobe",
+    "directml-runtime", "ffmpeg-ffprobe",
     "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack",
 }
 HF_ROOT = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main"
 SOURCE_PAGES = {
-    "hubert-base": f"{HF_ROOT}/hubert_base.pt", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
+    "hubert-base": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/hubert_base", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
     "pretrained-v2-f0": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained_v2",
-    "ffmpeg-ffprobe": "https://github.com/BtbN/FFmpeg-Builds/releases",
+    "ffmpeg-ffprobe": f"{HF_ROOT}/ffmpeg.exe",
     "uvr5-weights-pack": "https://huggingface.co/baicai1145/pymss",
 }
 DESTINATION_LABELS = {
-    "hubert-base": "assets/hubert/hubert_base.pt", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
+    "hubert-base": "assets/hubert_base", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
     "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
     "uvr5-weights-pack": "assets/pymss_weights",
 }
@@ -1747,11 +1745,8 @@ MODULE_DEPENDENCIES = {
     "directml-runtime": ["torch-directml==0.2.5.dev240914"],
 }
 # Dependencies this runtime cannot fulfil; explicit errors instead of silent
-# no-ops. The NVIDIA CUDA wheel is installable (see MODULE_DEPENDENCIES);
-# ROCm/MPS remain out of scope for the shipped Windows/Linux targets.
+# no-ops. This is a Windows-only app: CUDA and DirectML are the GPU paths.
 UNSUPPORTED_DEPENDENCIES = {
-    "rocm-pytorch-wheel": "ROCm-enabled PyTorch is not part of this runtime; install it manually from pytorch.org",
-    "apple-mps-runtime": "macOS is not a build target of this release",
     "python-runtime": "The Python runtime is downloaded and managed automatically by the app",
 }
 DOWNLOADS = {}
@@ -1942,15 +1937,7 @@ def _download_ffmpeg(event, force=False):
     if os.name == "nt":
         files = [(f"{HF_ROOT}/{name}.exe", DATA_DIR / "bin" / f"{name}.exe") for name in ("ffmpeg", "ffprobe")]
         return _download_files(files, event, force)
-    if platform.system() != "Linux":
-        raise HTTPException(501, "Automatic FFmpeg download currently supports Linux and Windows; install FFmpeg/FFprobe on macOS and restart")
-    archive = DATA_DIR / "downloads/ffmpeg-linux64.tar.xz"
-    url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
-    if force or not archive.is_file():
-        _stream_download(url, archive, event, 512 * 1024 * 1024)
-    outputs = extract_ffmpeg_archive(archive, DATA_DIR / "bin", event)
-    apply_config(CONFIG)
-    return outputs, []
+    raise HTTPException(501, "Automatic FFmpeg download is Windows-only in this app")
 
 
 MODULE_INSTALL_SCHEMA = {"localWheelPaths": list, "indexUrl": str}
@@ -1979,7 +1966,7 @@ def _module_install_options(options):
 
 def _install_python_packages(dependency_id, event, force=False, options=None):
     if dependency_id == "directml-runtime" and os.name != "nt":
-        raise HTTPException(501, "DirectML runtime is Windows-only; Linux uses the CPU execution path")
+        raise HTTPException(501, "DirectML runtime is Windows-only")
     opts = _module_install_options(options)
     command = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
                "--timeout", "120", "--retries", "5"]
@@ -2086,8 +2073,8 @@ def verify_dependency(dependency_id, load=True):
             "pytorch-core": ["torch", "torchaudio"], "fairseq-core": ["transformers"],
             "faiss-index": ["faiss"], "pitch-extractors-pack": ["parselmouth", "torchfcpe"],
             "training-toolkit": ["tensorboard", "scipy", "sklearn", "matplotlib"], "cuda-pytorch-wheel": ["torch"],
-            "rocm-pytorch-wheel": ["torch"], "directml-runtime": ["torch_directml"],
-            "apple-mps-runtime": ["torch"], "librosa-soundfile": ["librosa", "soundfile", "av", "ffmpeg", "yaml", "tqdm"],
+            "directml-runtime": ["torch_directml"],
+            "librosa-soundfile": ["librosa", "soundfile", "av", "ffmpeg", "yaml", "tqdm"],
             "sounddevice-portaudio": ["sounddevice"], "fcpe-realtime-weights": ["torchfcpe"],
         }[dependency_id]
         for name in modules:
@@ -2113,14 +2100,6 @@ def verify_dependency(dependency_id, load=True):
                     "CUDA build installed, but this server still holds the previous PyTorch in memory; "
                     "restart the app to activate GPU acceleration"
                 )
-        if not load and dependency_id == "rocm-pytorch-wheel" and "+rocm" not in importlib.metadata.version("torch"):
-            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
-        if not load and dependency_id == "apple-mps-runtime" and platform.system() != "Darwin":
-            raise RuntimeError("PyTorch MPS is not available")
-        if load and dependency_id == "rocm-pytorch-wheel" and not getattr(importlib.import_module("torch").version, "hip", None):
-            raise RuntimeError("This PyTorch build has no ROCm/HIP runtime")
-        if load and dependency_id == "apple-mps-runtime" and not importlib.import_module("torch").backends.mps.is_available():
-            raise RuntimeError("PyTorch MPS is not available")
     return {"dependencyId": dependency_id, "verified": True, "checks": checks, "restartRequired": False}
 
 
@@ -2204,8 +2183,9 @@ def dependency_status():
             statuses[dependency_id] = {"verified": False, "active": True, "detectedVersion": "In progress", "detail": ""}
             continue
         try:
-            # ROCm/MPS are properties of the loaded torch build, not of files on disk.
-            result = verify_dependency(dependency_id, load=os.name != "nt" and dependency_id in {"rocm-pytorch-wheel", "apple-mps-runtime"})
+            # Presence check only: files on disk or package metadata.
+            # No checksum and no import test is performed here.
+            result = verify_dependency(dependency_id, load=False)
             values = [str(value) for value in result["checks"].values() if isinstance(value, str)]
             statuses[dependency_id] = {
                 "verified": True,

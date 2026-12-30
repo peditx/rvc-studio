@@ -3,14 +3,14 @@
 
 @layer base {
   :root {
-    --font-display: 'Outfit', 'Vazirmatn', system-ui, -apple-system, sans-serif;
-    --font-sans: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, -apple-system, sans-serif;
-    --font-mono: 'JetBrains Mono', 'Vazirmatn', ui-monospace, SFMono-Regular, monospace;
+    --font-display: 'Segoe UI', Tahoma, system-ui, sans-serif;
+    --font-sans: 'Segoe UI', Tahoma, system-ui, sans-serif;
+    --font-mono: Consolas, 'Courier New', ui-monospace, monospace;
   }
 
   html[dir='rtl'] {
-    --font-display: 'Vazirmatn', 'Outfit', system-ui, -apple-system, sans-serif;
-    --font-sans: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-display: Tahoma, 'Segoe UI', system-ui, sans-serif;
+    --font-sans: Tahoma, 'Segoe UI', system-ui, sans-serif;
   }
 
   body {

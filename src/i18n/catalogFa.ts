@@ -66,15 +66,6 @@ export const UVR5_MODELS_FA: Record<string, string> = {
   onnx_dereverb_By_FoxJoy: 'onnx_dereverb_By_FoxJoy — حذف ریورب با شفافیت بالا (MDX-Net ONNX)',
 };
 
-export const SYSTEM_PROFILE_LABELS_FA: Record<string, string> = {
-  unprobed: 'پیش‌فرض (در انتظار بررسی سخت‌افزار فاز ۲)',
-  'win-nvidia': 'پیش‌نمایش: Windows 11 · NVIDIA RTX 4090 (CUDA 12.4)',
-  'linux-amd': 'پیش‌نمایش: Linux · AMD Radeon RX 7900 XTX (ROCm 6.1)',
-  'win-intel': 'پیش‌نمایش: Windows 11 · Intel Arc A770 (DirectML / XPU)',
-  'macos-arm64': 'پیش‌نمایش: macOS 15 · Apple M3 Max (MPS)',
-  'linux-cpu': 'پیش‌نمایش: Linux · ایستگاه کاری فقط CPU (بدون GPU مجزا)',
-};
-
 export interface DependencyFaText {
   name: string;
   shortDescription: string;
@@ -102,7 +93,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     downloadSourceLabel: 'مخزن PyPI (transformers)',
   },
   'hubert-base': {
-    name: 'وزن‌های پایه HuBERT (hubert_base.pt)',
+    name: 'وزن‌های پایه HuBERT (hubert_base)',
     shortDescription: 'مدل رمزگذار آکوستیک پایه ContentVec / HuBERT.',
     whyRequired: 'استخراج محتوای آوایی از صدای ورودی بدون وابستگی به هویت گوینده اصلی.',
     downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI',
@@ -120,9 +111,9 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     downloadSourceLabel: 'مخزن PyPI (faiss-cpu)',
   },
   'pitch-extractors-pack': {
-    name: 'بسته PyWorld، TorchCrepe و Parselmouth',
-    shortDescription: 'کتابخانه‌های کلاسیک و عصبی استخراج F0 شامل pm، harvest، dio و crepe.',
-    whyRequired: 'تأمین الگوریتم‌های جایگزین و تخصصی گام صدا در بخش‌های تبدیل و آموزش مدل.',
+    name: 'بسته Parselmouth، TorchFCPE و Hyper-Connections',
+    shortDescription: 'کتابخانه‌های استخراج گام نصب‌شده توسط برنامه (pm با Parselmouth و fcpe با TorchFCPE).',
+    whyRequired: 'تأمین الگوریتم‌های گام pm و fcpe در بخش‌های تبدیل و آموزش مدل.',
     downloadSourceLabel: 'مخزن PyPI',
   },
   'pretrained-v2-f0': {
@@ -132,7 +123,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     downloadSourceLabel: 'HuggingFace · pretrained_v2',
   },
   'training-toolkit': {
-    name: 'ابزارهای آموزش TensorBoard و SciPy',
+    name: 'ابزارهای آموزش TensorBoard، SciPy، scikit-learn و Matplotlib',
     shortDescription: 'ثبت نمودارهای خطای آموزش، ارزیابی مل‌اسپکتروگرام و ابزارهای بهینه‌ساز.',
     whyRequired: 'نمایش تلفات Generator/Discriminator/KL هنگام آموزش و پشتیبانی از برش دیتاست.',
     downloadSourceLabel: 'مخزن PyPI (tensorboard)',
@@ -143,29 +134,17 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     whyRequired: 'افزایش ۱۵ تا ۴۰ برابری سرعت تبدیل صدا و امکان آموزش مدل در تعداد ایپاک بالا.',
     downloadSourceLabel: 'شاخص PyTorch CUDA (cu124)',
   },
-  'rocm-pytorch-wheel': {
-    name: 'محیط اجرای AMD ROCm HIP (لینوکس)',
-    shortDescription: 'هسته‌های تانسوری ROCm 6.x برای کارت‌های گرافیک پشتیبانی‌شده AMD Radeon در لینوکس.',
-    whyRequired: 'فعال‌سازی شتاب‌دهی بومی PyTorch روی GPUهای AMD در سیستم‌عامل لینوکس.',
-    downloadSourceLabel: 'شاخص PyTorch ROCm (rocm6.1)',
-  },
   'directml-runtime': {
-    name: 'شتاب‌دهنده DirectML (torch-directml / ONNX)',
+    name: 'شتاب‌دهنده DirectML (torch-directml)',
     shortDescription: 'شتاب‌دهی گرافیکی DirectX 12 برای کارت‌های AMD Radeon و Intel Arc در ویندوز.',
     whyRequired: 'اجرای سخت‌افزاری تبدیل صدا در سیستم‌های ویندوزی فاقد کارت گرافیک NVIDIA CUDA.',
     downloadSourceLabel: 'PyPI · Microsoft DirectML',
-  },
-  'apple-mps-runtime': {
-    name: 'شتاب‌دهنده Apple Silicon Metal (MPS)',
-    shortDescription: 'بک‌اند Metal Performance Shaders با بازگشت خودکار روی CPU در مک‌های ARM64.',
-    whyRequired: 'استفاده از هسته‌های گرافیکی سری Apple M برای تبدیل صدا و تخمین گام RMVPE.',
-    downloadSourceLabel: 'داخلی در PyTorch نسخه macOS arm64',
   },
   'ffmpeg-ffprobe': {
     name: 'مجموعه ابزار FFmpeg و FFprobe',
     shortDescription: 'رمزگشا، نمونه‌بردار مجدد و مبدل تمام فرمت‌های صوتی (WAV، FLAC، MP3، M4A).',
     whyRequired: 'خواندن فایل‌های صوتی و تصویری ورودی و ذخیره خروجی نهایی در تمام فرمت‌ها.',
-    downloadSourceLabel: 'GitHub · BtbN/FFmpeg-Builds و مخزن سیستم',
+    downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI (ffmpeg.exe / ffprobe.exe)',
   },
   'librosa-soundfile': {
     name: 'کتابخانه‌های Librosa، SoundFile و PyAV',
@@ -175,8 +154,8 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   },
   'sounddevice-portaudio': {
     name: 'درایور صوتی SoundDevice و PortAudio',
-    shortDescription: 'رابط جریان صوتی کم‌تأخیر برای WASAPI، ASIO، CoreAudio و ALSA.',
-    whyRequired: 'دریافت بافر میکروفون و ارسال صدای تبدیل‌شده به خروجی یا کابل مجازی صدا. روی لینوکس بسته سیستمی libportaudio2 هم لازم است.',
+    shortDescription: 'رابط جریان صوتی کم‌تأخیر برای WASAPI و ASIO در ویندوز.',
+    whyRequired: 'دریافت بافر میکروفون و ارسال صدای تبدیل‌شده به خروجی یا کابل مجازی صدا.',
     downloadSourceLabel: 'مخزن PyPI (sounddevice)',
   },
   'fcpe-realtime-weights': {
@@ -188,7 +167,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'uvr5-weights-pack': {
     name: 'وزن‌های جداسازی PyMSS (بسته Roformer)',
     shortDescription: 'پنج چک‌پوینت Roformer برای جداسازی وکال/موسیقی، کارائوکه و حذف ریورب.',
-    whyRequired: 'تنها برای بخش جداسازی صوت (UVR5) لازم است — یا هر مدل تکی (حدود ۰٫۶ تا ۰٫۹ گیگابایت) را مستقیماً از همان بخش دانلود کنید.',
+    whyRequired: 'تنها برای بخش جداسازی صوت (UVR5) لازم است — یا هر مدل تکی را مستقیماً از همان بخش دانلود کنید.',
     downloadSourceLabel: 'HuggingFace · baicai1145/pymss',
   },
 };
@@ -200,15 +179,15 @@ export function localizeUnprobedText(enValue: string, locale: AppLocale): string
     'AVX2 / FMA check pending': 'در انتظار بررسی AVX2 / FMA',
     'Pending probe': 'در انتظار بررسی',
     'Awaiting GPU enumeration': 'در انتظار شناسایی کارت گرافیک',
-    'Connect Phase 2 probe to detect CUDA, ROCm, DirectML, XPU, or MPS.':
-      'برای تشخیص CUDA، ROCm، DirectML، XPU یا MPS بررسی فاز ۲ را متصل کنید.',
+    'Run the system probe to detect CUDA, DirectML, XPU, or CPU.':
+      'برای تشخیص CUDA، DirectML، XPU یا CPU اسکن سیستم را اجرا کنید.',
     'Pending binary check': 'در انتظار بررسی فایل اجرایی',
     'Pending directory scan': 'در انتظار اسکن پوشه',
-    'Awaiting Phase 2 probe': 'در انتظار اسکن فاز ۲',
+    'Awaiting backend status': 'در انتظار وضعیت بک‌اند',
     'Requires system probe to determine GPU/OS applicability.':
       'برای تشخیص سازگاری GPU و سیستم‌عامل، اسکن سیستم لازم است.',
-    'Pending Phase 2 local environment verification.':
-      'در انتظار تأیید محیط محلی در فاز ۲.',
+    'Waiting for the local backend to report this dependency.':
+      'در انتظار گزارش این وابستگی از بک‌اند محلی.',
     'Not applicable': 'غیرقابل استفاده در این سیستم',
     'Not installed': 'نصب نشده',
     'Not found': 'یافت نشد',

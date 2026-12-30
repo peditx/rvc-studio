@@ -144,7 +144,7 @@ export const LIFECYCLE_LOCALE: Record<DependencyLifecycleState, {en: string; fa:
 export const VERIFICATION_STATUS_LOCALE: Record<VerificationStatus, {en: string; fa: string}> = {
   'Awaiting Backend': {en: 'Awaiting Backend', fa: 'در انتظار اتصال بک‌اند'},
   'Pending Verification': {en: 'Pending Verification', fa: 'در حال راستی‌آزمایی'},
-  'Verified (SHA-256 & Import OK)': {en: 'Verified (SHA-256 & Import OK)', fa: 'تأیید شده (SHA-256 و ایمپورت سالم)'},
+  'Checked on Disk by Backend': {en: 'Checked on disk by backend (presence only, no checksum)', fa: 'بررسی‌شده روی دیسک توسط بک‌اند (فقط حضور فایل، بدون هش)'},
   'Verification Failed': {en: 'Verification Failed', fa: 'راستی‌آزمایی ناموفق'},
   'Incompatible Build': {en: 'Incompatible Build', fa: 'نسخه ناسازگار'},
 };

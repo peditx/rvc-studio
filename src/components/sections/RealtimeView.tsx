@@ -486,8 +486,8 @@ export function RealtimeView({
 
             <Phase1ReadinessNote
               message={tr(
-                'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first (Linux also needs the system libportaudio2 package). The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
-                'تبدیل زنده در یک ورکر جداگانه روی sounddevice/PortAudio اجرا می‌شود. اول وابستگی sounddevice-portaudio را نصب کنید (روی لینوکس بسته سیستمی libportaudio2 هم لازم است). رسید شروع، مسیر لاگ ورکر را دارد و زمان‌بندی زنده از heartbeat ورکر می‌آید.'
+                'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first. The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
+                ''
               )}
             />
           </div>

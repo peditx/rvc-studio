@@ -6,7 +6,7 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   DEPENDENCY_CATALOG,
-  SYSTEM_PREVIEW_PROFILES,
+  UNPROBED_PROFILE,
   evaluateDependencyForProfile,
 } from './data/dependencyCatalog';
 import {BridgeDispatchResult, rvcBackendBridge} from './bridges/rvcBackendBridge';
@@ -38,7 +38,6 @@ export default function App() {
     }
     return 'en';
   });
-  const [profileId, setProfileId] = useState<string>('unprobed');
   const [probedProfile, setProbedProfile] = useState<SystemProfile | null>(null);
   const [dependencyStatuses, setDependencyStatuses] = useState<DependencyStatusMap>({});
   const [latestReceipt, setLatestReceipt] = useState<BridgeDispatchResult | null>(null);
@@ -130,13 +129,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSection]);
 
-  const activeProfile = useMemo(
-    () =>
-      probedProfile ??
-      SYSTEM_PREVIEW_PROFILES.find((p) => p.id === profileId) ??
-      SYSTEM_PREVIEW_PROFILES[0],
-    [profileId, probedProfile]
-  );
+  const activeProfile = probedProfile ?? UNPROBED_PROFILE;
 
   const missingDependencyCount = useMemo(() => {
     return DEPENDENCY_CATALOG.filter((item) => !dependencyStatuses[item.id]?.verified).filter(
@@ -195,10 +188,6 @@ export default function App() {
           <SystemDependenciesView
             activeProfile={activeProfile}
             dependencyStatuses={dependencyStatuses}
-            onSelectProfile={(id) => {
-              setProbedProfile(null);
-              setProfileId(id);
-            }}
             onBridgeReceipt={handleBridgeReceipt}
           />
         )}
