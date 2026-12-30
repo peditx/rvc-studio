@@ -1876,9 +1876,14 @@ class SyncRegressionTests(unittest.TestCase):
             if dependency_id == "hubert-base":
                 raise RuntimeError("missing")
             return {"verified": True}
+        def fake_download(dependency_id):
+            installed.append(dependency_id)
+            # download_dependency returns a result dict; the worker reads
+            # restartRequired from it to label staged torch swaps.
+            return {"dependencyId": dependency_id, "restartRequired": False}
         with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
              mock.patch.object(server, "download_dependency",
-                               lambda dep: installed.append(dep)), \
+                               side_effect=fake_download), \
              mock.patch.object(server, "_file_looks_complete", return_value=True):
             server._install_all_worker(False, False)
         self.assertEqual(installed, ["hubert-base"])
@@ -1968,10 +1973,14 @@ class SyncRegressionTests(unittest.TestCase):
                 server.DATA_DIR = old_data
         self.assertTrue(result["restartRequired"])
         self.assertTrue(again["restartRequired"])
-        self.assertEqual(len(captured), 1)
-        self.assertIn("--target", captured[0])
-        self.assertIn("--ignore-installed", captured[0])
-        self.assertIn("torch==2.4.1+cu124", captured[0])
+        # _ensure_pip probes pip --version (via subprocess.run, so also
+        # through Popen) on each call; only the staged install counts as
+        # a download, and the second click must not repeat it.
+        installs = [command for command in captured if "install" in command]
+        self.assertEqual(len(installs), 1)
+        self.assertIn("--target", installs[0])
+        self.assertIn("--ignore-installed", installs[0])
+        self.assertIn("torch==2.4.1+cu124", installs[0])
 
     def test_pip_error_summary_hides_rollback_noise(self):
         with tempfile.TemporaryDirectory() as tmp:
