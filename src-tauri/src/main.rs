@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, RunEvent, State};
 
@@ -159,9 +159,31 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
             .unwrap_or(resource_dir.join("backend"));
         // First launch downloads CPython, then installs the adapter packages
         // (fastapi/uvicorn) that server.py needs. Both steps skip when ready.
-        let python = ensure_python_runtime(app)
-            .and_then(|python| bootstrap_python_packages(&python, &backend_dir, &log_dir.join("backend.log")).map(|()| python))?;
-        (backend_dir, vec![(python, vec![OsString::from("-I")])])
+        let log_path = log_dir.join("backend.log");
+        let bootstrap = |force_reinstall: bool| {
+            ensure_python_runtime(app, &log_path, force_reinstall).and_then(|python| {
+                bootstrap_python_packages(&python, &backend_dir, &log_path).map(|()| python)
+            })
+        };
+        // A runtime that passes the file check can still be broken inside
+        // (missing encodings, half-extracted Lib): if pip bootstrap dies
+        // that way, quarantine the runtime, reinstall it and retry once
+        // instead of failing every launch with the same fatal error.
+        let python = match bootstrap(false) {
+            Ok(python) => python,
+            Err(error)
+                if error.contains("encodings") || error.contains("init_fs_encoding") =>
+            {
+                append_log(
+                    &log_path,
+                    &format!("[runtime] bootstrap hit a broken runtime ({error}); reinstalling once"),
+                );
+                bootstrap(true)?
+            }
+            Err(error) => return Err(error),
+        };
+        let home = python_home_for(&python);
+        (backend_dir, vec![(python, vec![OsString::from("-I")], Some(home))])
     };
 
     let server = backend_dir.join("server.py");
@@ -173,13 +195,21 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
     }
 
     let mut errors = Vec::new();
-    for (program, args) in python_candidates {
+    for (program, args, python_home) in python_candidates {
         let mut command = Command::new(&program);
-        let log = fs::File::create(log_dir.join("backend.log"))
+        // Append, never truncate: the bootstrap/runtime-repair lines above
+        // are the evidence for exactly the failures users report.
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("backend.log"))
             .map_err(|error| format!("Could not create backend.log: {error}"))?;
         let log_clone = log
             .try_clone()
             .map_err(|error| format!("Could not open backend.log: {error}"))?;
+        if let Some(home) = &python_home {
+            apply_isolated_python_env(&mut command, home);
+        }
         command
             .args(args)
             .arg(&server)
@@ -208,7 +238,7 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
     ))
 }
 
-fn development_python_candidates(project_dir: &Path) -> Vec<(PathBuf, Vec<OsString>)> {
+fn development_python_candidates(project_dir: &Path) -> Vec<(PathBuf, Vec<OsString>, Option<PathBuf>)> {
     let mut candidates = Vec::new();
 
     for relative in [
@@ -219,18 +249,18 @@ fn development_python_candidates(project_dir: &Path) -> Vec<(PathBuf, Vec<OsStri
     ] {
         let python = project_dir.join(relative);
         if python.is_file() {
-            candidates.push((python, Vec::new()));
+            candidates.push((python, Vec::new(), None));
         }
     }
 
     if let Some(python) = env::var_os("RVC_PYTHON").filter(|value| !value.is_empty()) {
-        candidates.push((PathBuf::from(python), Vec::new()));
+        candidates.push((PathBuf::from(python), Vec::new(), None));
     }
 
-    candidates.push((PathBuf::from("python3.12"), Vec::new()));
-    candidates.push((PathBuf::from("python3"), Vec::new()));
-    candidates.push((PathBuf::from("python"), Vec::new()));
-    candidates.push((PathBuf::from("py"), vec![OsString::from("-3.12")]));
+    candidates.push((PathBuf::from("python3.12"), Vec::new(), None));
+    candidates.push((PathBuf::from("python3"), Vec::new(), None));
+    candidates.push((PathBuf::from("python"), Vec::new(), None));
+    candidates.push((PathBuf::from("py"), vec![OsString::from("-3.12")], None));
     candidates
 }
 
@@ -330,18 +360,170 @@ fn open_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
-    let data_dir = resolve_data_dir(app)?;
-    let runtime_dir = data_dir.join("python-runtime");
-    let python_exe = if cfg!(windows) {
+fn runtime_python_exe(runtime_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
         runtime_dir.join("python").join("python.exe")
     } else {
         runtime_dir.join("python").join("bin").join("python3")
-    };
-
-    if python_exe.is_file() {
-        return Ok(python_exe);
     }
+}
+
+/// Critical files a healthy extracted runtime must contain. Checking only
+/// python.exe let a half-extracted runtime (no Lib/encodings) pass forever:
+/// every launch then died in init_fs_encoding before pip could start.
+fn runtime_missing_parts(runtime_dir: &Path) -> Vec<PathBuf> {
+    let home = runtime_dir.join("python");
+    let lib = if cfg!(windows) {
+        home.join("Lib")
+    } else {
+        home.join("lib").join("python3.12")
+    };
+    [
+        runtime_python_exe(runtime_dir),
+        lib.join("encodings").join("__init__.py"),
+        lib.join("os.py"),
+        lib.join("site.py"),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_file())
+    .collect()
+}
+
+fn python_home_for(python_exe: &Path) -> PathBuf {
+    let parent = python_exe.parent().unwrap_or(python_exe);
+    if cfg!(windows) {
+        parent.to_path_buf()
+    } else {
+        parent.parent().unwrap_or(parent).to_path_buf()
+    }
+}
+
+/// Pin the interpreter to the app runtime: a PYTHONHOME/PYTHONPATH inherited
+/// from the user's environment must never redirect the bundled Python to an
+/// unrelated install folder (the reported sys.path pointed at the app
+/// install directory, where no Lib exists).
+fn apply_isolated_python_env(command: &mut Command, home: &Path) {
+    for key in [
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "PYTHONEXECUTABLE",
+        "VIRTUAL_ENV",
+        "__PYVENV_LAUNCHER__",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("PYTHONHOME", home);
+    command.env("PYTHONNOUSERSITE", "1");
+}
+
+fn append_log(log_path: &Path, line: &str) {
+    if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = writeln!(log, "{line}");
+    }
+}
+
+/// Move a broken runtime aside (never silently delete user data) so a fresh
+/// one can be extracted in its place. Falls back to removal only when the
+/// rename itself fails.
+fn quarantine_runtime(runtime_dir: &Path, log_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !runtime_dir.exists() {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut aside = runtime_dir.with_file_name(format!("python-runtime.broken-{stamp}"));
+    let mut suffix = 1;
+    while aside.exists() {
+        suffix += 1;
+        aside = runtime_dir.with_file_name(format!("python-runtime.broken-{stamp}-{suffix}"));
+    }
+    match fs::rename(runtime_dir, &aside) {
+        Ok(()) => {
+            append_log(
+                log_path,
+                &format!(
+                    "[runtime] moved broken runtime {} aside to {}",
+                    runtime_dir.display(),
+                    aside.display()
+                ),
+            );
+            Ok(Some(aside))
+        }
+        Err(rename_error) => {
+            append_log(
+                log_path,
+                &format!(
+                    "[runtime] could not move {} aside ({rename_error}); removing it",
+                    runtime_dir.display()
+                ),
+            );
+            fs::remove_dir_all(runtime_dir).map_err(|error| {
+                format!(
+                    "Could not remove broken Python runtime {}: {error}",
+                    runtime_dir.display()
+                )
+            })?;
+            Ok(None)
+        }
+    }
+}
+
+fn ensure_python_runtime(
+    app: &AppHandle,
+    log_path: &Path,
+    force_reinstall: bool,
+) -> Result<PathBuf, String> {
+    let data_dir = resolve_data_dir(app)?;
+    let runtime_dir = data_dir.join("python-runtime");
+    let python_exe = runtime_python_exe(&runtime_dir);
+
+    if !force_reinstall && python_exe.is_file() {
+        let missing = runtime_missing_parts(&runtime_dir);
+        if missing.is_empty() {
+            let home = python_home_for(&python_exe);
+            // Files can exist while the interpreter still cannot start
+            // (corrupt DLLs, truncated Lib): prove encodings imports and
+            // the prefix is this runtime before trusting it.
+            match run_logged(
+                &python_exe,
+                &["-I", "-c", "import encodings, sys; print(sys.prefix)"],
+                log_path,
+                &home,
+            ) {
+                Ok((true, _)) => return Ok(python_exe),
+                Ok((false, text)) => append_log(
+                    log_path,
+                    &format!(
+                        "[runtime] {} failed the encodings smoke test: {}",
+                        python_exe.display(),
+                        tail(&text, 6)
+                    ),
+                ),
+                Err(error) => append_log(
+                    log_path,
+                    &format!("[runtime] smoke test could not run: {error}"),
+                ),
+            }
+        } else {
+            append_log(
+                log_path,
+                &format!(
+                    "[runtime] incomplete runtime at {}; missing: {}",
+                    runtime_dir.display(),
+                    missing
+                        .iter()
+                        .map(|part| part.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+    }
+    let quarantined = quarantine_runtime(&runtime_dir, log_path)?;
 
     fs::create_dir_all(&runtime_dir)
         .map_err(|error| format!("Could not create runtime directory: {error}"))?;
@@ -411,13 +593,25 @@ fn ensure_python_runtime(app: &AppHandle) -> Result<PathBuf, String> {
         ));
     }
 
-    if !python_exe.is_file() {
+    let missing = runtime_missing_parts(&runtime_dir);
+    if !missing.is_empty() {
         return Err(format!(
-            "Python executable not found after extraction: {}",
-            python_exe.display()
+            "Python runtime is still incomplete after extraction; missing: {}.{}",
+            missing
+                .iter()
+                .map(|part| part.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            quarantined
+                .as_ref()
+                .map(|aside| format!(" The previous broken runtime was kept at {}.", aside.display()))
+                .unwrap_or_default()
         ));
     }
-
+    append_log(
+        log_path,
+        &format!("[runtime] healthy runtime ready at {}", python_exe.display()),
+    );
     Ok(python_exe)
 }
 
@@ -430,8 +624,10 @@ fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-fn run_quiet(python: &Path, args: &[&str]) -> Result<bool, String> {
-    let status = quiet_command(python)
+fn run_quiet(python: &Path, args: &[&str], home: &Path) -> Result<bool, String> {
+    let mut command = quiet_command(python);
+    apply_isolated_python_env(&mut command, home);
+    let status = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -444,8 +640,15 @@ fn run_quiet(python: &Path, args: &[&str]) -> Result<bool, String> {
 /// Runs a bootstrap step keeping its real output: appended to backend.log and
 /// returned so a failure message can show the actual cause instead of a
 /// generic line. (Discarding stderr hid why ensurepip failed on Windows.)
-fn run_logged(python: &Path, args: &[&str], log_path: &Path) -> Result<(bool, String), String> {
-    let output = quiet_command(python)
+fn run_logged(
+    python: &Path,
+    args: &[&str],
+    log_path: &Path,
+    home: &Path,
+) -> Result<(bool, String), String> {
+    let mut command = quiet_command(python);
+    apply_isolated_python_env(&mut command, home);
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -471,7 +674,7 @@ fn tail(text: &str, lines: usize) -> String {
 /// standalone runtime: the official get-pip.py from bootstrap.pypa.io.
 /// The adapter install needs the network anyway, so this adds no new
 /// requirement; it only runs after both ensurepip attempts failed.
-fn bootstrap_pip_via_get_pip(python: &Path, log_path: &Path) -> Result<bool, String> {
+fn bootstrap_pip_via_get_pip(python: &Path, log_path: &Path, home: &Path) -> Result<bool, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
@@ -494,20 +697,22 @@ fn bootstrap_pip_via_get_pip(python: &Path, log_path: &Path) -> Result<bool, Str
         python,
         &["-I", &script_arg, "--no-warn-script-location", "--break-system-packages"],
         log_path,
+        home,
     )?;
     let _ = fs::remove_file(&script_path);
     Ok(ok)
 }
 
 fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path) -> Result<(), String> {
+    let home = python_home_for(python);
     // Skip when the adapter packages are already installed: pip is only
     // touched when the backend genuinely cannot start without installing.
-    if run_quiet(python, &["-I", "-c", "import fastapi, uvicorn"])? {
+    if run_quiet(python, &["-I", "-c", "import fastapi, uvicorn"], &home)? {
         return Ok(());
     }
     // -I keeps every step inside the runtime: a user-home pip must never
     // leak in or out of the bootstrap.
-    if !run_quiet(python, &["-I", "-m", "pip", "--version"])? {
+    if !run_quiet(python, &["-I", "-m", "pip", "--version"], &home)? {
         // Fresh standalone runtimes may ship without a working pip, and
         // ensurepip itself can be missing or broken; try both forms, then
         // the official get-pip.py, keeping every attempt's real output.
@@ -517,16 +722,16 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path)
             vec!["-I", "-m", "ensurepip", "--upgrade", "--default-pip"],
             vec!["-I", "-m", "ensurepip", "--default-pip"],
         ] {
-            let (ok, text) = run_logged(python, &args, log_path)?;
+            let (ok, text) = run_logged(python, &args, log_path, &home)?;
             attempts.push_str(&text);
-            if ok && run_quiet(python, &["-I", "-m", "pip", "--version"])? {
+            if ok && run_quiet(python, &["-I", "-m", "pip", "--version"], &home)? {
                 restored = true;
                 break;
             }
         }
         if !restored {
-            match bootstrap_pip_via_get_pip(python, log_path) {
-                Ok(true) if run_quiet(python, &["-I", "-m", "pip", "--version"])? => {
+            match bootstrap_pip_via_get_pip(python, log_path, &home) {
+                Ok(true) if run_quiet(python, &["-I", "-m", "pip", "--version"], &home)? => {
                     restored = true;
                 }
                 Ok(_) => {}
@@ -535,7 +740,7 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path)
         }
         if !restored {
             return Err(format!(
-                "Failed to initialize pip in the Python runtime. Details are in {}.\n{}",
+                "Failed to initialize pip in the Python runtime. The app stays open; restart it to retry the runtime check and automatic repair. Details are in {}.\n{}",
                 log_path.display(),
                 tail(&attempts, 12)
             ));
@@ -570,6 +775,7 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path)
             &requirements_arg,
         ],
         log_path,
+        &home,
     )?;
     if !ok {
         return Err(format!(
@@ -674,4 +880,46 @@ fn main() {
             };
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_runtime(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "peditx-rvc-runtime-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn incomplete_runtime_reports_missing_encodings() {
+        let runtime = temp_runtime("incomplete");
+        let exe = runtime_python_exe(&runtime);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"stub").unwrap();
+        let missing = runtime_missing_parts(&runtime);
+        assert!(
+            missing
+                .iter()
+                .any(|part| part.ends_with("encodings/__init__.py")),
+            "missing parts should name encodings: {missing:?}"
+        );
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn complete_runtime_has_no_missing_parts() {
+        let runtime = temp_runtime("complete");
+        for part in runtime_missing_parts(&runtime) {
+            fs::create_dir_all(part.parent().unwrap()).unwrap();
+            fs::write(&part, b"stub").unwrap();
+        }
+        assert!(runtime_missing_parts(&runtime).is_empty());
+        let _ = fs::remove_dir_all(&runtime);
+    }
 }

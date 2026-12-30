@@ -849,6 +849,18 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server.verify_dependency("cuda-pytorch-wheel")
 
+    def test_sanitize_python_env_pins_runtime_and_drops_inherited_paths(self):
+        env = {"PYTHONHOME": r"e:\ai\PeDitX RVC Studio",
+               "PYTHONPATH": r"e:\ai\PeDitX RVC Studio\Lib",
+               "VIRTUAL_ENV": r"C:\somewhere\venv", "KEEP": "1"}
+        result = server.sanitize_python_env(env)
+        self.assertEqual(result["PYTHONHOME"], server.sys.prefix)
+        self.assertNotIn("PYTHONPATH", result)
+        self.assertNotIn("VIRTUAL_ENV", result)
+        self.assertEqual(result["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(result["KEEP"], "1")
+
+
 class SyncRegressionTests(unittest.TestCase):
     def voice(self, **changes):
         value = {

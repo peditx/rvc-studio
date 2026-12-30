@@ -35,6 +35,25 @@ from fastapi.responses import FileResponse, JSONResponse
 BASE_DIR = Path(__file__).resolve().parent
 UPSTREAM_DIR = BASE_DIR / "rvc"
 PRODUCTION = bool(os.getenv("RVC_DATA_DIR"))
+def sanitize_python_env(environ=None):
+    """Pin child Python processes to this runtime.
+
+    A PYTHONHOME/PYTHONPATH inherited from the user's environment can
+    redirect the bundled interpreter (and every training/conversion child
+    it spawns) to an unrelated install folder without a Lib, which dies
+    in init_fs_encoding with "No module named 'encodings'".
+    """
+    env = os.environ if environ is None else environ
+    env["PYTHONHOME"] = sys.prefix
+    for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
+                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        env.pop(key, None)
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+sanitize_python_env()
+
 DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser().resolve()
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
@@ -3908,17 +3927,17 @@ def _ensure_pip():
     The app owns this Python runtime, so PEP 668's externally-managed marker
     (present in some standalone builds) must not block installs into it.
     """
-    probe = subprocess.run([sys.executable, "-m", "pip", "--version"],
+    probe = subprocess.run([sys.executable, "-I", "-m", "pip", "--version"],
                            capture_output=True, text=True)
     if probe.returncode == 0:
         return
     attempts = []
-    for args in (["-m", "ensurepip", "--upgrade", "--default-pip"],
-                 ["-m", "ensurepip", "--default-pip"]):
+    for args in (["-I", "-m", "ensurepip", "--upgrade", "--default-pip"],
+                 ["-I", "-m", "ensurepip", "--default-pip"]):
         result = subprocess.run([sys.executable, *args], capture_output=True, text=True)
         attempts.append(result)
         if result.returncode == 0:
-            recheck = subprocess.run([sys.executable, "-m", "pip", "--version"],
+            recheck = subprocess.run([sys.executable, "-I", "-m", "pip", "--version"],
                                      capture_output=True, text=True)
             if recheck.returncode == 0:
                 return
