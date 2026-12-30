@@ -1922,8 +1922,12 @@ class SyncRegressionTests(unittest.TestCase):
             destinations = [dest for _url, dest in server._dependency_files("hubert-base")]
             with self.assertRaises(RuntimeError) as caught:
                 server.verify_dependency("hubert-base", load=False)
+            # The error lists paths via repr, so Windows backslashes arrive
+            # escaped (\\); unescape before comparing so the destination
+            # itself is still required to appear in the message.
+            message = str(caught.exception).replace("\\\\", "\\")
             for dest in destinations:
-                self.assertIn(str(dest), str(caught.exception))
+                self.assertIn(str(dest), message)
             # a failed download records its real cause for the status page
             def boom(url, destination, event, **kwargs):
                 raise RuntimeError(

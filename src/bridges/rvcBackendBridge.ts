@@ -3,6 +3,7 @@ import {getGlobalLocaleSnapshot} from '../i18n/translations';
 import {
   BatchConversionParams,
   DatasetPrepParams,
+  DependencyProgressPayload,
   DependencyStatusMap,
   FeatureExtractionParams,
   FinalMixParams,
@@ -161,7 +162,7 @@ export const rvcBackendBridge = {
   cancelInstallAll: () =>
     dispatch('dependencies.install_all.cancel', '/api/dependencies/install-all/cancel', {}),
   dependencyProgress: () =>
-    dispatch('dependencies.progress', '/api/dependencies/progress', undefined, 'GET'),
+    dispatch<DependencyProgressPayload>('dependencies.progress', '/api/dependencies/progress', undefined, 'GET'),
 
   refreshModelInventory: () => dispatch('models.scan', '/api/models/inventory', undefined, 'GET'),
   downloadVoiceModel: (source: string, name: string, files: string[] = []) =>

@@ -444,8 +444,7 @@ export function SystemDependenciesView({
         </div>
       </section>
 
-      {!activeProfile.isProbed && (
-        <>
+      <>
           <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <button
@@ -484,14 +483,15 @@ export function SystemDependenciesView({
           {installProgress && <p dir="ltr" className="text-[11px] font-mono text-zinc-600 dark:text-zinc-300">{installProgress}</p>}
         </div>
 
+        {!activeProfile.isProbed && (
         <Phase1ReadinessNote
             message={tr(
               'Run System Probe to inspect this machine. Dependency buttons call the local backend; unsupported runtime changes return an explicit error.',
               'برای بررسی همین دستگاه، اسکن سیستم را اجرا کنید. دکمه‌های وابستگی Backend محلی را فراخوانی می‌کنند و تغییرات پشتیبانی‌نشده خطای صریح می‌دهند.'
             )}
           />
-        </>
-      )}
+        )}
+      </>
 
       <section aria-label={tr('Dependency Items', 'فهرست وابستگی‌ها')} className="space-y-3">
         {filteredDependencies.length === 0 ? (

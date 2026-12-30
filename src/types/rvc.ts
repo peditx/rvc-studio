@@ -455,6 +455,32 @@ export interface TaskInfo {
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;
 
+// Live shape of GET /api/dependencies/progress: real backend state for the
+// install-all plan and the single active download/install operation.
+export interface DependencyOperationProgress {
+  file?: string;
+  percent?: number | null;
+  detail?: string;
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+}
+
+export interface InstallAllProgress {
+  state: 'idle' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
+  current: string;
+  completed: Array<{dependencyId: string; detail: string}>;
+  failed: Array<{dependencyId: string; error: string}>;
+  optionalFailed: Array<{dependencyId: string; error: string}>;
+  total: number;
+  detail: string;
+}
+
+export interface DependencyProgressPayload {
+  active: string[];
+  operations: Record<string, DependencyOperationProgress>;
+  installAll: InstallAllProgress;
+}
+
 export interface DependencyRuntimeView {
   item: DependencyCatalogItem;
   statusIndicator: DependencyStatusIndicator;
