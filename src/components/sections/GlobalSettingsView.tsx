@@ -81,8 +81,8 @@ export function GlobalSettingsView({
         storageReceipt(
           true,
           locale === 'fa'
-            ? `محل ذخیره‌سازی داده‌ها به ${saved} منتقل شد؛ بک‌اند دوباره راه‌اندازی شد.`
-            : `Data storage moved to ${saved}; backend restarted.`,
+            ? `محل ذخیره‌سازی داده‌ها از این پس ${saved} است و بک‌اند دوباره راه‌اندازی شد؛ فایل‌های قبلی در پوشه‌ی قبلی مانده‌اند و خودکار منتقل نشده‌اند.`
+            : `Data storage now points at ${saved} and the backend restarted; existing files stayed in the old folder and were not moved automatically.`,
         ),
       );
     } catch (error) {
