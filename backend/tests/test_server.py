@@ -402,9 +402,13 @@ class AdapterTests(unittest.TestCase):
         # not an unsupported id anymore.
         self.assertIn("cuda-pytorch-wheel", server.MODULE_DEPENDENCIES)
         self.assertNotIn("cuda-pytorch-wheel", server.UNSUPPORTED_DEPENDENCIES)
+        # The explicit numpy spec is part of the CUDA install on purpose:
+        # without it pip can pull numpy 2.x alongside torch 2.4.1 and break
+        # the runtime, so the pin must stay visible in the package list.
         self.assertEqual(
             server.MODULE_DEPENDENCIES["cuda-pytorch-wheel"],
-            ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"])
+            ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124",
+             "numpy>=1.26.4,<2"])
         self.assertEqual(server.MODULE_INDEX_URLS["cuda-pytorch-wheel"], server.CUDA_TORCH_INDEX)
         # Module installs refuse to mutate the development interpreter (501),
         # regardless of the ambient environment.
