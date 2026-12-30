@@ -12,7 +12,11 @@ import {
   DatasetPrepParams,
   FeatureExtractionParams,
   IndexBuildParams,
+  CheckpointEntry,
   IndexFileEntry,
+  ModelInventory,
+  ModelInventoryEntry,
+  PretrainedVariant,
   RvcSampleRate,
   RvcVersion,
   TrainingPitchMethod,
@@ -43,11 +47,15 @@ import {
 
 interface TrainingPipelineViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
+  initialExpName?: string;
+  initialDatasetDir?: string;
+  handoffNonce?: number;
+  onUseClone?: (modelPath: string, indexPath: string) => void;
 }
 
 type TrainingStageTab = 'dataset' | 'features' | 'train' | 'index';
 
-export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProps) {
+export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
   const {locale, tr} = useI18n();
   const [stage, setStage] = useState<TrainingStageTab>('dataset');
 
@@ -92,6 +100,14 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   const [indexAlgorithm, setIndexAlgorithm] = useState<'IndexIVFFlat' | 'IndexFlatL2'>(
     'IndexIVFFlat'
   );
+  const [baseMode, setBaseMode] = useState<'downloaded' | 'pretrained' | 'scratch'>('pretrained');
+  const [baseModelPath, setBaseModelPath] = useState('');
+  const [models, setModels] = useState<ModelInventoryEntry[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
+  const [pretrainedVariants, setPretrainedVariants] = useState<PretrainedVariant[]>([]);
+  const [resumeMode, setResumeMode] = useState<'' | 'resume' | 'fresh'>('');
+  const [resumePrompt, setResumePrompt] = useState(false);
+  const [buildIndexAfterTraining, setBuildIndexAfterTraining] = useState(true);
   const [customFeatureDir, setCustomFeatureDir] = useState('');
   const [indices, setIndices] = useState<IndexFileEntry[]>([]);
 
@@ -101,12 +117,85 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
     if (task?.state === 'succeeded') void handleScanIndices(false);
   }, [task?.state]);
 
+  // Changing version/rate/F0 must never silently erase a downloaded base
+  // model the user selected; only the official pretrained pair follows it.
   useEffect(() => {
     const f0Key = ifF0 ? 'f0' : 'noF0';
     const pair = PRETRAINED_WEIGHT_OPTIONS[version][sampleRate][f0Key];
-    setPretrainedGPath(pair.G);
-    setPretrainedDPath(pair.D);
-  }, [version, sampleRate, ifF0]);
+    if (baseMode === 'pretrained') setPretrainedGPath(pair.G);
+    if (baseMode !== 'scratch') setPretrainedDPath(pair.D);
+  }, [version, sampleRate, ifF0, baseMode]);
+
+  useEffect(() => {
+    if (!handoffNonce) return;
+    if (initialExpName) setExpName(initialExpName);
+    if (initialDatasetDir) setDataset((d) => ({...d, trainsetDir: initialDatasetDir}));
+    setStage('dataset');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handoffNonce]);
+
+  const handleScanInventory = async (notify = false) => {
+    const res = await rvcBackendBridge.refreshModelInventory();
+    const payload = res.payloadPreview as ModelInventory | undefined;
+    if (res.accepted && payload) {
+      setModels(payload.models ?? []);
+      setIndices(payload.indices ?? []);
+      setCheckpoints(payload.checkpoints ?? []);
+      setPretrainedVariants(payload.pretrained?.variants ?? []);
+    }
+    if (notify) onBridgeReceipt(res);
+    return payload;
+  };
+
+  useEffect(() => {
+    void handleScanInventory(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectedBaseModel = models.find((model) => model.filePath === baseModelPath);
+  const baseMismatch = Boolean(
+    baseMode === 'downloaded' && selectedBaseModel?.metadataKnown &&
+    (selectedBaseModel.version !== version ||
+      selectedBaseModel.sampleRate !== sampleRate ||
+      selectedBaseModel.ifF0 !== ifF0)
+  );
+  const officialD = pretrainedVariants.find(
+    (variant) => variant.kind === 'D' && variant.version === version &&
+      variant.sampleRate === sampleRate && variant.ifF0 === ifF0
+  );
+  const existingCheckpoints = checkpoints.filter((checkpoint) => checkpoint.expName === expName);
+
+  const selectBaseModel = (path: string) => {
+    setBaseModelPath(path);
+    const model = models.find((item) => item.filePath === path);
+    if (model?.metadataKnown) {
+      if (model.version !== 'unknown') setVersion(model.version);
+      if (model.sampleRate !== 'unknown') setSampleRate(model.sampleRate);
+      if (model.ifF0 !== null) setIfF0(model.ifF0);
+    }
+  };
+
+  const handleUseClone = async () => {
+    const payload = await handleScanInventory(false);
+    const cloneModels = (payload?.models ?? []).filter((model) =>
+      model.name.startsWith(`${expName}_e`)
+    );
+    const clone = cloneModels[cloneModels.length - 1];
+    if (!clone) {
+      onBridgeReceipt({
+        accepted: false, implementedInPhase: 1, actionId: 'clone.ready',
+        endpointContract: 'GET /api/models/inventory',
+        summary: tr(
+          'No finished clone model for this experiment yet; finish training first.',
+          'هنوز مدل کلون آماده‌ای برای این آزمایش نیست؛ اول آموزش را تمام کنید.'
+        ),
+        timestampIso: new Date().toISOString(),
+      });
+      return;
+    }
+    const index = (payload?.indices ?? []).find((item) => item.expName === expName);
+    onUseClone?.(clone.filePath, clone.associatedIndexPath || index?.filePath || '');
+  };
 
   const featureDir = customFeatureDir || `logs/${expName || 'unnamed'}/${
     version === 'v2' ? '3_feature768' : '3_feature256'
@@ -133,7 +222,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
     onBridgeReceipt(res);
   };
 
-  const handleStartTraining = async () => {
+  const handleStartTraining = async (modeOverride?: '' | 'resume' | 'fresh') => {
+    const chosenResumeMode = modeOverride ?? resumeMode;
     const res = await rvcBackendBridge.startTraining({
       expName,
       sampleRate,
@@ -146,10 +236,16 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
       cacheDataInGpu,
       saveOnlyLatest,
       saveEveryWeights,
-      pretrainedGPath,
-      pretrainedDPath,
+      pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
+      pretrainedDPath: baseMode === 'scratch' ? '' : pretrainedDPath,
       gpus,
+      baseModelPath: baseMode === 'downloaded' ? baseModelPath : '',
+      resumeMode: chosenResumeMode,
+      buildIndexAfterTraining,
     });
+    if (!res.accepted && res.summary.includes('RESUME_CONFIRMATION_REQUIRED')) {
+      setResumePrompt(true);
+    }
     onBridgeReceipt(res);
   };
 
@@ -159,10 +255,7 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
   };
 
   const handleScanIndices = async (notify = true) => {
-    const res = await rvcBackendBridge.refreshModelInventory();
-    const payload = res.payloadPreview as {indices?: IndexFileEntry[]} | undefined;
-    if (res.accepted && payload) setIndices(payload.indices ?? []);
-    if (notify) onBridgeReceipt(res);
+    await handleScanInventory(notify);
   };
 
   const handleBuildIndex = async () => {
@@ -600,6 +693,89 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
             </div>
 
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] space-y-4">
+              <SelectField
+                id="tr-base-mode"
+                label={tr('Training base', 'پایه‌ی آموزش')}
+                value={baseMode}
+                options={[
+                  {value: 'downloaded', label: tr('Downloaded voice model → train with my voice (clone)', 'مدل دانلودشده ← آموزش با صدای من (کلون)')},
+                  {value: 'pretrained', label: tr('Official pretrained weights', 'وزن‌های پایه‌ی رسمی')},
+                  {value: 'scratch', label: tr('From scratch', 'از صفر')},
+                ]}
+                hint={tr(
+                  'Clone path: pick a downloaded model, train it on your recorded voice, and your voice replaces it.',
+                  'مسیر کلون: مدل دانلودشده را انتخاب کنید، با صدای ضبط‌شده‌ی خودتان آموزشش دهید تا صدای شما جایگزینش شود.'
+                )}
+                onChange={(v) => setBaseMode(v as 'downloaded' | 'pretrained' | 'scratch')}
+              />
+              {baseMode === 'downloaded' && (
+                <div className="space-y-2">
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1">
+                      <SelectField
+                        id="tr-base-model"
+                        label={tr('Downloaded base model', 'مدل پایه‌ی دانلودشده')}
+                        value={baseModelPath}
+                        options={[
+                          {value: '', label: tr('Select a downloaded model…', 'یک مدل دانلودشده انتخاب کنید…')},
+                          ...models.map((model) => ({
+                            value: model.filePath,
+                            label: `${model.name} · ${model.version} · ${model.sampleRate} · ${model.ifF0 === null ? 'F0 ?' : model.ifF0 ? 'F0' : 'no F0'}`,
+                          })),
+                        ]}
+                        onChange={selectBaseModel}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleScanInventory(true)}
+                      className="h-9 px-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-medium"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {tr('Refresh', 'تازه‌سازی')}
+                    </button>
+                  </div>
+                  {models.length === 0 && (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {tr(
+                        'No downloaded models found. Download one in Model Workshop first.',
+                        'مدل دانلودشده‌ای پیدا نشد؛ اول در کارگاه مدل یکی دانلود کنید.'
+                      )}
+                    </p>
+                  )}
+                  {selectedBaseModel && !selectedBaseModel.metadataKnown && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {tr(
+                        'Model metadata is unknown (PyTorch not installed); version/rate/F0 cannot be auto-applied and will be checked before training.',
+                        'متادیتای مدل نامعلوم است (PyTorch نصب نیست)؛ نسخه/نرخ/F0 خودکار تنظیم نمی‌شود و پیش از آموزش بررسی خواهد شد.'
+                      )}
+                    </p>
+                  )}
+                  {baseMismatch && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {tr(
+                        'Current version/rate/F0 settings differ from the selected model. Your model selection is kept; training will refuse to start until they match.',
+                        'تنظیمات فعلی نسخه/نرخ/F0 با مدل انتخابی فرق دارد. انتخاب مدل شما حفظ شده؛ آموزش تا هماهنگ شدنشان شروع نمی‌شود.'
+                      )}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr(
+                      'Downloaded models carry no discriminator, so the matching official pretrained D is paired automatically below.',
+                      'مدل‌های دانلودشده Discriminator ندارند؛ برای همین D رسمی متناظر در پایین خودکار جفت می‌شود.'
+                    )}
+                  </p>
+                  {officialD && !officialD.present && (
+                    <p className="text-[11px] text-red-500">
+                      {tr(
+                        `Official discriminator ${officialD.fileName} is missing. ${version === 'v2' && ifF0 ? 'Download pretrained-v2-f0 from System & Dependencies.' : 'Place it by hand in the pretrained folder; this variant has no in-app downloader.'}`,
+                        `Discriminator رسمی ${officialD.fileName} موجود نیست. ${version === 'v2' && ifF0 ? 'از بخش سیستم و وابستگی‌ها pretrained-v2-f0 را دانلود کنید.' : 'آن را دستی در پوشه‌ی pretrained بگذارید؛ این واریانت دانلودکننده‌ی داخل برنامه ندارد.'}`
+                      )}
+                    </p>
+                  )}
+                </div>
+              )}
+              {baseMode === 'pretrained' && (
               <PathInputField
                 id="tr-pre-g"
                 label={tr('Pretrained Generator Path (G)', 'مسیر مدل پایه Generator (G)')}
@@ -611,6 +787,8 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   if (path) setPretrainedGPath(path);
                 }}
               />
+              )}
+              {baseMode !== 'scratch' && (
               <PathInputField
                 id="tr-pre-d"
                 label={tr('Pretrained Discriminator Path (D)', 'مسیر مدل پایه Discriminator (D)')}
@@ -622,6 +800,7 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   if (path) setPretrainedDPath(path);
                 }}
               />
+              )}
             </div>
 
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] divide-y divide-zinc-100 dark:divide-[#1E1E24]">
@@ -658,15 +837,51 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                 checked={saveEveryWeights}
                 onChange={setSaveEveryWeights}
               />
+              <ToggleParameter
+                id="tr-build-index"
+                label={tr('Build retrieval index right after training', 'ساخت ایندکس بازیابی بلافاصله بعد از آموزش')}
+                description={tr(
+                  'Builds a fresh index from your own extracted voice features; the downloaded model index is never reused for your clone.',
+                  'ایندکس تازه از ویژگی‌های صدای خودتان ساخته می‌شود؛ ایندکس مدل دانلودشده هرگز برای کلون شما استفاده نمی‌شود.'
+                )}
+                checked={buildIndexAfterTraining}
+                onChange={setBuildIndexAfterTraining}
+              />
             </div>
           </div>
 
           <div className="xl:col-span-6 space-y-5">
             <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+              {(resumePrompt || existingCheckpoints.length > 0) && (
+                <div className="rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+                  <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                    {tr(
+                      'This experiment already has training checkpoints.',
+                      'این آزمایش از قبل چک‌پوینت آموزشی دارد.'
+                    )}
+                  </p>
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {tr(
+                      'Resuming continues the previous training and ignores the newly selected base model. Starting fresh archives the old checkpoints (nothing is deleted) and trains from the selected base.',
+                      'ادامه دادن، آموزش قبلی را ادامه می‌دهد و مدل پایه‌ی تازه انتخاب‌شده نادیده گرفته می‌شود. شروع تازه چک‌پوینت‌های قبلی را بایگانی می‌کند (چیزی حذف نمی‌شود) و از پایه‌ی انتخابی آموزش می‌دهد.'
+                    )}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => { setResumeMode('resume'); setResumePrompt(false); void handleStartTraining('resume'); }}
+                      className="h-8 px-3 rounded-md border border-amber-400 text-xs font-semibold">
+                      {tr('Resume previous training', 'ادامه‌ی آموزش قبلی')}
+                    </button>
+                    <button type="button" onClick={() => { setResumeMode('fresh'); setResumePrompt(false); void handleStartTraining('fresh'); }}
+                      className="h-8 px-3 rounded-md bg-amber-600 text-white text-xs font-semibold">
+                      {tr('Archive & start fresh from selected base', 'بایگانی و شروع تازه از پایه‌ی انتخابی')}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={handleStartTraining}
+                  onClick={() => void handleStartTraining()}
                   className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors whitespace-nowrap"
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -681,6 +896,19 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
                   <span>{tr('Stop', 'توقف')}</span>
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => void handleUseClone()}
+                className="w-full h-10 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              >
+                {tr('Use my finished clone in Voice Conversion', 'استفاده از کلون آماده‌ام در تبدیل صدا')}
+              </button>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  'Finished clone weights and the fresh index are copied into your chosen model folder and selected in Voice Conversion.',
+                  'وزن کلون آماده و ایندکس تازه به پوشه‌ی مدل انتخابی شما کپی و در تبدیل صدا انتخاب می‌شوند.'
+                )}
+              </p>
             </div>
           </div>
         </div>
@@ -741,6 +969,13 @@ export function TrainingPipelineView({onBridgeReceipt}: TrainingPipelineViewProp
             >
               <FolderTree className="w-3.5 h-3.5" />
               <span>{tr('Train Feature Index', 'ساخت ایندکس ویژگی')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleUseClone()}
+              className="w-full h-10 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+            >
+              {tr('Clone ready — convert with my voice', 'کلون آماده است — با صدای من تبدیل کن')}
             </button>
 
             <Phase1ReadinessNote

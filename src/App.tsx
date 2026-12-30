@@ -43,6 +43,8 @@ export default function App() {
   const [dependencyStatuses, setDependencyStatuses] = useState<DependencyStatusMap>({});
   const [latestReceipt, setLatestReceipt] = useState<BridgeDispatchResult | null>(null);
   const [orbMode, setOrbMode] = useState<OrbOperationMode>('standby');
+  const [trainingHandoff, setTrainingHandoff] = useState<{expName: string; datasetDir: string; nonce: number} | null>(null);
+  const [cloneSelection, setCloneSelection] = useState<{modelPath: string; indexPath: string; nonce: number} | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -162,6 +164,9 @@ export default function App() {
       >
         {activeSection === 'voice-conversion' && (
           <VoiceConversionView
+            initialModelPath={cloneSelection?.modelPath}
+            initialIndexPath={cloneSelection?.indexPath}
+            selectionNonce={cloneSelection?.nonce}
             onBridgeReceipt={handleBridgeReceipt}
             orbMode={orbMode}
             onOrbModeChange={setOrbMode}
@@ -180,10 +185,25 @@ export default function App() {
           <AudioSeparationView onBridgeReceipt={handleBridgeReceipt} />
         )}
         {activeSection === 'recording-studio' && (
-          <RecordingStudioView onBridgeReceipt={handleBridgeReceipt} />
+          <RecordingStudioView
+            onBridgeReceipt={handleBridgeReceipt}
+            onContinueToTraining={(expName, datasetDir) => {
+              setTrainingHandoff({expName, datasetDir, nonce: Date.now()});
+              setActiveSection('training-pipeline');
+            }}
+          />
         )}
         {activeSection === 'training-pipeline' && (
-          <TrainingPipelineView onBridgeReceipt={handleBridgeReceipt} />
+          <TrainingPipelineView
+            onBridgeReceipt={handleBridgeReceipt}
+            initialExpName={trainingHandoff?.expName}
+            initialDatasetDir={trainingHandoff?.datasetDir}
+            handoffNonce={trainingHandoff?.nonce}
+            onUseClone={(modelPath, indexPath) => {
+              setCloneSelection({modelPath, indexPath, nonce: Date.now()});
+              setActiveSection('voice-conversion');
+            }}
+          />
         )}
         {activeSection === 'model-workshop' && (
           <ModelWorkshopView onBridgeReceipt={handleBridgeReceipt} />

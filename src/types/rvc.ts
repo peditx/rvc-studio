@@ -171,6 +171,9 @@ export interface TrainingParams {
   pretrainedGPath: string;
   pretrainedDPath: string;
   gpus: string;
+  baseModelPath: string;
+  resumeMode: '' | 'resume' | 'fresh';
+  buildIndexAfterTraining: boolean;
 }
 
 export interface IndexBuildParams {
@@ -209,6 +212,24 @@ export interface CheckpointEntry {
   version: RvcVersion;
   ifF0: boolean | null;
   sizeLabel: string;
+}
+
+export interface PretrainedVariant {
+  version: RvcVersion;
+  ifF0: boolean;
+  sampleRate: RvcSampleRate;
+  kind: 'G' | 'D';
+  fileName: string;
+  present: boolean;
+  filePath: string;
+}
+
+export interface ModelInventory {
+  models: ModelInventoryEntry[];
+  checkpoints: CheckpointEntry[];
+  indices: IndexFileEntry[];
+  pretrained?: {variants: PretrainedVariant[]; presentCount: number; totalCount: number};
+  syncedOutputs?: string[];
 }
 
 export interface IndexFileEntry {

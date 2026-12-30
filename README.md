@@ -50,9 +50,9 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 1. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
 2. **Dataset Prep** (Training Pipeline) — slices, resamples and normalizes the recordings into training segments.
 3. **Feature Extraction** — HuBERT features (and pitch/f0) are extracted from the prepared dataset.
-4. **Train** — start training with an experiment name; choose model version (v1/v2) and with/without pitch (f0). **A GPU is strongly recommended** — CPU training works but is slow. Training runs as a background task with live logs and can be stopped at any time.
-5. **Build Index** (optional but recommended) — the retrieval index of the dataset noticeably improves similarity and stability of the converted voice.
-6. **Convert & sing** — in **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), select the trained profile and tune it:
+4. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
+5. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
+6. **Convert & sing** — finished clone weights and the fresh index are copied into your chosen model folder; **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
    - **Pitch** (semitones): `0` keeps the register; `+12`/`-12` shift an octave; small adjustments match different vocal ranges.
    - **Index rate** fine-tunes the timbre; formant shift is available in Real-Time mode.
 
@@ -91,6 +91,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
 | **PyMSS (UVR5) Separation** | Implemented (weights download per model, or use your own); end-to-end verification pending |
 | **Faiss Index Build** | Implemented; end-to-end verification pending |
+| **Clone-Voice Training** | Implemented (downloaded model as base with format adaptation, official discriminator pairing, explicit resume/fresh choice, WAV dataset handoff, automatic fresh index, outputs synced to the chosen model folder); a full clone run on real Windows hardware is not yet verified end-to-end |
 | **Model Training** | Implemented; hand-placed v1/v2 F0 and no-F0 pretrained weights in `assets/pretrained` / `assets/pretrained_v2` (including subfolders) are recognised and reused, only v2 F0 has an in-app downloader, and a full training run is not yet verified end-to-end |
 | **Model Inventory Scan** | Implemented (recursive `.pth` / `.index` detection, model folders paired with their same-folder index; files are identified even before PyTorch is installed, with metadata marked unknown) |
 | **System Probe** | Implemented (CPU/GPU/DirectML detection; NVIDIA cards detected via nvidia-smi even before CUDA is active) |
@@ -137,7 +138,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (54 tests)
+# Backend tests (60 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

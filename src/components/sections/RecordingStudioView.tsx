@@ -7,9 +7,10 @@ import {useI18n} from '../../i18n/translations';
 
 interface RecordingStudioViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
+  onContinueToTraining?: (expName: string, datasetDir: string) => void;
 }
 
-export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps) {
+export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: RecordingStudioViewProps) {
   const {tr} = useI18n();
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
   const [category, setCategory] = useState('session-1');
@@ -17,6 +18,7 @@ export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps)
   const [expName, setExpName] = useState('');
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [lastDataset, setLastDataset] = useState<{expName: string; datasetDir: string} | null>(null);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -93,6 +95,15 @@ export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps)
     }
   };
 
+  const sendToDataset = async (categoryName: string) => {
+    const res = await rvcBackendBridge.sendRecordingsToDataset(expName.trim(), categoryName);
+    onBridgeReceipt(res);
+    const payload = res.payloadPreview as {expName?: string; datasetDir?: string} | undefined;
+    if (res.accepted && payload?.datasetDir) {
+      setLastDataset({expName: payload.expName ?? expName.trim(), datasetDir: payload.datasetDir});
+    }
+  };
+
   const categories = Array.from(new Set(recordings.map((entry) => entry.category)));
   const selectedCount = recordings.filter((entry) => entry.selected).length;
   const inputClass =
@@ -160,10 +171,7 @@ export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps)
           <button
             type="button"
             disabled={!expName.trim() || selectedCount === 0}
-            onClick={async () => {
-              const res = await rvcBackendBridge.sendRecordingsToDataset(expName.trim(), '');
-              onBridgeReceipt(res);
-            }}
+            onClick={() => void sendToDataset('')}
             className="h-9 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold disabled:opacity-40"
           >
             {tr(
@@ -173,11 +181,23 @@ export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps)
           </button>
           <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
             {tr(
-              'The dataset folder path is shown in the receipt; use it as the training dataset folder.',
-              'مسیر پوشه‌ی دیتاست در رسید نشان داده می‌شود؛ همان را به‌عنوان پوشه‌ی دیتاست آموزش استفاده کنید.'
+              'Takes are converted to WAV for training; then continue straight to the training page.',
+              'ضبط‌ها برای آموزش به WAV تبدیل می‌شوند؛ بعد مستقیم به صفحه‌ی آموزش بروید.'
             )}
           </span>
         </div>
+        {lastDataset && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-100 dark:border-[#1E1E24]">
+            <span dir="ltr" className="font-mono text-[11px] text-zinc-500">{lastDataset.datasetDir}</span>
+            <button
+              type="button"
+              onClick={() => onContinueToTraining?.(lastDataset.expName, lastDataset.datasetDir)}
+              className="h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+            >
+              {tr('Continue to training', 'ادامه به آموزش')}
+            </button>
+          </div>
+        )}
       </div>
 
       {categories.length === 0 ? (
@@ -192,10 +212,7 @@ export function RecordingStudioView({onBridgeReceipt}: RecordingStudioViewProps)
               <button
                 type="button"
                 disabled={!expName.trim()}
-                onClick={async () => {
-                  const res = await rvcBackendBridge.sendRecordingsToDataset(expName.trim(), cat);
-                  onBridgeReceipt(res);
-                }}
+                onClick={() => void sendToDataset(cat)}
                 className="text-[11px] font-medium underline disabled:opacity-40"
               >
                 {tr('Send whole category to dataset', 'ارسال کل دسته به دیتاست')}

@@ -353,6 +353,10 @@ TRAIN_SCHEMA = {
     "totalEpoch": int, "saveEveryEpoch": int, "batchSize": int, "cacheDataInGpu": bool,
     "saveOnlyLatest": bool, "saveEveryWeights": bool, "pretrainedGPath": str,
     "pretrainedDPath": str, "gpus": str,
+    # Clone-voice path: a downloaded voice model as the training base,
+    # an explicit resume/fresh choice when checkpoints already exist, and
+    # building the retrieval index right after training.
+    "baseModelPath": str, "resumeMode": str, "buildIndexAfterTraining": bool,
 }
 INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str}
 MERGE_SCHEMA = {
@@ -452,17 +456,28 @@ def _run_task(key, task):
     except Exception as error:
         log_handle.write(f"\nAdapter task error: {type(error).__name__}: {error}\n".encode())
     finally:
-        log_handle.close()
         output = _log_tail(task["logPath"])
         # train.py exits 0 even when its worker process crashed.
         if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
             state = "failed"
+        outputs = []
+        if state == "succeeded" and not task["cancelled"] and task.get("onComplete"):
+            try:
+                outputs = task["onComplete"]() or []
+                log_handle.write(f"\nOutputs synced: {outputs!r}\n".encode())
+            except Exception as error:
+                state = "failed"
+                log_handle.write(
+                    f"\nOutput sync failed: {type(error).__name__}: {error}\n".encode())
+            output = _log_tail(task["logPath"])
+        log_handle.close()
         with TASKS_LOCK:
             if TASKS.get(key) is task:
                 TASKS.pop(key, None)
                 TASK_RESULTS[key] = {
                     "state": "cancelled" if task["cancelled"] else state, "exitCode": return_code,
                     "logPath": str(task["logPath"]), "logTail": output[-4000:],
+                    "outputs": outputs,
                 }
 
 
@@ -476,7 +491,7 @@ def _log_tail(path, limit=64 * 1024):
         return ""
 
 
-def launch_task(key, commands, log_path, extra_env=None):
+def launch_task(key, commands, log_path, extra_env=None, on_complete=None):
     if not commands or any(not isinstance(command, list) for command in commands):
         raise ValueError("commands must be a non-empty list of argv lists")
     # The engine scripts append to preprocess.log etc. themselves, so the captured output needs its own file.
@@ -494,6 +509,7 @@ def launch_task(key, commands, log_path, extra_env=None):
         task = {
             "process": process, "commands": commands, "log": log_handle,
             "cancelled": False, "env": extra_env, "logPath": log_path,
+            "onComplete": on_complete,
         }
         TASKS[key] = task
         thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
@@ -939,6 +955,320 @@ def require_dependencies(stage, dependency_ids):
         raise HTTPException(409, detail)
 
 
+# --- Clone-voice path -------------------------------------------------------
+# A downloaded voice model is an inference checkpoint (weight/config/f0/
+# version/sr); upstream train/train.py loads a training checkpoint and reads
+# torch.load(path)["model"] with a strict state dict. The helpers below adapt
+# the downloaded generator onto the official pretrained generator template of
+# the same version/rate/F0 (which also restores layers inference weights drop,
+# such as enc_q), validate everything before training starts, and pair the
+# official discriminator because downloaded models do not carry one.
+
+RESUME_CONFIRMATION_MARKER = "RESUME_CONFIRMATION_REQUIRED"
+_BROWSER_RECORDING_EXTENSIONS = {".webm", ".opus", ".ogg", ".m4a", ".mp3"}
+
+
+def _ffmpeg_executable():
+    configured = str(CONFIG.get("ffmpegBinaryPath") or "ffmpeg")
+    candidate = Path(configured).expanduser()
+    if candidate.is_file():
+        return str(candidate)
+    bundled = DATA_DIR / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if bundled.is_file():
+        return str(bundled)
+    return shutil.which(configured) or shutil.which("ffmpeg")
+
+
+def _convert_audio_to_wav(source, target):
+    """Convert one recording to mono PCM wav with the app's ffmpeg."""
+    source, target = Path(source), Path(target)
+    ffmpeg = _ffmpeg_executable()
+    if not ffmpeg:
+        raise HTTPException(
+            409,
+            f"Cannot convert {source.name} to WAV: FFmpeg is not installed. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [ffmpeg, "-y", "-i", str(source), "-ac", "1", "-ar", "48000",
+         "-c:a", "pcm_s16le", str(target)],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    if result.returncode or not target.is_file() or not target.stat().st_size:
+        target.unlink(missing_ok=True)
+        tail = (result.stderr or result.stdout or "").strip()[-500:]
+        raise HTTPException(
+            409,
+            f"FFmpeg could not convert {source.name} to WAV for training. {tail}",
+        )
+    return target
+
+
+def _prepare_trainset_for_preprocess(trainset, exp_name):
+    """Browser recordings (webm/opus/...) become wav before preprocess.
+
+    Upstream preprocess is never assumed to read browser formats: when any
+    are present the whole top-level dataset is staged as wav under the
+    experiment folder and that staging folder is what preprocess receives.
+    """
+    trainset = Path(trainset)
+    audio = [path for path in sorted(trainset.iterdir())
+             if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS]
+    if not any(path.suffix.lower() in _BROWSER_RECORDING_EXTENSIONS for path in audio):
+        return trainset
+    staging = ENGINE_DIR / "logs" / exp_name / "dataset_wav"
+    staging.mkdir(parents=True, exist_ok=True)
+    for path in audio:
+        target = staging / f"{path.stem}.wav"
+        if path.suffix.lower() == ".wav":
+            if not target.exists() or target.stat().st_size != path.stat().st_size:
+                shutil.copy2(path, target)
+        elif not target.exists():
+            _convert_audio_to_wav(path, target)
+    LOGGER.info("Dataset for %s staged as WAV in %s", exp_name, staging)
+    return staging
+
+
+def _existing_training_checkpoints(exp_dir):
+    exp_dir = Path(exp_dir)
+    if not exp_dir.is_dir():
+        return []
+    found = []
+    for path in sorted(exp_dir.glob("[GD]_*.pth")):
+        step = path.stem[2:]
+        if step.isdigit() and step != "2333333":
+            found.append(path)
+    return found
+
+
+def _archive_training_checkpoints(exp_dir, checkpoints):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    archive = Path(exp_dir) / f"archived-checkpoints-{stamp}"
+    archive.mkdir(parents=True, exist_ok=True)
+    for path in checkpoints:
+        shutil.move(str(path), str(archive / path.name))
+    LOGGER.info("Archived %d previous checkpoints to %s", len(checkpoints), archive)
+    return archive
+
+
+def _base_model_metadata(checkpoint):
+    config = checkpoint.get("config") or []
+    version = checkpoint.get("version", "v1")
+    sample_rate = checkpoint.get("sr")
+    if sample_rate is None and config:
+        sample_rate = config[-1]
+    return {
+        "version": version,
+        "sampleRate": _sr_label(sample_rate) if sample_rate is not None else "unknown",
+        "ifF0": bool(checkpoint.get("f0", 1)),
+    }
+
+
+def _validate_base_metadata(metadata, params, path):
+    mismatches = []
+    if metadata["version"] != params["version"]:
+        mismatches.append(f"version is {metadata['version']}, training is set to {params['version']}")
+    if metadata["sampleRate"] != params["sampleRate"]:
+        mismatches.append(
+            f"sample rate is {metadata['sampleRate']}, training is set to {params['sampleRate']}")
+    if metadata["ifF0"] != bool(params["ifF0"]):
+        mismatches.append(
+            f"F0 is {'on' if metadata['ifF0'] else 'off'} in the model, "
+            f"training is set to {'on' if params['ifF0'] else 'off'}")
+    if mismatches:
+        raise HTTPException(
+            409,
+            f"Base model {Path(path).name} does not match the training settings: "
+            + "; ".join(mismatches)
+            + ". Select the model again so its settings are applied, or change the settings to match.",
+        )
+
+
+def _adapt_generator_state(weight, template, torch_module=None):
+    """Overlay inference generator weights onto the training template.
+
+    Layers the inference file dropped keep the official pretrained values;
+    emb_g is resized across speakers; any other shape mismatch is an
+    architecture incompatibility reported before training, not inside it.
+    """
+    adapted, mismatches, kept_from_template = {}, [], []
+    for key, template_value in template.items():
+        if key not in weight:
+            adapted[key] = template_value
+            kept_from_template.append(key)
+            continue
+        value = weight[key]
+        if tuple(getattr(value, "shape", ())) == tuple(getattr(template_value, "shape", ())):
+            adapted[key] = value
+        elif key == "emb_g.weight" and len(getattr(value, "shape", ())) == 2 \
+                and value.shape[1] == template_value.shape[1]:
+            rows = template_value.shape[0]
+            if value.shape[0] > rows:
+                adapted[key] = value[:rows]
+            elif torch_module is not None:
+                extra = value[:1].repeat(rows - value.shape[0], 1)
+                adapted[key] = torch_module.cat([value, extra], dim=0)
+            else:
+                mismatches.append(key)
+        else:
+            mismatches.append(
+                f"{key} {tuple(getattr(value, 'shape', ()))} != "
+                f"{tuple(getattr(template_value, 'shape', ()))}")
+    if mismatches:
+        raise HTTPException(
+            409,
+            "Base model architecture is incompatible with the selected "
+            "version/sample-rate/F0 training template: " + "; ".join(mismatches[:8]),
+        )
+    return adapted, kept_from_template
+
+
+def _load_checkpoint_for_base(path, label):
+    try:
+        checkpoint = _torch_load(path)
+    except ModuleNotFoundError as error:
+        raise HTTPException(
+            409,
+            f"Cannot read {label} {Path(path).name}: PyTorch Core is not installed. "
+            "Install it from System & Dependencies, then try again.",
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            409, f"Cannot read {label} {Path(path).name}: {type(error).__name__}: {error}"
+        ) from error
+    if not isinstance(checkpoint, dict):
+        raise HTTPException(409, f"{label} {Path(path).name} is not an RVC checkpoint")
+    return checkpoint
+
+
+def _official_pretrained_or_readable(params, kind):
+    found = _pretrained_path(params["version"], params["ifF0"], params["sampleRate"], kind)
+    if found is not None:
+        return found
+    name = f"{'f0' if params['ifF0'] else ''}{kind}{params['sampleRate']}.pth"
+    hint = ("download pretrained-v2-f0 from System & Dependencies"
+            if params["version"] == "v2" and params["ifF0"] else
+            f"place it by hand in {PRETRAINED_DIRS[params['version']]}/ "
+            "(this variant has no in-app downloader)")
+    raise HTTPException(
+        409,
+        f"Official pretrained {kind} weights {name} are required to train a "
+        f"downloaded model with your voice and were not found; {hint}.",
+    )
+
+
+def _resolve_training_base(params, exp_dir):
+    """Return (generator_path, discriminator_path, info) for training.
+
+    With no downloaded base model this is the previous pretrained/scratch
+    behaviour. With one, the generator is adapted to a training checkpoint
+    and the discriminator is the official matching pair, because downloaded
+    voice models carry no discriminator.
+    """
+    base_value = str(params.get("baseModelPath") or "").strip()
+    if not base_value:
+        return (
+            _resolve_pretrained(params, "pretrainedGPath", "G"),
+            _resolve_pretrained(params, "pretrainedDPath", "D"),
+            {"mode": "pretrained"},
+        )
+    base_path = existing_file(base_value, ".pth", CONFIG["weightRoot"])
+    checkpoint = _load_checkpoint_for_base(base_path, "base model")
+    discriminator_value = str(params.get("pretrainedDPath") or "").strip()
+    if discriminator_value:
+        discriminator = _resolve_pretrained(params, "pretrainedDPath", "D")
+    else:
+        discriminator = _official_pretrained_or_readable(params, "D")
+    discriminator_checkpoint = _load_checkpoint_for_base(discriminator, "discriminator")
+    if not isinstance(discriminator_checkpoint.get("model"), dict):
+        raise HTTPException(
+            409,
+            f"Discriminator {discriminator.name} is not a training checkpoint "
+            "(no 'model' weights); use the official pretrained D file for this "
+            "version/sample-rate/F0.",
+        )
+    if isinstance(checkpoint.get("model"), dict):
+        if "version" in checkpoint or "sr" in checkpoint or "f0" in checkpoint:
+            _validate_base_metadata(_base_model_metadata(checkpoint), params, base_path)
+        return base_path, discriminator, {
+            "mode": "downloaded-checkpoint", "baseModelPath": str(base_path),
+            "discriminatorPath": str(discriminator),
+        }
+    weight = checkpoint.get("weight")
+    if not isinstance(weight, dict) or "emb_g.weight" not in weight:
+        raise HTTPException(
+            409,
+            f"Base model {base_path.name} is neither an RVC inference model "
+            "(weight/config) nor a training checkpoint (model); it cannot be "
+            "used as the training base.",
+        )
+    metadata = _base_model_metadata(checkpoint)
+    _validate_base_metadata(metadata, params, base_path)
+    template_path = _official_pretrained_or_readable(params, "G")
+    template_checkpoint = _load_checkpoint_for_base(template_path, "pretrained generator template")
+    template = template_checkpoint.get("model")
+    if not isinstance(template, dict):
+        raise HTTPException(
+            409,
+            f"Pretrained generator template {template_path.name} has no 'model' "
+            "weights; replace it with the official pretrained G file.",
+        )
+    import torch
+    adapted, kept = _adapt_generator_state(weight, template, torch)
+    exp_dir = Path(exp_dir)
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    adapted_path = exp_dir / "base_model_G.pth"
+    torch.save({"model": adapted, "iteration": 0}, str(adapted_path))
+    LOGGER.info(
+        "Adapted downloaded base model %s to %s (%d layers kept from %s)",
+        base_path, adapted_path, len(kept), template_path.name)
+    return adapted_path, discriminator, {
+        "mode": "downloaded-inference", "baseModelPath": str(base_path),
+        "adaptedGeneratorPath": str(adapted_path),
+        "discriminatorPath": str(discriminator),
+        "templatePath": str(template_path), "metadata": metadata,
+    }
+
+
+def _sync_training_outputs(exp_name=None):
+    """Copy finished clone weights/index into the user's chosen folders.
+
+    Upstream training writes small weights to assets/weights and indices to
+    assets/indices; when weightRoot/indexRoot are custom the clone must still
+    land where the user chose and where conversion looks.
+    """
+    copied = []
+    weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
+    index_root = Path(CONFIG["indexRoot"]).expanduser().resolve()
+    engine_weights = ENGINE_DIR / "assets/weights"
+    engine_indices = ENGINE_DIR / "assets/indices"
+    weight_pattern = f"{exp_name}_e*_s*.pth" if exp_name else "*_e*_s*.pth"
+    index_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
+    jobs = []
+    if engine_weights.is_dir():
+        jobs += [(path, weight_root / path.name)
+                 for path in sorted(engine_weights.glob(weight_pattern))
+                 if re.search(r"_e\d+_s\d+\.pth$", path.name)]
+    if engine_indices.is_dir():
+        for path in sorted(engine_indices.glob(index_pattern)):
+            jobs.append((path, weight_root / path.name))
+            if index_root != weight_root:
+                jobs.append((path, index_root / path.name))
+    for source, target in jobs:
+        if source.resolve() == target.resolve():
+            continue
+        if target.is_file() and target.stat().st_size == source.stat().st_size \
+                and target.stat().st_mtime >= source.stat().st_mtime:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied.append(str(target))
+    if copied:
+        LOGGER.info("Synced training outputs to user folders: %s", copied)
+    return copied
+
+
 def preprocess_command(params):
     exp_name = valid_name(params["expName"], "expName")
     if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
@@ -948,6 +1278,7 @@ def preprocess_command(params):
     if not params["normalizeLoudness"]:
         raise HTTPException(400, "normalizeLoudness=false is unsupported: upstream preprocess always normalizes slices")
     trainset = existing_dir(params["trainsetDir"])
+    trainset = _prepare_trainset_for_preprocess(trainset, exp_name)
     exp_dir = ENGINE_DIR / "logs" / exp_name
     exp_dir.mkdir(parents=True, exist_ok=True)
     return [
@@ -1079,12 +1410,42 @@ def prepare_training(params):
     return exp_dir
 
 
-def training_command(params):
-    pretrained = {
-        "-pg": _resolve_pretrained(params, "pretrainedGPath", "G"),
-        "-pd": _resolve_pretrained(params, "pretrainedDPath", "D"),
-    }
+def training_commands(params):
+    """Training argv list(s), with the clone-voice base/resume rules.
+
+    Existing checkpoints mean upstream would silently resume and ignore a
+    newly selected base model, so that choice must be explicit: resumeMode
+    'resume' continues them, 'fresh' archives them (never deletes) and
+    starts from the selected base, anything else is refused with a marker
+    the UI turns into the choice prompt.
+    """
+    exp_name = valid_name(params["expName"], "expName")
+    exp_dir = ENGINE_DIR / "logs" / exp_name
+    checkpoints = _existing_training_checkpoints(exp_dir)
+    resume_mode = str(params.get("resumeMode") or "").strip()
+    if resume_mode not in {"", "resume", "fresh"}:
+        raise HTTPException(400, "resumeMode must be 'resume', 'fresh' or empty")
+    if checkpoints and not resume_mode:
+        names = ", ".join(path.name for path in checkpoints)
+        raise HTTPException(
+            409,
+            f"{RESUME_CONFIRMATION_MARKER}: experiment '{exp_name}' already has "
+            f"training checkpoints ({names}). Continuing would resume that "
+            "training and ignore the newly selected base model. Choose "
+            "'resume' to continue it or 'fresh' to archive those checkpoints "
+            "and start again from the selected base model.",
+        )
+    if checkpoints and resume_mode == "resume":
+        generator = discriminator = None
+        params["_cloneBase"] = {"mode": "resume",
+                                 "checkpoints": [str(path) for path in checkpoints]}
+    else:
+        generator, discriminator, info = _resolve_training_base(params, exp_dir)
+        params["_cloneBase"] = info
     prepare_training(params)
+    if checkpoints and resume_mode == "fresh":
+        archive = _archive_training_checkpoints(exp_dir, checkpoints)
+        params["_cloneBase"]["archivedCheckpoints"] = str(archive)
     gpus = params["gpus"]
     device = _training_device()
     if not gpus and device.startswith("cuda"):
@@ -1096,10 +1457,23 @@ def training_command(params):
         "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
         "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
     ]
-    for flag, path in pretrained.items():
-        if path is not None:
-            command += [flag, str(path)]
-    return command
+    if generator is not None:
+        command += ["-pg", str(generator)]
+    if discriminator is not None:
+        command += ["-pd", str(discriminator)]
+    commands = [command]
+    if params.get("buildIndexAfterTraining"):
+        # The retrieval index is built from the user's own extracted
+        # features, never reused from the downloaded model.
+        commands.append([
+            sys.executable, "train/train_index.py", exp_name, params["version"],
+            str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1), "auto",
+        ])
+    return commands
+
+
+def training_command(params):
+    return training_commands(params)[0]
 
 
 @app.post("/api/training/preprocess")
@@ -1134,10 +1508,18 @@ def training_start(body: dict):
     # train.py needs torch, the toolkit (tensorboard/scipy/sklearn) and
     # librosa. Pretrained paths are checked as files in training_command,
     # and an empty path (train from scratch) stays allowed.
-    require_dependencies("model training", ["pytorch-core", "training-toolkit", "librosa-soundfile"])
-    command = training_command(params)
+    required = ["pytorch-core", "training-toolkit", "librosa-soundfile"]
+    if params.get("buildIndexAfterTraining"):
+        required.append("faiss-index")
+    require_dependencies("model training", required)
+    commands = training_commands(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
-    payload = launch_task(f"train:{params['expName']}", [command], log_path, {"RVC_CUDA_GRAPH": "0"})
+    payload = launch_task(
+        f"train:{params['expName']}", commands, log_path, {"RVC_CUDA_GRAPH": "0"},
+        on_complete=lambda: _sync_training_outputs(params["expName"]),
+    )
+    payload["cloneBase"] = params.get("_cloneBase", {})
+    payload["commandCount"] = len(commands)
     return envelope("train.start", "Model training started", payload)
 
 
@@ -1206,7 +1588,10 @@ def training_index(body: dict):
             str(ENGINE_DIR / "assets/indices"), str(os.cpu_count() or 1), "auto",
         ]
         extra_env = None
-    payload = launch_task(f"train:{exp_name}", [command], log_path, extra_env)
+    payload = launch_task(
+        f"train:{exp_name}", [command], log_path, extra_env,
+        on_complete=lambda: _sync_training_outputs(exp_name),
+    )
     payload["featureDir"] = str(feature_dir)
     return envelope("train.index", f"{params['indexAlgorithm']} index build started", payload)
 
@@ -1761,6 +2146,9 @@ def _model_files(weight_root):
 
 
 def model_inventory():
+    # Finished clone weights/indices belong in the user's chosen folders
+    # even when training finished while the app was closed.
+    synced_outputs = _sync_training_outputs()
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
     model_files = _model_files(weight_root)
@@ -1895,7 +2283,7 @@ def model_inventory():
         LOGGER.warning("Model scan could not read %s: %s", entry["filePath"], entry["error"])
     return {
         "models": models, "checkpoints": checkpoints, "indices": indices, "errors": errors,
-        "pretrained": pretrained,
+        "pretrained": pretrained, "syncedOutputs": synced_outputs,
     }
 
 
@@ -3069,14 +3457,18 @@ def send_recordings_to_dataset(body):
     copied = []
     for item in chosen:
         source = Path(item["path"])
-        target = dataset_dir / source.name
-        if target.exists() and target.stat().st_size == source.stat().st_size:
-            copied.append(str(target))
-            continue
-        shutil.copy2(source, target)
+        # Browser takes are webm/opus; the training dataset is always wav,
+        # converted with the app's ffmpeg, never assumed readable upstream.
+        target = dataset_dir / f"{source.stem}.wav"
+        if source.suffix.lower() == ".wav":
+            if not (target.exists() and target.stat().st_size == source.stat().st_size):
+                shutil.copy2(source, target)
+        elif not target.exists():
+            _convert_audio_to_wav(source, target)
         copied.append(str(target))
     LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
-    return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied}
+    return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied,
+            "format": "wav"}
 
 
 @app.get("/api/recordings")

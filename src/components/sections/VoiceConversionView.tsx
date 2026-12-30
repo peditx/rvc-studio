@@ -30,6 +30,9 @@ import {useI18n} from '../../i18n/translations';
 import {PITCH_METHODS_FA, RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface VoiceConversionViewProps {
+  initialModelPath?: string;
+  initialIndexPath?: string;
+  selectionNonce?: number;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   orbMode: OrbOperationMode;
   onOrbModeChange: (mode: OrbOperationMode) => void;
@@ -43,6 +46,9 @@ const PITCH_MATRIX_OPTIONS = [
 ];
 
 export function VoiceConversionView({
+  initialModelPath,
+  initialIndexPath,
+  selectionNonce,
   onBridgeReceipt,
   orbMode,
   onOrbModeChange,
@@ -105,6 +111,16 @@ export function VoiceConversionView({
     locale === 'fa'
       ? PITCH_METHODS_FA[single.f0Method]?.description
       : PITCH_METHODS.find((m) => m.value === single.f0Method)?.description;
+
+  // Arriving from training with a finished clone selects it (and its fresh
+  // index) in both single and batch conversion.
+  useEffect(() => {
+    if (!selectionNonce || !initialModelPath) return;
+    setSingle((current) => ({...current, modelPath: initialModelPath, indexPath: initialIndexPath ?? ''}));
+    setBatch((current) => ({...current, modelPath: initialModelPath, indexPath: initialIndexPath ?? ''}));
+    void handleRefreshModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionNonce]);
 
   useEffect(() => () => {
     audioRef.current?.pause();

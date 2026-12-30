@@ -1227,5 +1227,175 @@ class SyncRegressionTests(unittest.TestCase):
                 server.DATA_DIR = old_data_dir
 
 
+    def test_adapt_inference_generator_onto_training_template(self):
+        class FakeTensor:
+            def __init__(self, shape, label):
+                self.shape, self.label = shape, label
+            def __getitem__(self, item):
+                return FakeTensor((item.stop, self.shape[1]), self.label)
+            def repeat(self, rows, _cols):
+                return FakeTensor((rows, self.shape[1]), self.label)
+        fake_torch = types.SimpleNamespace(
+            cat=lambda parts, dim=0: FakeTensor(
+                (sum(part.shape[0] for part in parts), parts[0].shape[1]), "joined"))
+        template = {
+            "emb_g.weight": FakeTensor((109, 256), "template-emb"),
+            "dec.weight": FakeTensor((4, 4), "template-dec"),
+            "enc_q.weight": FakeTensor((2, 2), "template-enc"),
+        }
+        weight = {
+            "emb_g.weight": FakeTensor((1, 256), "user-emb"),
+            "dec.weight": FakeTensor((4, 4), "user-dec"),
+        }
+        adapted, kept = server._adapt_generator_state(weight, template, fake_torch)
+        self.assertEqual(adapted["emb_g.weight"].shape, (109, 256))
+        self.assertIs(adapted["dec.weight"], weight["dec.weight"])
+        self.assertIs(adapted["enc_q.weight"], template["enc_q.weight"])
+        self.assertEqual(kept, ["enc_q.weight"])
+        bad = dict(weight, **{"dec.weight": FakeTensor((3, 3), "bad")})
+        with self.assertRaises(server.HTTPException) as caught:
+            server._adapt_generator_state(bad, template, fake_torch)
+        self.assertIn("incompatible", caught.exception.detail)
+
+    def test_downloaded_base_model_adapted_and_metadata_checked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "weights"
+            weights.mkdir(parents=True)
+            base = weights / "singer.pth"
+            base.write_bytes(b"base")
+            template = root / "f0G40k.pth"
+            discriminator = root / "f0D40k.pth"
+            template.write_bytes(b"g")
+            discriminator.write_bytes(b"d")
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights))
+            checkpoints = {
+                "singer.pth": {"weight": {"emb_g.weight": types.SimpleNamespace(shape=(1, 8))},
+                               "config": [0, 40000], "version": "v2", "sr": 40000, "f0": 1},
+                "f0G40k.pth": {"model": {"emb_g.weight": types.SimpleNamespace(shape=(1, 8))}},
+                "f0D40k.pth": {"model": {"disc.weight": types.SimpleNamespace(shape=(1,))}},
+            }
+            saved = {}
+            fake_torch = types.SimpleNamespace(
+                save=lambda value, path: saved.update(value=value, path=path),
+                cat=lambda parts, dim=0: parts[0])
+            params = {"version": "v2", "sampleRate": "40k", "ifF0": True,
+                      "baseModelPath": str(base), "pretrainedDPath": ""}
+            with mock.patch.object(server, "_torch_load",
+                                   side_effect=lambda path: checkpoints[Path(path).name]), \
+                    mock.patch.object(server, "_pretrained_path",
+                                      side_effect=lambda v, f, r, kind: template if kind == "G" else discriminator), \
+                    mock.patch.dict(sys.modules, {"torch": fake_torch}):
+                generator, disc, info = server._resolve_training_base(params, root / "exp")
+                self.assertEqual(generator.name, "base_model_G.pth")
+                self.assertEqual(disc, discriminator)
+                self.assertEqual(info["mode"], "downloaded-inference")
+                self.assertIn("model", saved["value"])
+                with self.assertRaises(server.HTTPException) as caught:
+                    server._resolve_training_base(dict(params, sampleRate="48k"), root / "exp")
+                self.assertIn("does not match", caught.exception.detail)
+
+    def test_resume_choice_is_explicit_and_index_can_chain(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            exp = server.ENGINE_DIR / "logs" / "voice"
+            exp.mkdir(parents=True)
+            (exp / "G_100.pth").write_bytes(b"g")
+            (exp / "D_100.pth").write_bytes(b"d")
+            params = {
+                "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
+                "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
+                "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+                "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
+                "baseModelPath": "", "resumeMode": "", "buildIndexAfterTraining": True,
+            }
+            with mock.patch.object(server, "prepare_training", return_value=exp):
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.training_commands(dict(params))
+                self.assertIn(server.RESUME_CONFIRMATION_MARKER, caught.exception.detail)
+                resumed = server.training_commands(dict(params, resumeMode="resume"))
+                self.assertNotIn("-pg", resumed[0])
+                self.assertEqual(resumed[1][1], "train/train_index.py")
+                fresh = server.training_commands(dict(params, resumeMode="fresh"))
+                self.assertFalse((exp / "G_100.pth").exists())
+                archives = list(exp.glob("archived-checkpoints-*/G_100.pth"))
+                self.assertEqual(len(archives), 1)
+                self.assertEqual(len(fresh), 2)
+
+    def test_recordings_convert_to_wav_for_dataset(self):
+        import base64 as base64_module
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data_dir = server.DATA_DIR
+            server.DATA_DIR = Path(temporary)
+            try:
+                saved = server.save_recording({
+                    "category": "session-1", "tags": "", "format": "webm",
+                    "audioBase64": base64_module.b64encode(b"webm-bytes").decode(),
+                })
+                server.select_recording({"path": saved["path"], "selected": True})
+                def fake_convert(source, target):
+                    Path(target).write_bytes(b"wav-bytes")
+                    return Path(target)
+                with mock.patch.object(server, "_convert_audio_to_wav", side_effect=fake_convert):
+                    result = server.send_recordings_to_dataset(
+                        {"expName": "my-voice", "category": ""})
+                self.assertTrue(result["copied"][0].endswith(".wav"))
+                self.assertEqual(result["format"], "wav")
+                with mock.patch.object(server, "_ffmpeg_executable", return_value=None):
+                    with self.assertRaises(server.HTTPException) as caught:
+                        server._convert_audio_to_wav("take.webm", Path(temporary) / "x.wav")
+                self.assertIn("FFmpeg is not installed", caught.exception.detail)
+            finally:
+                server.DATA_DIR = old_data_dir
+
+    def test_preprocess_stages_browser_recordings_as_wav(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            trainset = root / "dataset"
+            trainset.mkdir()
+            (trainset / "take.webm").write_bytes(b"webm")
+            (trainset / "keep.wav").write_bytes(b"wav")
+            def fake_convert(source, target):
+                Path(target).write_bytes(b"converted")
+                return Path(target)
+            params = {
+                "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
+                "trainsetDir": str(trainset), "cpuProcesses": 2,
+                "normalizeLoudness": True, "maxSliceSeconds": 3.7,
+            }
+            with mock.patch.object(server, "_convert_audio_to_wav", side_effect=fake_convert):
+                command = server.preprocess_command(params)
+            staging = Path(command[2])
+            self.assertEqual(staging.name, "dataset_wav")
+            self.assertTrue((staging / "take.wav").is_file())
+            self.assertTrue((staging / "keep.wav").is_file())
+
+    def test_training_outputs_sync_to_custom_weight_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "my-weights"
+            indices = root / "my-indices"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(indices))
+            engine_weights = server.ENGINE_DIR / "assets/weights"
+            engine_indices = server.ENGINE_DIR / "assets/indices"
+            engine_weights.mkdir(parents=True)
+            engine_indices.mkdir(parents=True)
+            self._write_zip(engine_weights / "my-voice_e200_s1000.pth")
+            (engine_indices / "my-voice_added_IVF1_Flat_nprobe_1_v2.index").write_bytes(b"idx")
+            checkpoint = {"version": "v2", "sr": 40000, "f0": 1, "config": [0, 40000]}
+            with mock.patch.object(server, "_torch_load", return_value=checkpoint):
+                inventory = server.model_inventory()
+            self.assertTrue((weights / "my-voice_e200_s1000.pth").is_file())
+            self.assertTrue((weights / "my-voice_added_IVF1_Flat_nprobe_1_v2.index").is_file())
+            self.assertTrue((indices / "my-voice_added_IVF1_Flat_nprobe_1_v2.index").is_file())
+            models = {model["name"]: model for model in inventory["models"]}
+            self.assertIn("my-voice_e200_s1000", models)
+            self.assertTrue(models["my-voice_e200_s1000"]["associatedIndexPath"].endswith(".index"))
+
+
 if __name__ == "__main__":
     unittest.main()
