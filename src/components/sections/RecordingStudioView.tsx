@@ -364,8 +364,8 @@ export function RecordingStudioView({voiceProfile, onBridgeReceipt, onContinueTo
         </button>
         <p className="text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
           {tr(
-            `Two independent models for this profile, never mixed: all Singing categories combine into one Singing training dataset -> ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + index; all Speaking categories combine into one Speaking training dataset -> ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.',
-            `دو مدل مستقل برای همین پروفایل و هرگز مخلوط‌نشدنی: همه‌ی دسته‌های خوانندگی به یک دیتاست واحد آموزش خوانندگی وصل می‌شوند و خروجی ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + ایندکس است؛ همه‌ی دسته‌های گفتار هم به یک دیتاست واحد گفتار و خروجی ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + ایندکس. دسته‌ها فقط برای مدیریت و کنترل کیفیت‌اند؛ RVC استاندارد لیبل دسته را یاد نمی‌گیرد و هیچ دسته‌ای مدل جدا نمی‌سازد.'
+            `Two independent models for this profile, never mixed: all Singing categories combine into one Singing training dataset -> ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + index; all Speaking categories combine into one Speaking training dataset -> ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.`,
+            `دو مدل مستقل برای همین پروفایل و هرگز مخلوط‌نشدنی: همه‌ی دسته‌های خوانندگی به یک دیتاست واحد آموزش خوانندگی وصل می‌شوند و خروجی ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + ایندکس است؛ همه‌ی دسته‌های گفتار هم به یک دیتاست واحد گفتار و خروجی ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + ایندکس. دسته‌ها فقط برای مدیریت و کنترل کیفیت‌اند؛ RVC استاندارد لیبل دسته را یاد نمی‌گیرد و هیچ دسته‌ای مدل جدا نمی‌سازد.`
           )}
         </p>
         {activeProject && (
