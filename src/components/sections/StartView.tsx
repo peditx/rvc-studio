@@ -19,6 +19,8 @@ interface StepFacts {
   indices: number | null;
   recordings: number | null;
   selectedRecordings: number | null;
+  singingSeconds: number | null;
+  speakingSeconds: number | null;
   trainState: string | null;
   trainStage: string;
   trainEpoch: number | null;
@@ -35,6 +37,8 @@ const EMPTY_FACTS: StepFacts = {
   indices: null,
   recordings: null,
   selectedRecordings: null,
+  singingSeconds: null,
+  speakingSeconds: null,
   trainState: null,
   trainStage: '',
   trainEpoch: null,
@@ -74,7 +78,7 @@ export function StartView({
       | {models?: unknown[]; checkpoints?: unknown[]; indices?: unknown[]}
       | undefined;
     const recordingsPayload = recordings.payloadPreview as
-      | {recordings?: unknown[]; selectedCount?: number}
+      | {recordings?: unknown[]; selectedCount?: number; projects?: {id: string; totalSeconds: number}[]}
       | undefined;
     const tasksPayload = tasks.payloadPreview as
       | {
@@ -108,6 +112,12 @@ export function StartView({
       indices: inventory.accepted ? (inventoryPayload?.indices?.length ?? 0) : null,
       recordings: recordings.accepted ? (recordingsPayload?.recordings?.length ?? 0) : null,
       selectedRecordings: recordings.accepted ? (recordingsPayload?.selectedCount ?? 0) : null,
+      singingSeconds: recordings.accepted
+        ? (recordingsPayload?.projects?.find((item) => item.id === 'singing')?.totalSeconds ?? 0)
+        : null,
+      speakingSeconds: recordings.accepted
+        ? (recordingsPayload?.projects?.find((item) => item.id === 'speaking')?.totalSeconds ?? 0)
+        : null,
       trainState: tasks.accepted
         ? runningTrain
           ? 'running'
@@ -212,13 +222,17 @@ export function StartView({
       id: 'recording-studio',
       titleEn: 'Record and sort your voice',
       titleFa: 'ضبط و دسته‌بندی صدای خودت',
-      descEn: 'Record clean takes of your own voice and sort them into categories.',
-      descFa: 'از صدای خودت ضبط‌های تمیز بگیر و دسته‌بندی‌شان کن.',
+      descEn: 'Two separate models: PeDitX Singing (priority) and PeDitX Speaking. Record into their ready-made categories; categories only organise quality, each model trains from one combined dataset.',
+      descFa: 'دو مدل جدا: PeDitX خوانندگی (اولویت‌دار) و PeDitX گفتار. در دسته‌های آماده‌شان ضبط کن؛ دسته‌ها فقط برای مدیریت کیفیت‌اند و هر مدل از یک دیتاست ترکیبی واحد آموزش می‌بیند.',
       buttonEn: 'Go to recording',
       buttonFa: 'برو به ضبط صدا',
       done: facts.recordings == null ? null : facts.recordings > 0,
-      detailEn: facts.recordings == null ? 'Checking…' : `${facts.recordings} recording(s) saved.`,
-      detailFa: facts.recordings == null ? 'در حال بررسی…' : `${facts.recordings} ضبط ذخیره شده است.`,
+      detailEn: facts.recordings == null
+        ? 'Checking…'
+        : `Singing ${Math.round((facts.singingSeconds ?? 0) / 60)} min · Speaking ${Math.round((facts.speakingSeconds ?? 0) / 60)} min (full target 30-45 min each, pilot first).`,
+      detailFa: facts.recordings == null
+        ? 'در حال بررسی…'
+        : `خوانندگی ${Math.round((facts.singingSeconds ?? 0) / 60)} دقیقه · گفتار ${Math.round((facts.speakingSeconds ?? 0) / 60)} دقیقه (هدف کامل هرکدام ۳۰ تا ۴۵ دقیقه، اول پایلوت).`,
     },
     {
       id: 'recording-studio',

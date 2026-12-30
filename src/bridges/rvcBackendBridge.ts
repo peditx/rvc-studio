@@ -254,16 +254,20 @@ export const rvcBackendBridge = {
     dispatch('ckpt.inspect', '/api/models/inspect', {modelPath}),
 
   listRecordings: () => dispatch('recordings.list', '/api/recordings', undefined, 'GET'),
-  saveRecording: (category: string, tags: string, format: string, audioBase64: string) =>
-    dispatch('recordings.save', '/api/recordings', {category, tags, format, audioBase64}),
+  saveRecording: (category: string, tags: string, format: string, audioBase64: string, project: string) =>
+    dispatch('recordings.save', '/api/recordings', {category, tags, format, audioBase64, project}),
   selectRecording: (path: string, selected: boolean) =>
     dispatch('recordings.select', '/api/recordings/select', {path, selected}),
   deleteRecording: (path: string) =>
     dispatch('recordings.delete', '/api/recordings/delete', {path}),
-  updateRecording: (path: string, category: string, tags: string) =>
-    dispatch('recordings.update', '/api/recordings/update', {path, category, tags}),
-  sendRecordingsToDataset: (expName: string, category: string) =>
-    dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category}),
+  updateRecording: (path: string, category: string, tags: string, project: string) =>
+    dispatch('recordings.update', '/api/recordings/update', {path, category, tags, project}),
+  sendRecordingsToDataset: (expName: string, category: string, project: string, allProject: boolean) =>
+    dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category, project, allProject}),
+  changeRecordingsRoot: (path: string, moveExisting: boolean) =>
+    dispatch('recordings.root', '/api/recordings/root', {path, moveExisting}),
+  importRecordings: (paths: string[], project: string, category: string, mode: string) =>
+    dispatch('recordings.import', '/api/recordings/import', {paths, project, category, mode}),
 
   loadGlobalConfig: () => dispatch<GlobalConfigParams>('config.load', '/api/config', undefined, 'GET'),
   saveGlobalConfig: (params: GlobalConfigParams) =>

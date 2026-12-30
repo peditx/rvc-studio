@@ -36,6 +36,7 @@ export function GlobalSettingsView({
     weightUvr5Root: 'assets/pymss_weights',
     indexRoot: 'logs',
     downloadRoot: '',
+    recordingsRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
   });
@@ -319,6 +320,24 @@ export function GlobalSettingsView({
               {tr(
                 'Downloaded staging files go here; voice models download into the Voice Weights Directory above and are recognised from there. The choice is saved and used for later downloads.',
                 'فایل‌های دانلودشده اینجا ذخیره می‌شوند؛ مدل‌های صدا در پوشه‌ی مدل‌های صدا (بالا) دانلود و از همان‌جا شناسایی می‌شوند. این انتخاب ذخیره می‌شود و برای دانلودهای بعدی هم استفاده می‌شود.'
+              )}
+            </p>
+
+            <PathInputField
+              id="cfg-recordings-root"
+              label={tr('Samples & Recordings Folder (recordings_root)', 'پوشه‌ی سمپل‌ها و ضبط‌ها (recordings_root)')}
+              value={config.recordingsRoot ?? ''}
+              placeholder={tr('Empty = data folder / recordings', 'خالی = پوشه‌ی داده / recordings')}
+              onChange={(v) => setConfig((c) => ({...c, recordingsRoot: v}))}
+              onBrowseRequest={async () => {
+                const path = await pickFolder();
+                if (path) setConfig((c) => ({...c, recordingsRoot: path}));
+              }}
+            />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Changing it here only points new recordings at the new folder; existing takes are not moved. In the Recording Studio you can change the folder and explicitly choose to move existing takes there too.',
+                'تغییر اینجا فقط ضبط‌های تازه را به پوشه‌ی جدید می‌برد و ضبط‌های قبلی منتقل نمی‌شوند. در استودیو ضبط می‌توانی پوشه را عوض کنی و صریحاً انتخاب کنی ضبط‌های قبلی هم منتقل شوند.'
               )}
             </p>
 

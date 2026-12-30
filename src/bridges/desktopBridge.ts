@@ -12,6 +12,16 @@ export async function pickFile(extensions?: string[]): Promise<string | null> {
   });
 }
 
+export async function pickFiles(extensions?: string[]): Promise<string[]> {
+  if (!isDesktop) return [];
+  const chosen = await open({
+    multiple: true,
+    directory: false,
+    filters: extensions?.length ? [{name: 'Supported files', extensions}] : undefined,
+  });
+  return Array.isArray(chosen) ? chosen : chosen ? [chosen] : [];
+}
+
 export async function pickFolder(): Promise<string | null> {
   if (!isDesktop) return null;
   return open({multiple: false, directory: true});

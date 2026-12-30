@@ -323,6 +323,7 @@ export interface GlobalConfigParams {
   weightUvr5Root: string;
   indexRoot: string;
   downloadRoot: string;
+  recordingsRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
 }
@@ -466,8 +467,42 @@ export interface RecordingEntry {
   path: string;
   fileName: string;
   category: string;
+  project: string;
   tags: string[];
   selected: boolean;
   createdIso: string;
   sizeLabel: string;
+  durationSeconds: number | null;
+}
+
+export interface VoiceProjectCategory {
+  id: string;
+  labelEn: string;
+  labelFa: string;
+  count: number;
+  seconds: number;
+  selectedSeconds: number;
+}
+
+export interface VoiceProjectPilotItem {
+  id: string;
+  labelEn: string;
+  labelFa: string;
+  targetSeconds: number;
+  seconds: number;
+  done: boolean;
+}
+
+export interface VoiceProjectSummary {
+  id: string;
+  expName: string;
+  titleEn: string;
+  titleFa: string;
+  count: number;
+  totalSeconds: number;
+  selectedSeconds: number;
+  fullTargetMinSeconds: number;
+  fullTargetMaxSeconds: number;
+  categories: VoiceProjectCategory[];
+  pilot: VoiceProjectPilotItem[];
 }

@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Mic, Pause, Play, RefreshCw, Square, Trash2, Upload} from 'lucide-react';
-import {RecordingEntry} from '../../types/rvc';
+import {RecordingEntry, VoiceProjectSummary} from '../../types/rvc';
+import {pickFiles, pickFolder} from '../../bridges/desktopBridge';
 import {BridgeDispatchResult, audioObjectUrl, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {SectionHeader} from '../shared/AudioControls';
 import {useI18n} from '../../i18n/translations';
@@ -13,9 +14,16 @@ interface RecordingStudioViewProps {
 export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: RecordingStudioViewProps) {
   const {tr} = useI18n();
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
-  const [category, setCategory] = useState('session-1');
+  const [category, setCategory] = useState('natural');
   const [tags, setTags] = useState('');
-  const [expName, setExpName] = useState('');
+  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [projects, setProjects] = useState<VoiceProjectSummary[]>([]);
+  const [projectTab, setProjectTab] = useState<string>('singing');
+  const [recordingsRoot, setRecordingsRoot] = useState('');
+  const [rootPath, setRootPath] = useState('');
+  const [moveExisting, setMoveExisting] = useState(false);
+  const [importMode, setImportMode] = useState<'copy' | 'register'>('copy');
+  const [importReport, setImportReport] = useState<{imported: unknown[]; skipped: {source: string; reason: string}[]} | null>(null);
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
   const [lastDataset, setLastDataset] = useState<{expName: string; datasetDir: string} | null>(null);
@@ -59,8 +67,16 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
 
   const refresh = async () => {
     const res = await rvcBackendBridge.listRecordings();
-    const payload = res.payloadPreview as {recordings?: RecordingEntry[]} | undefined;
-    if (res.accepted && payload) setRecordings(payload.recordings ?? []);
+    const payload = res.payloadPreview as {
+      recordings?: RecordingEntry[];
+      projects?: VoiceProjectSummary[];
+      recordingsRoot?: string;
+    } | undefined;
+    if (res.accepted && payload) {
+      setRecordings(payload.recordings ?? []);
+      setProjects(payload.projects ?? []);
+      setRecordingsRoot(payload.recordingsRoot ?? '');
+    }
   };
 
   useEffect(() => {
@@ -163,7 +179,8 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
         category.trim() || 'default',
         tags,
         format,
-        btoa(binary)
+        btoa(binary),
+        projectTab
       );
       onBridgeReceipt(res);
       if (res.accepted) await refresh();
@@ -190,7 +207,8 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
         category.trim() || 'default',
         tags,
         format,
-        btoa(binary)
+        btoa(binary),
+        projectTab
       );
       onBridgeReceipt(res);
       if (res.accepted) await refresh();
@@ -206,8 +224,9 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
     }
   };
 
-  const sendToDataset = async (categoryName: string) => {
-    const res = await rvcBackendBridge.sendRecordingsToDataset(expName.trim(), categoryName);
+  const sendToDataset = async (categoryName: string, allProject = false) => {
+    const res = await rvcBackendBridge.sendRecordingsToDataset(
+      expName.trim(), categoryName, projectTab, allProject);
     onBridgeReceipt(res);
     const payload = res.payloadPreview as {expName?: string; datasetDir?: string} | undefined;
     if (res.accepted && payload?.datasetDir) {
@@ -215,8 +234,47 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
     }
   };
 
-  const categories = Array.from(new Set(recordings.map((entry) => entry.category)));
-  const selectedCount = recordings.filter((entry) => entry.selected).length;
+  const visibleRecordings = recordings.filter((entry) => entry.project === projectTab);
+  const categories = Array.from(new Set(visibleRecordings.map((entry) => entry.category)));
+  const selectedCount = visibleRecordings.filter((entry) => entry.selected).length;
+  const activeProject = projects.find((item) => item.id === projectTab);
+  const formatSeconds = (seconds: number) =>
+    seconds >= 60 ? `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, '0')}` : `${Math.round(seconds)}s`;
+  const switchProject = (next: string) => {
+    setProjectTab(next);
+    const summary = projects.find((item) => item.id === next);
+    if (summary) {
+      setExpName(summary.expName);
+      setCategory(summary.categories[0]?.id ?? 'default');
+    } else {
+      setCategory('session-1');
+    }
+  };
+  const importPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    setBusy(true);
+    try {
+      const res = await rvcBackendBridge.importRecordings(paths, projectTab, category, importMode);
+      onBridgeReceipt(res);
+      const payload = res.payloadPreview as typeof importReport;
+      if (res.accepted && payload) setImportReport(payload);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const applyRecordingsRoot = async () => {
+    if (!rootPath.trim()) return;
+    setBusy(true);
+    try {
+      const res = await rvcBackendBridge.changeRecordingsRoot(rootPath.trim(), moveExisting);
+      onBridgeReceipt(res);
+      setRootPath('');
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
   const inputClass =
     'h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] bg-transparent text-xs';
 
@@ -240,6 +298,132 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
         }
       />
 
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+        <div className="flex flex-wrap gap-2">
+          {projects.map((item) => (
+            <button key={item.id} type="button" onClick={() => switchProject(item.id)}
+              className={`h-10 px-4 rounded-md text-xs font-semibold border ${projectTab === item.id ? 'bg-[#DC4433] text-white border-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+              {tr(item.titleEn, item.titleFa)}
+              {item.id === 'singing' ? tr(' (priority)', ' (اولویت‌دار)') : ''}
+              <span className="opacity-80"> · {formatSeconds(item.totalSeconds)}</span>
+            </button>
+          ))}
+          <button type="button" onClick={() => switchProject('')}
+            className={`h-10 px-4 rounded-md text-xs font-semibold border ${projectTab === '' ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+            {tr('Unassigned / custom', 'بدون پروژه / سفارشی')}
+          </button>
+        </div>
+        <p className="text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
+          {tr(
+            'Two independent models, never mixed: all Singing categories combine into one Singing training dataset -> PeDitX-Singing.pth + index; all Speaking categories combine into one Speaking training dataset -> PeDitX-Speaking.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.',
+            'دو مدل مستقل و هرگز مخلوط‌نشدنی: همه‌ی دسته‌های خوانندگی به یک دیتاست واحد آموزش خوانندگی وصل می‌شوند و خروجی PeDitX-Singing.pth + ایندکس است؛ همه‌ی دسته‌های گفتار هم به یک دیتاست واحد گفتار و خروجی PeDitX-Speaking.pth + ایندکس. دسته‌ها فقط برای مدیریت و کنترل کیفیت‌اند؛ RVC استاندارد لیبل دسته را یاد نمی‌گیرد و هیچ دسته‌ای مدل جدا نمی‌سازد.'
+          )}
+        </p>
+        {activeProject && (
+          <>
+            <div className="space-y-2">
+              <h2 className="font-display text-sm font-semibold">
+                {tr('Pilot checklist — validate the chain first', 'چک‌لیست پایلوت — اول مسیر را اعتبارسنجی کن')}
+              </h2>
+              {activeProject.pilot.map((item) => (
+                <div key={item.id} className="flex items-center gap-3 text-xs">
+                  <span className={item.done ? 'text-emerald-500 font-bold' : 'text-zinc-400'}>{item.done ? '✓' : '○'}</span>
+                  <span className="w-64">{tr(item.labelEn, item.labelFa)}</span>
+                  <span dir="ltr" className="inline-block w-40 h-2 rounded bg-zinc-200 dark:bg-[#242429] overflow-hidden">
+                    <span className="block h-full bg-[#DC4433]" style={{width: `${Math.min(100, (item.seconds / item.targetSeconds) * 100)}%`}} />
+                  </span>
+                  <span dir="ltr" className="font-mono tabular-nums">{formatSeconds(item.seconds)} / {formatSeconds(item.targetSeconds)}</span>
+                </div>
+              ))}
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  `Full target: 30-45 useful minutes. Recorded so far: ${formatSeconds(activeProject.totalSeconds)} (approved/selected: ${formatSeconds(activeProject.selectedSeconds)}).`,
+                  `هدف کامل: ۳۰ تا ۴۵ دقیقه‌ی مفید. تا حالا ضبط شده: ${formatSeconds(activeProject.totalSeconds)} (تأییدشده/انتخاب‌شده: ${formatSeconds(activeProject.selectedSeconds)}).`
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {activeProject.categories.map((item) => (
+                <button key={item.id} type="button" onClick={() => setCategory(item.id)}
+                  className={`px-2.5 py-1.5 rounded-md border text-[11px] ${category === item.id ? 'border-[#DC4433] text-[#DC4433] font-semibold' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+                  {tr(item.labelEn, item.labelFa)} · {formatSeconds(item.seconds)}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        <details className="text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
+          <summary className="cursor-pointer font-semibold text-zinc-700 dark:text-zinc-200">
+            {tr('Recording guide (Scarlett 2i2 + Rode PodMic)', 'راهنمای ضبط (Scarlett 2i2 و Rode PodMic)')}
+          </summary>
+          <p className="pt-2">
+            {tr(
+              'Record dry raw voice: WAV PCM, 48 kHz, 24-bit, mono, 8-15 cm from the mic, peaks around -12 to -6 dBFS, no reverb/delay, no auto-tune, no noise gate or aggressive noise removal, no clipping, same room and distance every take, and always keep the raw original. Honest note: in-app browser recording is usually webm/opus and cannot guarantee 48 kHz / 24-bit WAV; for the real dataset record WAV in your DAW with the Scarlett and import it below. Converting to WAV for training does not restore quality that was never captured.',
+              'صدای خام و خشک ضبط کن: WAV، ‏48kHz، ‏24-bit، مونو، فاصله‌ی ۸ تا ۱۵ سانتی‌متر از میکروفون، پیک حدود ‎-12 تا ‎-6 dBFS، بدون ریورب و دیلی، بدون اتوتیون، بدون گیت و حذف نویز تهاجمی، بدون کلیپینگ، محیط و فاصله در همه‌ی ضبط‌ها ثابت، و فایل خام همیشه حفظ شود. صادقانه: ضبط داخل برنامه معمولاً webm/opus است و 48kHz و 24-bit WAV را تضمین نمی‌کند؛ برای دیتاست واقعی با Scarlett در DAW به‌صورت WAV ضبط و پایین واردش کن. تبدیل به WAV برای آموزش، کیفیتی را که گرفته نشده برنمی‌گرداند.'
+            )}
+          </p>
+        </details>
+        <div className="space-y-2 pt-2 border-t border-zinc-100 dark:border-[#1E1E24]">
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            {tr('Samples & recordings folder:', 'پوشه‌ی سمپل‌ها و ضبط‌ها:')}{' '}
+            <span dir="ltr" className="font-mono">{recordingsRoot}</span>
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <input dir="ltr" value={rootPath} onChange={(e) => setRootPath(e.target.value)}
+              placeholder={tr('New folder path', 'مسیر پوشه‌ی تازه')} className={`${inputClass} w-72 font-mono`} />
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={async () => { const path = await pickFolder(); if (path) setRootPath(path); }}>
+              {tr('Choose folder', 'انتخاب پوشه')}
+            </button>
+            <label className="inline-flex items-center gap-1.5 text-xs">
+              <input type="checkbox" checked={moveExisting} onChange={(e) => setMoveExisting(e.target.checked)} />
+              {tr('Move existing takes there too', 'ضبط‌های قبلی هم منتقل شوند')}
+            </label>
+            <button type="button" disabled={busy || !rootPath.trim()} onClick={() => void applyRecordingsRoot()}
+              className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-40">
+              {tr('Use this folder', 'استفاده از این پوشه')}
+            </button>
+          </div>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            {tr(
+              'If moving is off, existing takes stay in the old folder and only new recordings use the new one; the result message reports exactly what moved or stayed.',
+              'اگر انتقال خاموش باشد ضبط‌های قبلی در پوشه‌ی قبلی می‌مانند و فقط ضبط‌های تازه به پوشه‌ی جدید می‌روند؛ پیام نتیجه دقیقاً می‌گوید چه چیزی منتقل شد و چه چیزی ماند.'
+            )}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <select value={importMode} onChange={(e) => setImportMode(e.target.value as 'copy' | 'register')} className={inputClass}>
+              <option value="copy">{tr('Copy into the app (originals untouched)', 'کپی به برنامه (اصل فایل دست‌نخورده)')}</option>
+              <option value="register">{tr('Register in place (no copy)', 'ثبت در همان محل (بدون کپی)')}</option>
+            </select>
+            <button type="button" disabled={busy} className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold disabled:opacity-40"
+              onClick={async () => void importPaths(await pickFiles(['wav', 'webm', 'ogg', 'mp3', 'm4a']))}>
+              {tr('Import audio files…', 'واردکردن فایل‌های صوتی…')}
+            </button>
+            <button type="button" disabled={busy} className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold disabled:opacity-40"
+              onClick={async () => { const path = await pickFolder(); if (path) void importPaths([path]); }}>
+              {tr('Import a whole folder…', 'واردکردن یک پوشه‌ی کامل…')}
+            </button>
+          </div>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            {tr(
+              'Folder import maps subfolders automatically, e.g. Singing/Low-Register and Speaking/Narration. Originals are copied or registered, never moved.',
+              'واردکردن پوشه زیرپوشه‌ها را خودکار نگاشت می‌کند، مثل Singing/Low-Register و Speaking/Narration. اصل فایل‌ها کپی یا ثبت می‌شوند و هرگز جابه‌جا نمی‌شوند.'
+            )}
+          </p>
+          {importReport && (
+            <div className="text-[11px] space-y-1">
+              <p className="font-semibold">
+                {tr(`Imported ${importReport.imported.length} file(s); skipped ${importReport.skipped.length}.`,
+                    `${importReport.imported.length} فایل وارد شد؛ ${importReport.skipped.length} فایل رد شد.`)}
+              </p>
+              {importReport.skipped.slice(0, 20).map((item, index) => (
+                <p key={index} dir="ltr" className="font-mono text-zinc-500">{item.source} — {item.reason}</p>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-3">
         <div className="flex flex-wrap items-end gap-2">
           <label className="space-y-1">
@@ -254,8 +438,16 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
             </select>
           </label>
           <label className="space-y-1">
-            <span className="text-[11px] font-medium">{tr('Session / category (Persian OK)', 'جلسه / دسته (فارسی هم می‌شود)')}</span>
-            <input value={category} onChange={(e) => setCategory(e.target.value)} className={`${inputClass} block w-44`} />
+            <span className="text-[11px] font-medium">{tr('Category', 'دسته')}</span>
+            {activeProject ? (
+              <select value={category} onChange={(e) => setCategory(e.target.value)} className={`${inputClass} block w-52`}>
+                {activeProject.categories.map((item) => (
+                  <option key={item.id} value={item.id}>{tr(item.labelEn, item.labelFa)}</option>
+                ))}
+              </select>
+            ) : (
+              <input value={category} onChange={(e) => setCategory(e.target.value)} className={`${inputClass} block w-44`} />
+            )}
           </label>
           <label className="space-y-1">
             <span className="text-[11px] font-medium">{tr('Tags (comma separated)', 'برچسب‌ها (با ویرگول)')}</span>
@@ -326,6 +518,19 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
               `ارسال ${selectedCount} ضبط انتخاب‌شده به دیتاست`
             )}
           </button>
+          {activeProject && (
+            <button
+              type="button"
+              disabled={selectedCount === 0}
+              onClick={() => void sendToDataset('', true)}
+              className="h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold disabled:opacity-40"
+            >
+              {tr(
+                `Send approved takes from all categories to the single ${activeProject.expName} dataset`,
+                `ارسال ضبط‌های تأییدشده‌ی همه‌ی دسته‌ها به دیتاست واحد ${activeProject.expName}`
+              )}
+            </button>
+          )}
           <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
             {tr(
               'Takes are converted to WAV for training; then continue straight to the training page. The experiment name must be English letters/numbers/-/_ because the engine uses it in file paths; categories above may be Persian.',
@@ -366,7 +571,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
               </button>
             </div>
             <div className="divide-y divide-zinc-100 dark:divide-[#1E1E24]">
-              {recordings
+              {visibleRecordings
                 .filter((entry) => entry.category === cat)
                 .map((entry) => (
                   <div key={entry.path} className="px-5 py-3 flex flex-wrap items-center gap-3">
@@ -384,6 +589,12 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
                     </label>
                     <span dir="ltr" className="font-mono text-[11px]">{entry.fileName}</span>
                     <span className="text-[11px] text-zinc-500">{entry.sizeLabel}</span>
+                    {entry.durationSeconds != null && (
+                      <span dir="ltr" className="text-[11px] text-zinc-500 font-mono">{formatSeconds(entry.durationSeconds)}</span>
+                    )}
+                    {entry.external && (
+                      <span className="text-[11px] text-zinc-500">{tr('registered in place', 'ثبت‌شده در محل اصلی')}</span>
+                    )}
                     {entry.tags.length > 0 && (
                       <span className="text-[11px] text-zinc-500">{entry.tags.join(' · ')}</span>
                     )}
@@ -410,7 +621,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
                           aria-label={tr('Tags', 'برچسب‌ها')} className={`${inputClass} w-40`} />
                         <button type="button" className="h-9 px-3 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-[11px] font-semibold"
                           onClick={async () => {
-                            const res = await rvcBackendBridge.updateRecording(entry.path, editCategory.trim(), editTags);
+                            const res = await rvcBackendBridge.updateRecording(entry.path, editCategory.trim(), editTags, entry.project);
                             onBridgeReceipt(res);
                             setEditPath('');
                             await refresh();
@@ -429,7 +640,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
                       className="inline-flex items-center gap-1 text-[11px] text-red-500 font-medium"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      {tr('Delete', 'حذف')}
+                      {entry.external ? tr('Unregister', 'لغو ثبت') : tr('Delete', 'حذف')}
                     </button>
                   </div>
                 ))}

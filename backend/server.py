@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import wave
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -143,6 +144,9 @@ def default_config():
         "weightUvr5Root": str(ENGINE_DIR / "assets/pymss_weights"),
         "indexRoot": str(ENGINE_DIR / "logs"),
         "downloadRoot": str(DATA_DIR / "downloads"),
+        # Empty means DATA_DIR/recordings; the user may point samples and
+        # recordings at any folder (see /api/recordings/root).
+        "recordingsRoot": "",
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
     }
 
@@ -150,7 +154,8 @@ def default_config():
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
     "weightRoot": str, "weightUvr5Root": str, "indexRoot": str,
-    "downloadRoot": str, "ffmpegBinaryPath": str, "language": str,
+    "downloadRoot": str, "recordingsRoot": str,
+    "ffmpegBinaryPath": str, "language": str,
 }
 
 
@@ -4603,8 +4608,191 @@ def dependency_cancel(dependency_id: str, body: dict):
 
 RECORDING_EXTENSIONS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
 
+# Two independent voice-clone projects: singing and speaking datasets are
+# never mixed. Each has ready-made categories, a small pilot checklist to
+# validate the recording chain first, and a full target of 30-45 useful
+# minutes. Progress is always computed from the real files on disk.
+VOICE_PROJECTS = {
+    "singing": {
+        "expName": "PeDitX-Singing",
+        "titleEn": "PeDitX Singing",
+        "titleFa": "PeDitX خوانندگی",
+        "categories": [
+            ("natural", "Natural Singing", "خوانندگی طبیعی"),
+            ("low-register", "Low Register", "محدوده‌ی بم"),
+            ("mid-register", "Mid Register", "محدوده‌ی میانی"),
+            ("high-register", "High Register", "محدوده‌ی بالا و اوج"),
+            ("sustained-notes", "Sustained Notes", "نت‌های کشیده"),
+            ("vibrato", "Vibrato", "ویبره"),
+            ("melisma-runs", "Melisma & Runs", "تحریر و ران"),
+            ("falsetto", "Falsetto", "فالستو"),
+            ("chest-voice", "Chest Voice", "صدای سینه‌ای"),
+            ("head-voice", "Head Voice", "صدای سر"),
+            ("belt", "Belt", "بلت و اجرای قدرتمند"),
+            ("soft-singing", "Soft Singing", "خوانندگی آرام"),
+            ("breathiness", "Breathiness", "اجرای نفس‌دار"),
+            ("vocal-fry", "Vocal Fry", "وکال فرای"),
+            ("rap", "Rap", "رپ و اجرای ریتمیک"),
+            ("emotional", "Emotional Singing", "خوانندگی احساسی"),
+            ("rock-metal", "Rock / Metal", "راک و متال"),
+        ],
+        "pilot": [
+            ("natural", "Natural singing", "خوانندگی طبیعی", ["natural"], 30),
+            ("low", "Low register", "محدوده‌ی بم", ["low-register"], 20),
+            ("mid", "Mid register", "محدوده‌ی میانی", ["mid-register"], 20),
+            ("high", "High register", "محدوده‌ی بالا", ["high-register"], 20),
+            ("techniques", "Techniques (runs, vibrato, falsetto, emotional)",
+             "تکنیک‌ها (تحریر، ویبره، فالستو، احساسی)",
+             ["melisma-runs", "vibrato", "falsetto", "emotional"], 60),
+        ],
+    },
+    "speaking": {
+        "expName": "PeDitX-Speaking",
+        "titleEn": "PeDitX Speaking",
+        "titleFa": "PeDitX گفتار و دوبله",
+        "categories": [
+            ("natural-speech", "Natural Speech", "صحبت روزمره"),
+            ("narration", "Narration", "نریشن"),
+            ("documentary", "Documentary", "گویندگی مستند"),
+            ("storytelling", "Storytelling", "داستان‌گویی"),
+            ("commercial", "Commercial", "تبلیغاتی و پرانرژی"),
+            ("neutral-dubbing", "Neutral Dubbing", "دوبله‌ی خنثی"),
+            ("emotional-dubbing", "Emotional Dubbing", "دوبله‌ی احساسی"),
+            ("angry", "Angry", "عصبانیت"),
+            ("sad", "Sad", "غمگین"),
+            ("happy", "Happy", "خوشحال"),
+            ("whispering", "Whispering", "نجوا"),
+            ("shouting", "Shouting", "فریاد"),
+            ("deep-voice", "Deep Voice", "صدای بم"),
+            ("soft-voice", "Soft Voice", "صدای آرام"),
+            ("character-voices", "Character Voices", "شخصیت‌پردازی صوتی"),
+            ("laughing", "Laughing", "خنده‌ی طبیعی"),
+            ("crying", "Crying", "گریه و بغض"),
+            ("breathing", "Breathing", "تنفس طبیعی"),
+        ],
+        "pilot": [
+            ("natural", "Natural speech", "صحبت طبیعی", ["natural-speech"], 45),
+            ("narration", "Narration", "نریشن", ["narration"], 30),
+            ("character-emotion", "Character & emotion (angry, sad, whisper, energetic)",
+             "شخصیت و احساس (عصبانیت، غم، نجوا، پرانرژی)",
+             ["angry", "sad", "whispering", "commercial"], 60),
+        ],
+    },
+}
+VOICE_FULL_TARGET_MIN_SECONDS = 30 * 60
+VOICE_FULL_TARGET_MAX_SECONDS = 45 * 60
+
+
+def valid_voice_project(value):
+    project = str(value or "").strip().lower()
+    if project and project not in VOICE_PROJECTS:
+        raise HTTPException(
+            400, "Unknown voice project; use 'singing', 'speaking' or empty "
+                 "for an unassigned recording")
+    return project
+
+
+def _recording_project_of(path, meta):
+    project = str(meta.get("project") or "").strip().lower()
+    if project in VOICE_PROJECTS:
+        return project
+    try:
+        parts = path.relative_to(recordings_root()).parts
+    except ValueError:
+        return ""
+    if len(parts) >= 3 and parts[0] in VOICE_PROJECTS:
+        return parts[0]
+    return ""
+
+
+_duration_cache = {}
+
+
+def _recording_duration_seconds(path):
+    """Real duration of a take, or None when it cannot be measured.
+
+    WAV is read with the standard library; other formats go through the
+    app's ffprobe when present. Nothing is guessed from file size.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _duration_cache:
+        return _duration_cache[key]
+    duration = None
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as handle:
+                rate = handle.getframerate()
+                if rate:
+                    duration = handle.getnframes() / rate
+        except (wave.Error, EOFError, OSError):
+            duration = None
+    if duration is None:
+        ffmpeg = _ffmpeg_executable()
+        ffprobe = None
+        if ffmpeg:
+            candidate = Path(ffmpeg).with_name(
+                "ffprobe.exe" if os.name == "nt" else "ffprobe")
+            ffprobe = str(candidate) if candidate.is_file() else shutil.which("ffprobe")
+        if ffprobe:
+            try:
+                result = subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "csv=p=0", str(path)],
+                    capture_output=True, text=True, timeout=15, check=False)
+                duration = float((result.stdout or "").strip())
+            except (OSError, ValueError, subprocess.SubprocessError):
+                duration = None
+    if duration is not None and duration < 0:
+        duration = None
+    _duration_cache[key] = duration
+    return duration
+
+
+def _voice_projects_summary(recordings):
+    summary = []
+    for project_id, spec in VOICE_PROJECTS.items():
+        mine = [item for item in recordings if item["project"] == project_id]
+        categories = []
+        for category_id, label_en, label_fa in spec["categories"]:
+            takes = [item for item in mine if item["category"] == category_id]
+            categories.append({
+                "id": category_id, "labelEn": label_en, "labelFa": label_fa,
+                "count": len(takes),
+                "seconds": round(sum(item["durationSeconds"] or 0 for item in takes), 1),
+                "selectedSeconds": round(sum(
+                    item["durationSeconds"] or 0 for item in takes if item["selected"]), 1),
+            })
+        by_category = {item["id"]: item["seconds"] for item in categories}
+        pilot = []
+        for pilot_id, label_en, label_fa, category_ids, target in spec["pilot"]:
+            seconds = round(sum(by_category.get(cid, 0) for cid in category_ids), 1)
+            pilot.append({
+                "id": pilot_id, "labelEn": label_en, "labelFa": label_fa,
+                "targetSeconds": target, "seconds": seconds,
+                "done": seconds >= target,
+            })
+        summary.append({
+            "id": project_id, "expName": spec["expName"],
+            "titleEn": spec["titleEn"], "titleFa": spec["titleFa"],
+            "count": len(mine),
+            "totalSeconds": round(sum(item["durationSeconds"] or 0 for item in mine), 1),
+            "selectedSeconds": round(sum(
+                item["durationSeconds"] or 0 for item in mine if item["selected"]), 1),
+            "fullTargetMinSeconds": VOICE_FULL_TARGET_MIN_SECONDS,
+            "fullTargetMaxSeconds": VOICE_FULL_TARGET_MAX_SECONDS,
+            "categories": categories, "pilot": pilot,
+        })
+    return summary
+
 
 def recordings_root():
+    configured = str(CONFIG.get("recordingsRoot") or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
     return (DATA_DIR / "recordings").resolve()
 
 
@@ -4629,9 +4817,16 @@ def _save_recordings_index(index):
 def _recording_path(value):
     root = recordings_root()
     path = Path(value).expanduser().resolve()
-    if root not in path.parents or path.suffix.lower() not in RECORDING_EXTENSIONS:
+    if path.suffix.lower() not in RECORDING_EXTENSIONS:
         raise HTTPException(403, "Recording path is outside the recordings folder")
-    return path
+    if root in path.parents:
+        return path
+    # A take registered in place (scanned from the user's own folder,
+    # never copied) is reachable only through its index entry.
+    meta = _recordings_index().get(str(path), {})
+    if meta.get("external"):
+        return path
+    raise HTTPException(403, "Recording path is outside the recordings folder")
 
 
 def valid_category(value):
@@ -4649,7 +4844,9 @@ def valid_category(value):
 
 
 def save_recording(body):
-    params = parse_body({"category": str, "tags": str, "format": str, "audioBase64": str}, body)
+    params = parse_body({"category": str, "tags": str, "format": str,
+                         "audioBase64": str, "project": str}, body)
+    project = valid_voice_project(params["project"])
     category = valid_category(params["category"])
     extension = "." + params["format"].strip().lower().lstrip(".")
     if extension not in RECORDING_EXTENSIONS:
@@ -4660,7 +4857,9 @@ def save_recording(body):
         raise HTTPException(400, "audioBase64 is not valid base64") from error
     if not audio or len(audio) > 100 * 1024 * 1024:
         raise HTTPException(400, "Recording is empty or larger than 100 MB")
-    folder = recordings_root() / category
+    # Template projects keep their own tree (recordings/singing/<category>)
+    # so a singing take can never silently land in the speaking dataset.
+    folder = recordings_root() / project / category if project else recordings_root() / category
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = folder / f"take-{stamp}-{uuid.uuid4().hex[:6]}{extension}"
@@ -4668,10 +4867,13 @@ def save_recording(body):
     index = _recordings_index()
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index[str(path)] = {"category": category, "tags": tags, "selected": False,
-                        "createdIso": utc_now()}
+                        "project": project, "createdIso": utc_now()}
     _save_recordings_index(index)
-    LOGGER.info("Recording saved: %s (%d bytes, category %s)", path, len(audio), category)
-    return {"path": str(path), "category": category, "tags": tags, "sizeBytes": len(audio)}
+    LOGGER.info("Recording saved: %s (%d bytes, project %s, category %s)",
+                path, len(audio), project or "-", category)
+    return {"path": str(path), "category": category, "tags": tags,
+            "project": project, "sizeBytes": len(audio),
+            "durationSeconds": _recording_duration_seconds(path)}
 
 
 def list_recordings():
@@ -4685,14 +4887,39 @@ def list_recordings():
                 recordings.append({
                     "path": str(path), "fileName": path.name,
                     "category": meta.get("category", path.parent.name),
+                    "project": _recording_project_of(path, meta),
                     "tags": meta.get("tags", []),
                     "selected": bool(meta.get("selected", False)),
                     "createdIso": meta.get("createdIso", ""),
                     "sizeLabel": _size_label(path.stat().st_size),
+                    "durationSeconds": _recording_duration_seconds(path),
+                    "external": False,
                 })
+    # Takes registered in place from the user's own folders: listed and
+    # usable for training, but the files stay exactly where they are.
+    known = {item["path"] for item in recordings}
+    for key, meta in sorted(index.items()):
+        if not meta.get("external") or key in known:
+            continue
+        path = Path(key)
+        if not path.is_file() or path.suffix.lower() not in RECORDING_EXTENSIONS:
+            continue
+        recordings.append({
+            "path": str(path), "fileName": path.name,
+            "category": meta.get("category", path.parent.name),
+            "project": _recording_project_of(path, meta),
+            "tags": meta.get("tags", []),
+            "selected": bool(meta.get("selected", False)),
+            "createdIso": meta.get("createdIso", ""),
+            "sizeLabel": _size_label(path.stat().st_size),
+            "durationSeconds": _recording_duration_seconds(path),
+            "external": True,
+        })
     categories = sorted({item["category"] for item in recordings})
     return {"recordings": recordings, "categories": categories,
-            "selectedCount": sum(1 for item in recordings if item["selected"])}
+            "selectedCount": sum(1 for item in recordings if item["selected"]),
+            "projects": _voice_projects_summary(recordings),
+            "recordingsRoot": str(root)}
 
 
 def select_recording(body):
@@ -4710,44 +4937,64 @@ def select_recording(body):
 def delete_recording(body):
     params = parse_body({"path": str}, body)
     path = _recording_path(params["path"])
-    path.unlink(missing_ok=True)
     index = _recordings_index()
-    index.pop(str(path), None)
+    meta = index.pop(str(path), {})
+    external = bool(meta.get("external"))
+    if not external:
+        path.unlink(missing_ok=True)
+    # An external take is only unregistered; the user's raw file is never
+    # deleted by the app.
     _save_recordings_index(index)
-    LOGGER.info("Recording deleted: %s", path)
-    return {"path": str(path), "deleted": True}
+    LOGGER.info("Recording %s: %s", "unregistered" if external else "deleted", path)
+    return {"path": str(path), "deleted": not external, "unregistered": external}
 
 
 def update_recording(body):
-    """Edit a take's category (moves the file) and/or tags."""
-    params = parse_body({"path": str, "category": str, "tags": str}, body)
+    """Edit a take's project/category (moves the file) and/or tags."""
+    params = parse_body({"path": str, "category": str, "tags": str,
+                         "project": str}, body)
     path = _recording_path(params["path"])
     if not path.is_file():
         raise HTTPException(404, f"Recording not found: {params['path']}")
+    project = valid_voice_project(params["project"])
     category = valid_category(params["category"])
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index = _recordings_index()
     meta = index.pop(str(path), {})
-    if category != path.parent.name:
-        folder = recordings_root() / category
+    folder = recordings_root() / project / category if project else recordings_root() / category
+    if meta.get("external"):
+        # Registered in place: only the label changes, the file never moves.
+        folder = path.parent
+    if folder != path.parent:
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / path.name
         if target.exists():
             target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
         path.rename(target)
         path = target
-    meta.update({"category": category, "tags": tags})
+    meta.update({"category": category, "tags": tags, "project": project})
     meta.setdefault("selected", False)
     index[str(path)] = meta
     _save_recordings_index(index)
-    return {"path": str(path), "category": category, "tags": tags}
+    return {"path": str(path), "category": category, "tags": tags,
+            "project": project}
 
 
 def send_recordings_to_dataset(body):
-    """Copy selected takes (or one category) into a training dataset folder."""
-    params = parse_body({"expName": str, "category": str}, body)
+    """Copy takes into a training dataset folder.
+
+    Singing and speaking are separate models with separate datasets: a
+    dataset is built from one voice project only, and a selection spanning
+    both projects is refused instead of silently mixing them.
+    """
+    params = parse_body({"expName": str, "category": str, "project": str,
+                         "allProject": bool}, body)
+    project = valid_voice_project(params["project"])
+    exp_raw = params["expName"].strip()
+    if not exp_raw and project:
+        exp_raw = VOICE_PROJECTS[project]["expName"]
     try:
-        exp_name = valid_name(params["expName"].strip(), "expName")
+        exp_name = valid_name(exp_raw, "expName")
     except HTTPException:
         raise HTTPException(
             400,
@@ -4756,10 +5003,35 @@ def send_recordings_to_dataset(body):
             "where Persian names break upstream tools). The recording "
             "category itself may be Persian.") from None
     listing = list_recordings()["recordings"]
-    if params["category"].strip():
-        chosen = [item for item in listing if item["category"] == params["category"].strip()]
+    if params["allProject"]:
+        if not project:
+            raise HTTPException(
+                400, "Choose the Singing or Speaking project first; a whole "
+                     "dataset is built from one project only")
+        # Categories are organisation and quality control only, never
+        # training labels: the approved (selected) takes from every
+        # category of this one model combine into its single dataset.
+        chosen = [item for item in listing
+                  if item["project"] == project and item["selected"]]
+        if not chosen:
+            raise HTTPException(
+                400, "No approved takes in this project yet: tick the good "
+                     "takes across its categories first, then send them "
+                     "together to the single training dataset")
+    elif params["category"].strip():
+        chosen = [item for item in listing
+                  if item["category"] == params["category"].strip()
+                  and (not project or item["project"] == project)]
     else:
-        chosen = [item for item in listing if item["selected"]]
+        chosen = [item for item in listing if item["selected"]
+                  and (not project or item["project"] == project)]
+    projects_present = {item["project"] for item in chosen if item["project"]}
+    if len(projects_present) > 1:
+        raise HTTPException(
+            400,
+            "Singing and speaking takes are selected together. They are two "
+            "separate models (PeDitX-Singing and PeDitX-Speaking) and must "
+            "never share one dataset; send each project separately.")
     if not chosen:
         raise HTTPException(400, "No recordings chosen: select takes or give a category first")
     dataset_dir = (DATA_DIR / "datasets" / exp_name).resolve()
@@ -4778,7 +5050,214 @@ def send_recordings_to_dataset(body):
         copied.append(str(target))
     LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
     return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied,
-            "format": "wav"}
+            "format": "wav", "project": project,
+            "totalSeconds": round(sum(
+                item["durationSeconds"] or 0 for item in chosen), 1)}
+
+
+def change_recordings_root(body):
+    """Point samples/recordings at a user-chosen folder.
+
+    Existing takes move only when the user explicitly asks; otherwise they
+    stay in the old folder and the report says so plainly. External
+    registered takes are never moved either way.
+    """
+    params = parse_body({"path": str, "moveExisting": bool}, body)
+    raw = params["path"].strip()
+    if not raw:
+        raise HTTPException(400, "Choose a folder for samples and recordings first")
+    new_root = Path(raw).expanduser().resolve()
+    old_root = recordings_root()
+    if new_root == old_root:
+        return {"recordingsRoot": str(new_root), "moved": 0, "leftBehind": 0,
+                "unchanged": True}
+    if old_root in new_root.parents or new_root in old_root.parents:
+        raise HTTPException(
+            400, "The new recordings folder must not be inside the current "
+                 "one or contain it; choose a separate folder")
+    try:
+        new_root.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise HTTPException(
+            400, f"Cannot create the recordings folder {new_root}: {error}") from error
+    index = _recordings_index()
+    moved = 0
+    left_behind = 0
+    renamed = []
+    if old_root.is_dir():
+        takes = [path for path in sorted(old_root.rglob("*"))
+                 if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS]
+        if params["moveExisting"]:
+            new_index_path = new_root / "index.json"
+            merged = {}
+            if new_index_path.is_file():
+                try:
+                    data = json.loads(new_index_path.read_text(encoding="utf-8"))
+                    if type(data) is dict:
+                        merged = data
+                except (OSError, ValueError):
+                    merged = {}
+            for path in takes:
+                target = new_root / path.relative_to(old_root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target = target.with_name(
+                        f"{target.stem}-{uuid.uuid4().hex[:6]}{target.suffix}")
+                    renamed.append(str(target))
+                shutil.copy2(path, target)
+                meta = index.pop(str(path), {})
+                merged[str(target)] = meta
+                path.unlink()
+                moved += 1
+            # External registrations survive the move untouched.
+            for key, meta in index.items():
+                if meta.get("external"):
+                    merged.setdefault(key, meta)
+            (new_root / "index.json").write_text(
+                json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            left_behind = len(takes)
+    value = copy.deepcopy(CONFIG)
+    value["recordingsRoot"] = str(new_root)
+    save_config(value)
+    LOGGER.info("Recordings root %s -> %s (moved %d, left behind %d)",
+                old_root, new_root, moved, left_behind)
+    return {"recordingsRoot": str(new_root), "previousRoot": str(old_root),
+            "moved": moved, "leftBehind": left_behind, "renamed": renamed,
+            "unchanged": False}
+
+
+def _normalise_folder_name(value):
+    return re.sub(r"[^a-z0-9]+", "-", str(value).strip().lower()).strip("-")
+
+
+def _category_aliases(project):
+    aliases = {}
+    for category_id, label_en, _label_fa in VOICE_PROJECTS[project]["categories"]:
+        names = {category_id, _normalise_folder_name(label_en)}
+        for suffix in ("-voice", "-singing", "-speech", "-dubbing", "-notes"):
+            if category_id.endswith(suffix):
+                names.add(category_id[:-len(suffix)])
+        for name in names:
+            aliases.setdefault(name, category_id)
+    return aliases
+
+
+def _infer_project_category(path, base, fallback_project, fallback_category):
+    """Map a file's folders to a Singing/Speaking category when possible.
+
+    Understands trees like 01-Original-Recordings/Singing/Low-Register/…
+    and Speaking/Narration/…; otherwise falls back to the chosen project
+    and the parent folder name.
+    """
+    try:
+        parts = list(path.relative_to(base).parts[:-1])
+    except ValueError:
+        parts = list(path.parts[:-1])
+    normalised = [_normalise_folder_name(part) for part in parts]
+    for position, part in enumerate(normalised):
+        if part in VOICE_PROJECTS:
+            project = part
+            aliases = _category_aliases(project)
+            for later in normalised[position + 1:]:
+                if later in aliases:
+                    return project, aliases[later]
+            return project, fallback_category or (
+                parts[-1] if parts else "default")
+    project = fallback_project
+    if project:
+        aliases = _category_aliases(project)
+        for part in reversed(normalised):
+            if part in aliases:
+                return project, aliases[part]
+    category = fallback_category or (parts[-1] if parts else "default")
+    return project, category
+
+
+def import_recordings(body):
+    """Bring samples in from elsewhere: files or whole folders.
+
+    Copy mode copies into the recordings root (the raw original is never
+    moved or touched); register mode scans in place and only records the
+    path. Every file is reported as imported or skipped with a reason.
+    """
+    params = parse_body({"paths": list, "project": str, "category": str,
+                         "mode": str}, body)
+    fallback_project = valid_voice_project(params["project"])
+    fallback_category = params["category"].strip()
+    mode = params["mode"].strip().lower()
+    if mode not in {"copy", "register"}:
+        raise HTTPException(400, "Import mode must be 'copy' or 'register'")
+    if not params["paths"] or not all(type(item) is str for item in params["paths"]):
+        raise HTTPException(400, "Choose at least one audio file or folder to import")
+    candidates = []
+    skipped = []
+    for raw in params["paths"]:
+        source = Path(raw).expanduser()
+        if source.is_dir():
+            base = source.resolve()
+            for path in sorted(base.rglob("*")):
+                if path.is_file():
+                    candidates.append((path, base))
+        elif source.is_file():
+            candidates.append((source.resolve(), source.resolve().parent))
+        else:
+            skipped.append({"source": raw, "reason": "not found"})
+    if len(candidates) > 2000:
+        raise HTTPException(
+            400, f"That selection has {len(candidates)} files; import at most "
+                 "2000 at a time so the report stays readable")
+    index = _recordings_index()
+    imported = []
+    for path, base in candidates:
+        if path.suffix.lower() not in RECORDING_EXTENSIONS:
+            skipped.append({"source": str(path),
+                            "reason": f"unsupported format {path.suffix or '(none)'}"})
+            continue
+        if not path.stat().st_size:
+            skipped.append({"source": str(path), "reason": "empty file"})
+            continue
+        project, category = _infer_project_category(
+            path, base, fallback_project, fallback_category)
+        try:
+            category = valid_category(category)
+        except HTTPException:
+            skipped.append({"source": str(path),
+                            "reason": f"unusable category name {category!r}"})
+            continue
+        if mode == "register":
+            if str(path) in index:
+                skipped.append({"source": str(path), "reason": "already registered"})
+                continue
+            index[str(path)] = {"category": category, "tags": [],
+                                "selected": False, "project": project,
+                                "external": True, "createdIso": utc_now()}
+            imported.append({"source": str(path), "path": str(path),
+                             "project": project, "category": category,
+                             "mode": mode})
+            continue
+        folder = (recordings_root() / project / category if project
+                  else recordings_root() / category)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / path.name
+        if target.exists() and target.stat().st_size == path.stat().st_size:
+            skipped.append({"source": str(path),
+                            "reason": "already imported (same name and size)"})
+            continue
+        if target.exists():
+            target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
+        shutil.copy2(path, target)
+        index[str(target)] = {"category": category, "tags": [],
+                              "selected": False, "project": project,
+                              "createdIso": utc_now()}
+        imported.append({"source": str(path), "path": str(target),
+                         "project": project, "category": category,
+                         "mode": mode})
+    _save_recordings_index(index)
+    LOGGER.info("Recordings import (%s): %d imported, %d skipped",
+                mode, len(imported), len(skipped))
+    return {"imported": imported, "skipped": skipped, "mode": mode,
+            "recordingsRoot": str(recordings_root())}
 
 
 @app.get("/api/recordings")
@@ -4811,6 +5290,18 @@ def recordings_update(body: dict):
 def recordings_send(body: dict):
     return envelope("recordings.dataset", "Recordings copied to training dataset",
                     send_recordings_to_dataset(body))
+
+
+@app.post("/api/recordings/root")
+def recordings_root_change(body: dict):
+    return envelope("recordings.root", "Recordings folder changed",
+                    change_recordings_root(body))
+
+
+@app.post("/api/recordings/import")
+def recordings_import(body: dict):
+    return envelope("recordings.import", "Recordings imported",
+                    import_recordings(body))
 
 
 @app.get("/api/config")

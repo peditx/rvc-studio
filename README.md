@@ -73,7 +73,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 - **Guided start** — the app opens on a step-by-step path (install dependencies → download a model → record your voice → train your clone → separate a song → convert the vocal → final mix) with each step's real status from the backend and a button to that section; advanced tools (model workshop, real-time, settings) sit in their own quieter menu group, and every section has a next-step button.
 - **Dependencies** — **Install all required** installs every required pack in order with live progress and cancel (optional/GPU packs stay opt-in). All 24 pretrained variants (v1/v2, F0/no-F0) download from the official upstream Hugging Face repository; hand-placed files are recognised and never re-downloaded. Model downloads from a Hugging Face repo let you pick which files to fetch, with progress and cancel. File downloads are accepted only from allowlisted hosts (Hugging Face and its CDN, GitHub and its release/raw hosts); Python packages come from PyPI / the PyTorch index.
 - **Real-time** — pick the model and speaker from the scanned list, change pitch/formant/index rate/gate/mix/noise reduction live while streaming, see an estimated latency breakdown (block + crossfade + measured inference), and optionally record the converted output to WAV. The upstream VST plugin is a separate Windows C++ project and is **not** integrated yet.
-- **Recording studio** — microphone selection, level meter, timer, pause/resume, per-take category/tag editing, and audio file import. Categories may be Persian; the training experiment name stays English letters/numbers/`-`/`_` because the engine uses it in file paths.
+- **Recording studio** — microphone selection, level meter, timer, pause/resume, per-take category/tag editing, and audio file import. Two independent voice projects are built in: **PeDitX Singing** (priority) and **PeDitX Speaking**, each with ready-made categories, a pilot checklist, real recorded-duration progress toward 30-45 useful minutes, and a recording guide. Categories only organise quality control — standard RVC does not learn category labels: all approved takes of one model combine into its single training dataset (`PeDitX-Singing` / `PeDitX-Speaking` -> one `.pth` + index), and singing/speaking can never share a dataset. The samples/recordings folder can be changed (moving existing takes only when explicitly chosen), and samples can be imported from files or whole folders (subfolders like `Singing/Low-Register` map automatically) by copy or by registering in place without copying; originals are never moved, and every import reports what was skipped and why.
 
 ---
 
@@ -152,7 +152,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (84 tests)
+# Backend tests (88 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting
