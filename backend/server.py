@@ -4990,9 +4990,11 @@ def send_recordings_to_dataset(body):
     params = parse_body({"expName": str, "category": str, "project": str,
                          "allProject": bool}, body)
     project = valid_voice_project(params["project"])
-    # Selection checks come before the experiment-name check: when singing
-    # and speaking takes are mixed, that is the real problem the user must
-    # see, even if the experiment name is also missing or invalid.
+    # Validation order is fixed: first the singing/speaking mix check,
+    # then the experiment-name check, then the empty-selection check.
+    # When singing and speaking takes are mixed, that is the real problem
+    # the user must see, even if the experiment name is also invalid; and
+    # an invalid experiment name is reported before an empty selection.
     listing = list_recordings()["recordings"]
     if params["allProject"]:
         if not project:
@@ -5004,11 +5006,6 @@ def send_recordings_to_dataset(body):
         # category of this one model combine into its single dataset.
         chosen = [item for item in listing
                   if item["project"] == project and item["selected"]]
-        if not chosen:
-            raise HTTPException(
-                400, "No approved takes in this project yet: tick the good "
-                     "takes across its categories first, then send them "
-                     "together to the single training dataset")
     elif params["category"].strip():
         chosen = [item for item in listing
                   if item["category"] == params["category"].strip()
@@ -5023,8 +5020,6 @@ def send_recordings_to_dataset(body):
             "Singing and speaking takes are selected together. They are two "
             "separate models (PeDitX-Singing and PeDitX-Speaking) and must "
             "never share one dataset; send each project separately.")
-    if not chosen:
-        raise HTTPException(400, "No recordings chosen: select takes or give a category first")
     exp_raw = params["expName"].strip()
     if not exp_raw and project:
         exp_raw = VOICE_PROJECTS[project]["expName"]
@@ -5037,6 +5032,13 @@ def send_recordings_to_dataset(body):
             "or dash (the training engine uses it in file paths and logs, "
             "where Persian names break upstream tools). The recording "
             "category itself may be Persian.") from None
+    if not chosen:
+        if params["allProject"]:
+            raise HTTPException(
+                400, "No approved takes in this project yet: tick the good "
+                     "takes across its categories first, then send them "
+                     "together to the single training dataset")
+        raise HTTPException(400, "No recordings chosen: select takes or give a category first")
     dataset_dir = (DATA_DIR / "datasets" / exp_name).resolve()
     dataset_dir.mkdir(parents=True, exist_ok=True)
     copied = []
