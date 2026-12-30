@@ -31,6 +31,7 @@ interface VoiceConversionViewProps {
   orbMode: OrbOperationMode;
   onOrbModeChange: (mode: OrbOperationMode) => void;
   theme: 'dark' | 'light';
+  onSendToMix?: (vocalPath: string) => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -139,6 +140,7 @@ export function VoiceConversionView({
   orbMode,
   onOrbModeChange,
   theme,
+  onSendToMix,
 }: VoiceConversionViewProps) {
   const {locale, tr} = useI18n();
   const [mode, setMode] = useState<'single' | 'batch'>('single');
@@ -479,6 +481,15 @@ export function VoiceConversionView({
                   }
                 />
               </div>
+              {onSendToMix && outputPath && (
+                <button
+                  type="button"
+                  onClick={() => onSendToMix(outputPath)}
+                  className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  <span>{tr('Send converted vocal to Final Mix', 'ارسال وکال تبدیل‌شده به میکس نهایی')}</span>
+                </button>
+              )}
             </div>
           </div>
 

@@ -60,7 +60,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 - Dry, clean, consistent recordings beat long messy ones — noise and reverb hurt quality.
 - Train one profile per singer; blending timbres is only possible via **Model Merge** in the Model Workshop.
-- For full songs: separate the backing track with PyMSS first, convert the vocal stem, then mix it back with the instrumental.
+- For full songs: separate the backing track with PyMSS first, convert the vocal stem, then use **Final Mix** inside the app to lay the converted vocal over the instrumental and export the finished song — no DAW needed.
 
 ---
 
@@ -69,6 +69,8 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 - **One-click training** — preprocessing → feature extraction → training → index as one chain with stage/epoch progress, log and Stop. **Multi-speaker training** follows upstream: one `Name_ID_Repeat` subfolder per speaker (ID 0–109), repeat weighting, and a separate retrieval index per speaker.
 - **Model workshop** — inspect and edit a model's embedded info, check real A/B compatibility (version, sample rate, F0, config and tensor shapes) before merging, and import / rename / delete local models. ONNX export requires the optional `onnx-export` dependency and the result is verified with the ONNX checker.
 - **Conversion** — recursive batch conversion that preserves folder structure with per-file results, a chosen output folder for single conversion, real waveform and duration decoded from the actual files, and progress/cancel for single conversion and separation.
+- **Final Mix** — the converted cloned vocal is laid over the instrumental stem inside the app (FFmpeg): both stems align to 48 kHz stereo, vocal/music loudness adjust in real dB, an optional gentle limiter prevents clipping, output lasts as long as the longer stem, and WAV/MP3/FLAC export never overwrites an existing file. The instrumental arrives prefilled from Audio Separation and the converted vocal from Voice Conversion, with preview playback and progress/cancel.
+- **Guided start** — the app opens on a step-by-step path (install dependencies → download a model → record your voice → train your clone → separate a song → convert the vocal → final mix) with each step's real status from the backend and a button to that section; advanced tools (model workshop, real-time, settings) sit in their own quieter menu group, and every section has a next-step button.
 - **Dependencies** — **Install all required** installs every required pack in order with live progress and cancel (optional/GPU packs stay opt-in). All 24 pretrained variants (v1/v2, F0/no-F0) download from the official upstream Hugging Face repository; hand-placed files are recognised and never re-downloaded. Model downloads from a Hugging Face repo let you pick which files to fetch, with progress and cancel. File downloads are accepted only from allowlisted hosts (Hugging Face and its CDN, GitHub and its release/raw hosts); Python packages come from PyPI / the PyTorch index.
 - **Real-time** — pick the model and speaker from the scanned list, change pitch/formant/index rate/gate/mix/noise reduction live while streaming, see an estimated latency breakdown (block + crossfade + measured inference), and optionally record the converted output to WAV. The upstream VST plugin is a separate Windows C++ project and is **not** integrated yet.
 - **Recording studio** — microphone selection, level meter, timer, pause/resume, per-take category/tag editing, and audio file import. Categories may be Persian; the training experiment name stays English letters/numbers/`-`/`_` because the engine uses it in file paths.
@@ -150,7 +152,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (81 tests)
+# Backend tests (84 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

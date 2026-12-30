@@ -1974,6 +1974,101 @@ class SyncRegressionTests(unittest.TestCase):
                 self.assertEqual(handle.getnframes(), 400)
                 self.assertEqual(handle.getframerate(), 40000)
 
+    def mix_params(self, root, **changes):
+        params = {
+            "vocalPath": str(root / "vocal_rvc.wav"),
+            "instrumentalPath": str(root / "song_instrumental.wav"),
+            "outputDir": str(root / "mixes"), "outputName": "",
+            "vocalGainDb": 2.5, "instrumentalGainDb": -3,
+            "outputFormat": "mp3", "preventClipping": True,
+        }
+        params.update(changes)
+        return params
+
+    def test_final_mix_builds_aligned_limited_longest_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "vocal_rvc.wav").write_bytes(b"vocal")
+            (root / "song_instrumental.wav").write_bytes(b"music")
+            seen = {}
+            def fake_run(command, **kwargs):
+                seen["command"] = command
+                Path(command[-1]).write_bytes(b"mixed")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            with mock.patch.object(server, "_ffmpeg_executable", return_value="ffmpeg"), \
+                 mock.patch.object(server.subprocess, "run", fake_run):
+                result = server.mix_audio(self.mix_params(root))
+            command = seen["command"]
+            graph = command[command.index("-filter_complex") + 1]
+            # Both stems aligned to 48 kHz stereo, real dB gains applied,
+            # output lasts as long as the longer stem, limiter guards peaks.
+            self.assertEqual(graph.count("aresample=48000"), 2)
+            self.assertEqual(graph.count("channel_layouts=stereo"), 2)
+            self.assertIn("volume=2.50dB", graph)
+            self.assertIn("volume=-3.00dB", graph)
+            self.assertIn("amix=inputs=2:duration=longest", graph)
+            self.assertIn("normalize=0", graph)
+            self.assertIn("alimiter=limit=0.95", graph)
+            self.assertIn("libmp3lame", command)
+            output_path = Path(result["outputPath"])
+            self.assertEqual(output_path.parent, (root / "mixes").resolve())
+            self.assertTrue(output_path.is_file())
+            # Limiter off means no limiter in the graph (user's choice).
+            with mock.patch.object(server, "_ffmpeg_executable", return_value="ffmpeg"):
+                plain = server.mix_command(
+                    self.mix_params(root, preventClipping=False, outputFormat="wav"),
+                    root / "vocal_rvc.wav", root / "song_instrumental.wav",
+                    root / "out.wav")
+            self.assertNotIn("alimiter", plain[plain.index("-filter_complex") + 1])
+            self.assertIn("pcm_s16le", plain)
+
+    def test_final_mix_errors_are_readable_before_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "vocal_rvc.wav").write_bytes(b"vocal")
+            (root / "song_instrumental.wav").write_bytes(b"music")
+            with mock.patch.object(server, "_ffmpeg_executable", return_value="ffmpeg"):
+                with self.assertRaises(server.HTTPException) as missing:
+                    server.validate_mix(self.mix_params(
+                        root, instrumentalPath=str(root / "nope.wav")))
+                self.assertEqual(missing.exception.status_code, 404)
+                with self.assertRaises(server.HTTPException) as bad_format:
+                    server.validate_mix(self.mix_params(root, outputFormat="m4a"))
+                self.assertEqual(bad_format.exception.status_code, 400)
+                with self.assertRaises(server.HTTPException) as bad_gain:
+                    server.validate_mix(self.mix_params(root, vocalGainDb=20))
+                self.assertEqual(bad_gain.exception.status_code, 400)
+                with self.assertRaises(server.HTTPException) as same_file:
+                    server.validate_mix(self.mix_params(
+                        root, instrumentalPath=str(root / "vocal_rvc.wav")))
+                self.assertEqual(same_file.exception.status_code, 400)
+            with mock.patch.object(server, "_ffmpeg_executable", return_value=None):
+                with self.assertRaises(server.HTTPException) as no_ffmpeg:
+                    server.validate_mix(self.mix_params(root))
+                self.assertEqual(no_ffmpeg.exception.status_code, 409)
+                self.assertIn("FFmpeg is not installed", no_ffmpeg.exception.detail)
+
+    def test_final_mix_endpoint_launches_cancellable_task(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "vocal_rvc.wav").write_bytes(b"vocal")
+            (root / "song_instrumental.wav").write_bytes(b"music")
+            (root / "tasks").mkdir()
+            with mock.patch.object(server, "_ffmpeg_executable", return_value="ffmpeg"), \
+                 mock.patch.object(server, "ensure_dirs", lambda: None), \
+                 mock.patch.object(server, "DATA_DIR", root), \
+                 mock.patch.object(server, "launch_task",
+                                   return_value={"taskId": "mix.final"}) as launch:
+                result = server.final_mix(self.mix_params(root))
+            self.assertEqual(result["actionId"], "mix.final")
+            key, commands = launch.call_args.args[0], launch.call_args.args[1]
+            self.assertEqual(key, "mix.final")
+            self.assertIn("--mix-worker", commands[0])
+            # The worker entry point routes to the mix worker.
+            with mock.patch.object(server, "mix_worker", return_value=0) as worker:
+                self.assertEqual(server._worker_main(["server.py", "--mix-worker", "r.json"]), 0)
+            worker.assert_called_once_with("r.json")
+
 
 if __name__ == "__main__":
     unittest.main()

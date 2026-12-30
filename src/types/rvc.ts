@@ -1,7 +1,9 @@
 export type WorkspaceSectionId =
+  | 'start'
   | 'voice-conversion'
   | 'realtime'
   | 'audio-separation'
+  | 'final-mix'
   | 'training-pipeline'
   | 'recording-studio'
   | 'model-workshop'
@@ -128,6 +130,19 @@ export interface Uvr5Params {
   vocalsOutputDir: string;
   instrumentalOutputDir: string;
   outputFormat: AudioOutputFormat;
+}
+
+export type MixOutputFormat = 'wav' | 'mp3' | 'flac';
+
+export interface FinalMixParams {
+  vocalPath: string;
+  instrumentalPath: string;
+  outputDir: string;
+  outputName: string;
+  vocalGainDb: number;
+  instrumentalGainDb: number;
+  outputFormat: MixOutputFormat;
+  preventClipping: boolean;
 }
 
 export interface Uvr5ModelStatus {

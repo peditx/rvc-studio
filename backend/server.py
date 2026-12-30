@@ -382,6 +382,15 @@ UVR_SCHEMA = {
     "inputDir": str, "inputFiles": list, "modelName": str, "vocalsOutputDir": str,
     "instrumentalOutputDir": str, "outputFormat": str,
 }
+# Final mix: the converted (cloned) vocal laid over the instrumental stem,
+# so a finished song comes out of the app without a DAW. Gains are real
+# decibel offsets applied by ffmpeg; preventClipping adds a limiter.
+MIX_SCHEMA = {
+    "vocalPath": str, "instrumentalPath": str, "outputDir": str, "outputName": str,
+    "vocalGainDb": (int, float), "instrumentalGainDb": (int, float),
+    "outputFormat": str, "preventClipping": bool,
+}
+MIX_FORMATS = {"wav", "mp3", "flac"}
 PREPROCESS_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
@@ -2385,7 +2394,7 @@ def uvr5_download_model(body: dict):
 
 
 SEPARATION_STATE = {"state": "idle", "percent": None, "detail": "",
-                    "results": [], "outputs": [], "error": "", "processed": 0}
+                    "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0}
 SEPARATION_LOCK = threading.Lock()
 SEPARATION_THREAD = None
 
@@ -2438,18 +2447,22 @@ def _run_separation(params, model_id):
             raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
         input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
         outputs = []
+        pairs = []
         for input_path in input_paths:
             stem = Path(input_path).stem
-            outputs += [
-                str(Path(params["vocalsOutputDir"]).resolve() / f"{stem}_{spec.desired_suffix}.{params['outputFormat']}"),
-                str(Path(params["instrumentalOutputDir"]).resolve() / f"{stem}_{spec.secondary_suffix}.{params['outputFormat']}"),
-            ]
+            vocals = str(Path(params["vocalsOutputDir"]).resolve() / f"{stem}_{spec.desired_suffix}.{params['outputFormat']}")
+            instrumental = str(Path(params["instrumentalOutputDir"]).resolve() / f"{stem}_{spec.secondary_suffix}.{params['outputFormat']}")
+            outputs += [vocals, instrumental]
+            # Structured pair so the UI can hand the instrumental to the
+            # final mix (and the vocal to conversion) without guessing
+            # which output file is which stem.
+            pairs.append({"input": str(input_path), "vocals": vocals, "instrumental": instrumental})
         missing = [path for path in outputs if not Path(path).is_file() or Path(path).stat().st_size == 0]
         if missing:
             raise RuntimeError(f"PyMSS reported success but outputs are missing or empty: {missing}")
         with SEPARATION_LOCK:
             SEPARATION_STATE.update({
-                "state": "succeeded", "percent": 100, "outputs": outputs,
+                "state": "succeeded", "percent": 100, "outputs": outputs, "pairs": pairs,
                 "processed": done.get("processed", 0),
                 "detail": messages[-1] if messages else "",
             })
@@ -2474,7 +2487,7 @@ def uvr5_separate(body: dict):
         if SEPARATION_STATE["state"] == "running":
             raise HTTPException(409, "Audio separation is already running; wait for it or cancel it first")
         SEPARATION_STATE.update({"state": "running", "percent": None, "detail": "",
-                                 "results": [], "outputs": [], "error": "", "processed": 0,
+                                 "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0,
                                  "modelId": model_id})
     SEPARATION_THREAD = threading.Thread(
         target=_run_separation, args=(params, model_id), daemon=True, name="rvc-separation")
@@ -2497,6 +2510,133 @@ def uvr5_cancel(body: dict):
         module.stop_pymss_separation()
     return envelope("uvr5.cancel", "PyMSS separation cancellation requested",
                     {"cancellationRequested": stopped, **_separation_snapshot()})
+
+
+def validate_mix(params):
+    """Readable 400/404/409s before any ffmpeg process starts."""
+    if params["outputFormat"] not in MIX_FORMATS:
+        raise HTTPException(400, "Final mix output format must be wav, mp3 or flac")
+    for key in ("vocalGainDb", "instrumentalGainDb"):
+        if not -24 <= params[key] <= 12:
+            raise HTTPException(400, f"{key} must be between -24 and +12 dB")
+    paths = {}
+    for key, label in (("vocalPath", "Converted vocal"), ("instrumentalPath", "Instrumental")):
+        if not str(params[key]).strip():
+            raise HTTPException(400, f"{label} file is required for the final mix")
+        path = existing_file(params[key])
+        if path.suffix.lower() not in AUDIO_EXTENSIONS:
+            raise HTTPException(415, f"{label} file has an unsupported audio extension: {path.name}")
+        paths[key] = path
+    if paths["vocalPath"] == paths["instrumentalPath"]:
+        raise HTTPException(400, "Converted vocal and instrumental must be two different files")
+    if not _ffmpeg_executable():
+        raise HTTPException(
+            409,
+            "FFmpeg is not installed, so the final mix cannot run. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    return paths
+
+
+def _mix_output_path(params, vocal_path, instrumental_path):
+    output_dir_value = str(params.get("outputDir") or "").strip()
+    if output_dir_value:
+        output_dir = Path(output_dir_value).expanduser()
+        output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
+    else:
+        ensure_dirs()
+        output_dir = DATA_DIR / "outputs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Keep a user-chosen name (Persian included); only strip characters a
+    # Windows filename cannot carry. Empty means derive from the vocal.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(params.get("outputName") or "").strip()).strip(" .")
+    if not name:
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", vocal_path.stem)[:60] or "song"
+        name = f"{stem}_final_mix"
+    output_path = output_dir / f"{name}.{params['outputFormat']}"
+    # Never overwrite an input stem or an earlier mix.
+    if output_path.exists() or output_path in (vocal_path, instrumental_path):
+        output_path = output_dir / f"{name}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    return output_path
+
+
+def mix_command(params, vocal_path, instrumental_path, output_path):
+    """ffmpeg argv: align rate/channels, apply gains, longest length wins."""
+    ffmpeg = _ffmpeg_executable()
+    if not ffmpeg:
+        raise HTTPException(
+            409,
+            "FFmpeg is not installed, so the final mix cannot run. "
+            "Install 'FFmpeg / FFprobe' from System & Dependencies, then try again.",
+        )
+    def chain(index, gain_db, label):
+        return (f"[{index}:a]aresample=48000,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={float(gain_db):.2f}dB[{label}]")
+    graph = ";".join([
+        chain(0, params["vocalGainDb"], "vocal"),
+        chain(1, params["instrumentalGainDb"], "music"),
+        "[vocal][music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0"
+        + (",alimiter=limit=0.95:level=false" if params["preventClipping"] else "")
+        + "[mix]",
+    ])
+    codec = {"wav": ["-c:a", "pcm_s16le"], "flac": ["-c:a", "flac"],
+             "mp3": ["-c:a", "libmp3lame", "-b:a", "320k"]}[params["outputFormat"]]
+    return [ffmpeg, "-y", "-i", str(vocal_path), "-i", str(instrumental_path),
+            "-filter_complex", graph, "-map", "[mix]", "-ar", "48000", "-ac", "2",
+            *codec, str(output_path)]
+
+
+def mix_audio(params):
+    paths = validate_mix(params)
+    vocal_path, instrumental_path = paths["vocalPath"], paths["instrumentalPath"]
+    output_path = _mix_output_path(params, vocal_path, instrumental_path)
+    command = mix_command(params, vocal_path, instrumental_path, output_path)
+    print("PROGRESS " + json.dumps({"detail": "mixing vocal over instrumental"}), flush=True)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
+    if result.returncode or not output_path.is_file() or not output_path.stat().st_size:
+        output_path.unlink(missing_ok=True)
+        tail = (result.stderr or result.stdout or "").strip()[-800:]
+        raise RuntimeError(f"FFmpeg could not build the final mix. {tail}")
+    LOGGER.info("Final mix written: %s (vocal=%s instrumental=%s)",
+                output_path, vocal_path, instrumental_path)
+    return {"outputPath": str(output_path), "vocalPath": str(vocal_path),
+            "instrumentalPath": str(instrumental_path),
+            "vocalGainDb": params["vocalGainDb"],
+            "instrumentalGainDb": params["instrumentalGainDb"],
+            "preventClipping": params["preventClipping"]}
+
+
+def mix_worker(request_path):
+    with Path(request_path).open(encoding="utf-8") as handle:
+        params = json.load(handle)
+    parse_body(MIX_SCHEMA, params)
+    result = mix_audio(params)
+    print("RESULT " + json.dumps(result), flush=True)
+    return 0
+
+
+@app.post("/api/mix")
+def final_mix(body: dict):
+    params = parse_body(MIX_SCHEMA, body)
+    validate_mix(params)
+    ensure_dirs()
+    task_suffix = uuid.uuid4().hex
+    request_path = DATA_DIR / "tasks" / f"mix-{task_suffix}.json"
+    request_path.write_text(json.dumps(params), encoding="utf-8")
+    log_path = DATA_DIR / "logs" / f"final-mix-{task_suffix}.log"
+    payload = launch_task(
+        "mix.final",
+        [[sys.executable, str(Path(__file__).resolve()), "--mix-worker", str(request_path)]],
+        log_path, {"RVC_WORKER": "1"}, stages=["final-mix"],
+    )
+    return envelope("mix.final", "Final mix started; progress and result arrive via /api/tasks", payload)
+
+
+@app.post("/api/mix/cancel")
+def final_mix_cancel(body: dict):
+    parse_body({}, body)
+    return envelope("mix.final.cancel", "Final mix process tree cancellation requested", stop_task("mix.final"))
 
 
 CKPT_LOCK = threading.Lock()
@@ -4698,6 +4838,8 @@ def _worker_main(argv):
         return one_click_worker(argv[2])
     if len(argv) == 3 and argv[1] == "--flat-index-worker":
         return flat_index_worker(argv[2])
+    if len(argv) == 3 and argv[1] == "--mix-worker":
+        return mix_worker(argv[2])
     return None
 
 

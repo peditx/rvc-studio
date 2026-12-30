@@ -15,6 +15,8 @@ import {WorkstationShell} from './components/layout/WorkstationShell';
 import {VoiceConversionView} from './components/sections/VoiceConversionView';
 import {RealtimeView} from './components/sections/RealtimeView';
 import {AudioSeparationView} from './components/sections/AudioSeparationView';
+import {FinalMixView} from './components/sections/FinalMixView';
+import {StartView} from './components/sections/StartView';
 import {TrainingPipelineView} from './components/sections/TrainingPipelineView';
 import {RecordingStudioView} from './components/sections/RecordingStudioView';
 import {ModelWorkshopView} from './components/sections/ModelWorkshopView';
@@ -24,7 +26,7 @@ import {OrbOperationMode} from './components/shared/AcousticParticleOrb';
 import {AppLocale, LanguageProvider, setGlobalLocaleSnapshot} from './i18n/translations';
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<WorkspaceSectionId>('voice-conversion');
+  const [activeSection, setActiveSection] = useState<WorkspaceSectionId>('start');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('rvc-studio-theme');
@@ -45,6 +47,7 @@ export default function App() {
   const [orbMode, setOrbMode] = useState<OrbOperationMode>('standby');
   const [trainingHandoff, setTrainingHandoff] = useState<{expName: string; datasetDir: string; nonce: number} | null>(null);
   const [cloneSelection, setCloneSelection] = useState<{modelPath: string; indexPath: string; nonce: number} | null>(null);
+  const [mixHandoff, setMixHandoff] = useState<{vocalPath?: string; instrumentalPath?: string; nonce: number} | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -162,6 +165,15 @@ export default function App() {
         dependencyMissingCount={missingDependencyCount}
         orbMode={orbMode}
       >
+        {activeSection === 'start' && (
+          <StartView
+            dependencyMissingCount={missingDependencyCount}
+            dependenciesLoaded={Object.keys(dependencyStatuses).length > 0}
+            hasInstrumental={Boolean(mixHandoff?.instrumentalPath)}
+            hasConvertedVocal={Boolean(mixHandoff?.vocalPath)}
+            onNavigate={setActiveSection}
+          />
+        )}
         {activeSection === 'voice-conversion' && (
           <VoiceConversionView
             initialModelPath={cloneSelection?.modelPath}
@@ -171,6 +183,14 @@ export default function App() {
             orbMode={orbMode}
             onOrbModeChange={setOrbMode}
             theme={theme}
+            onSendToMix={(vocalPath) => {
+              setMixHandoff((current) => ({
+                vocalPath,
+                instrumentalPath: current?.instrumentalPath,
+                nonce: Date.now(),
+              }));
+              setActiveSection('final-mix');
+            }}
           />
         )}
         {activeSection === 'realtime' && (
@@ -182,7 +202,25 @@ export default function App() {
           />
         )}
         {activeSection === 'audio-separation' && (
-          <AudioSeparationView onBridgeReceipt={handleBridgeReceipt} />
+          <AudioSeparationView
+            onBridgeReceipt={handleBridgeReceipt}
+            onSendToMix={(instrumentalPath) => {
+              setMixHandoff((current) => ({
+                vocalPath: current?.vocalPath,
+                instrumentalPath,
+                nonce: Date.now(),
+              }));
+              setActiveSection('final-mix');
+            }}
+          />
+        )}
+        {activeSection === 'final-mix' && (
+          <FinalMixView
+            initialVocalPath={mixHandoff?.vocalPath}
+            initialInstrumentalPath={mixHandoff?.instrumentalPath}
+            handoffNonce={mixHandoff?.nonce}
+            onBridgeReceipt={handleBridgeReceipt}
+          />
         )}
         {activeSection === 'recording-studio' && (
           <RecordingStudioView
@@ -222,6 +260,74 @@ export default function App() {
             onBridgeReceipt={handleBridgeReceipt}
           />
         )}
+        {(() => {
+          // One clear next step at the bottom of every section, following
+          // the clone-training path first and the song path after it.
+          // Data handoffs themselves live in the sections (recordings ->
+          // training, clone -> conversion, stems -> final mix).
+          const nextStep: Partial<
+            Record<WorkspaceSectionId, {target: WorkspaceSectionId; en: string; fa: string}>
+          > = {
+            'system-dependencies': {
+              target: 'model-workshop',
+              en: 'Next step: download / choose the base model',
+              fa: 'قدم بعدی: دانلود / انتخاب مدل پایه',
+            },
+            'model-workshop': {
+              target: 'recording-studio',
+              en: 'Next step: record your voice',
+              fa: 'قدم بعدی: ضبط صدای خودت',
+            },
+            'recording-studio': {
+              target: 'training-pipeline',
+              en: 'Next step: train your clone (or use “continue to training” above to hand the dataset over)',
+              fa: 'قدم بعدی: آموزش کلون تو (یا با دکمه‌ی ادامه به آموزش در بالا دیتاست را تحویل بده)',
+            },
+            'training-pipeline': {
+              target: 'audio-separation',
+              en: 'Next step: separate a song',
+              fa: 'قدم بعدی: جداسازی یک آهنگ',
+            },
+            'audio-separation': {
+              target: 'voice-conversion',
+              en: 'Next step: convert the vocal with your clone',
+              fa: 'قدم بعدی: تبدیل وکال با کلون خودت',
+            },
+            'voice-conversion': {
+              target: 'final-mix',
+              en: 'Next step: final mix',
+              fa: 'قدم بعدی: میکس نهایی',
+            },
+            realtime: {
+              target: 'start',
+              en: 'Back to the guided path',
+              fa: 'برگرد به مسیر قدم‌به‌قدم',
+            },
+            'global-settings': {
+              target: 'start',
+              en: 'Back to the guided path',
+              fa: 'برگرد به مسیر قدم‌به‌قدم',
+            },
+          };
+          const next = nextStep[activeSection];
+          if (!next) return null;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-4">
+              <p className="text-xs text-zinc-600 dark:text-zinc-300">
+                {locale === 'fa'
+                  ? 'تمام شد؟ قدم بعدی مسیر همین است:'
+                  : 'Done here? This is the next step on the path:'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setActiveSection(next.target)}
+                className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
+              >
+                <span>{locale === 'fa' ? next.fa : next.en}</span>
+              </button>
+            </div>
+          );
+        })()}
       </WorkstationShell>
     </LanguageProvider>
   );

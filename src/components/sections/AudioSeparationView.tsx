@@ -16,9 +16,10 @@ import {UVR5_MODELS_FA} from '../../i18n/catalogFa';
 
 interface AudioSeparationViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
+  onSendToMix?: (instrumentalPath: string) => void;
 }
 
-export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps) {
+export function AudioSeparationView({onBridgeReceipt, onSendToMix}: AudioSeparationViewProps) {
   const {locale, tr} = useI18n();
   const [params, setParams] = useState<Uvr5Params>({
     inputDir: '',
@@ -35,6 +36,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
   const [sepProgress, setSepProgress] = useState('');
   const [sepResults, setSepResults] = useState<Array<{path: string; ok: boolean; message: string}>>([]);
   const [outputs, setOutputs] = useState<string[]>([]);
+  const [pairs, setPairs] = useState<Array<{input: string; vocals: string; instrumental: string}>>([]);
 
   const refreshModelStatus = async () => {
     const res = await rvcBackendBridge.uvr5ModelStatus();
@@ -70,6 +72,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
           percent?: number | null;
           detail?: string;
           outputs?: string[];
+          pairs?: Array<{input: string; vocals: string; instrumental: string}>;
           results?: Array<{path: string; ok: boolean; message: string}>;
         } | undefined;
         if (!payload) return;
@@ -80,6 +83,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
         if (payload.state !== 'running') {
           setIsProcessing(false);
           if (payload.outputs?.length) setOutputs(payload.outputs);
+          if (payload.pairs?.length) setPairs(payload.pairs);
         }
       })();
     }, 1500);
@@ -91,6 +95,7 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
     setSepProgress('');
     setSepResults([]);
     setOutputs([]);
+    setPairs([]);
     const res = await rvcBackendBridge.runUvr5Separation({...params, inputFiles});
     onBridgeReceipt(res);
     if (res.accepted) setIsProcessing(true);
@@ -140,6 +145,23 @@ export function AudioSeparationView({onBridgeReceipt}: AudioSeparationViewProps)
           ))}
           {outputs.map((output) => (
             <p key={output} dir="ltr" className="text-[11px] font-mono text-zinc-600 dark:text-zinc-300">{output}</p>
+          ))}
+          {onSendToMix && pairs.map((pair) => (
+            <div key={pair.instrumental} className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onSendToMix(pair.instrumental)}
+                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-[11px] font-semibold whitespace-nowrap"
+              >
+                <span>{tr('Send instrumental to Final Mix', 'ارسال موزیک بدون وکال به میکس نهایی')}</span>
+              </button>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  'Convert the vocal stem with your cloned voice first, then send it to the mix too.',
+                  'وکال جداشده را اول با صدای کلون‌شده تبدیل کنید، بعد آن را هم به میکس بفرستید.'
+                )}
+              </span>
+            </div>
           ))}
         </div>
       )}

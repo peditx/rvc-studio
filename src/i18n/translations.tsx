@@ -66,31 +66,34 @@ export function useI18n() {
 /* ---------- Shared Enum Label Maps ---------- */
 
 export const SECTION_TITLES_LOCALE: Record<WorkspaceSectionId, {en: string; fa: string}> = {
-  'voice-conversion': {en: 'Voice Conversion', fa: 'تبدیل صدا'},
-  realtime: {en: 'Real-Time Voice Conversion', fa: 'تبدیل زنده صدا (Real-Time)'},
-  'audio-separation': {en: 'Audio Separation (UVR5)', fa: 'جداسازی صدا و موسیقی (UVR5)'},
-  'training-pipeline': {en: 'Training & Index Pipeline', fa: 'پایپ‌لاین آموزش و ایندکس'},
-  'recording-studio': {en: 'Recording Studio', fa: 'استودیوی ضبط صدا'},
-  'model-workshop': {en: 'Models, Checkpoints & Export', fa: 'مدل‌ها، چک‌پوینت‌ها و خروجی'},
-  'system-dependencies': {en: 'System & Dependencies', fa: 'سیستم و وابستگی‌ها'},
-  'global-settings': {en: 'Audio & Engine Config', fa: 'تنظیمات صدا و موتور'},
+  start: {en: 'Start Here', fa: 'از اینجا شروع کن'},
+  'voice-conversion': {en: 'Convert Vocal With My Clone', fa: 'تبدیل وکال با کلون من'},
+  realtime: {en: 'Real-Time Voice (advanced)', fa: 'صدای زنده (پیشرفته)'},
+  'audio-separation': {en: 'Separate a Song', fa: 'جداسازی آهنگ'},
+  'final-mix': {en: 'Final Mix', fa: 'میکس نهایی آهنگ'},
+  'training-pipeline': {en: 'Train My Clone', fa: 'آموزش و ساخت کلون من'},
+  'recording-studio': {en: 'Record My Voice', fa: 'ضبط صدای من'},
+  'model-workshop': {en: 'Models (download & manage)', fa: 'مدل‌ها (دانلود و مدیریت)'},
+  'system-dependencies': {en: 'Install What the App Needs', fa: 'نصب لازم‌های برنامه'},
+  'global-settings': {en: 'Settings (advanced)', fa: 'تنظیمات (پیشرفته)'},
 };
 
 export const NAV_LABELS_LOCALE: Record<WorkspaceSectionId, {en: string; fa: string}> = {
-  'voice-conversion': {en: 'Voice Conversion', fa: 'تبدیل صدا'},
-  realtime: {en: 'Real-Time RVC', fa: 'تبدیل زنده RVC'},
-  'audio-separation': {en: 'Audio Separation', fa: 'جداسازی صوت (UVR5)'},
-  'training-pipeline': {en: 'Training Pipeline', fa: 'آموزش مدل'},
-  'recording-studio': {en: 'Recording Studio', fa: 'ضبط صدا'},
-  'model-workshop': {en: 'Models & Checkpoints', fa: 'مدل‌ها و چک‌پوینت‌ها'},
-  'system-dependencies': {en: 'System & Dependencies', fa: 'سیستم و وابستگی‌ها'},
-  'global-settings': {en: 'Audio & Engine Config', fa: 'تنظیمات موتور'},
+  start: {en: 'Start Here', fa: 'از اینجا شروع کن'},
+  'system-dependencies': {en: 'Install What It Needs', fa: 'نصب لازم‌ها'},
+  'model-workshop': {en: 'Models (download & manage)', fa: 'مدل‌ها (دانلود و مدیریت)'},
+  'recording-studio': {en: 'Record My Voice', fa: 'ضبط صدای من'},
+  'training-pipeline': {en: 'Train My Clone', fa: 'آموزش کلون من'},
+  'audio-separation': {en: 'Separate a Song', fa: 'جداسازی آهنگ'},
+  'voice-conversion': {en: 'Convert Vocal', fa: 'تبدیل وکال'},
+  'final-mix': {en: 'Final Mix', fa: 'میکس نهایی'},
+  realtime: {en: 'Real-Time Voice', fa: 'صدای زنده'},
+  'global-settings': {en: 'Settings', fa: 'تنظیمات'},
 };
 
-export const NAV_GROUPS_LOCALE: Record<'inference' | 'training' | 'environment', {en: string; fa: string}> = {
-  inference: {en: 'Inference & Live', fa: 'پردازش و پخش زنده'},
-  training: {en: 'Training & Models', fa: 'آموزش و مدیریت مدل'},
-  environment: {en: 'Environment', fa: 'محیط سیستم'},
+export const NAV_GROUPS_LOCALE: Record<'main' | 'advanced', {en: string; fa: string}> = {
+  main: {en: 'Make a Song, Step by Step', fa: 'ساخت آهنگ، قدم‌به‌قدم'},
+  advanced: {en: 'Advanced Tools', fa: 'ابزارهای پیشرفته'},
 };
 
 export const DEPENDENCY_CATEGORY_LOCALE: Record<DependencyCategory, {en: string; fa: string}> = {

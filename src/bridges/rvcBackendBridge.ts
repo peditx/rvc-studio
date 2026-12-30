@@ -5,6 +5,7 @@ import {
   DatasetPrepParams,
   DependencyStatusMap,
   FeatureExtractionParams,
+  FinalMixParams,
   GlobalConfigParams,
   IndexBuildParams,
   ModelExtractParams,
@@ -226,6 +227,9 @@ export const rvcBackendBridge = {
     dispatch('uvr5.download_model', '/api/uvr5/download-model', {modelId}),
   uvr5Status: () => dispatch('uvr5.status', '/api/uvr5/status', undefined, 'GET'),
   cancelUvr5Separation: () => dispatch('uvr5.cancel', '/api/uvr5/cancel', {}),
+
+  runFinalMix: (params: FinalMixParams) => dispatch('mix.final', '/api/mix', params),
+  cancelFinalMix: () => dispatch('mix.final.cancel', '/api/mix/cancel', {}),
 
   preprocessDataset: (params: DatasetPrepParams) =>
     dispatch('train.preprocess', '/api/training/preprocess', params),
