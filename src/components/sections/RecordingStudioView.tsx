@@ -9,16 +9,38 @@ import {useI18n} from '../../i18n/translations';
 interface RecordingStudioViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   onContinueToTraining?: (expName: string, datasetDir: string) => void;
+  initialProject?: string;
 }
 
-export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: RecordingStudioViewProps) {
+// The two voice projects must be visible even before (or without) a
+// backend answer: previously the tabs only rendered from the backend
+// payload, so while dependencies were still installing the studio
+// showed no Singing/Speaking choice at all and looked voice-only.
+const FALLBACK_PROJECTS: VoiceProjectSummary[] = [
+  {
+    id: 'singing', expName: 'PeDitX-Singing',
+    titleEn: 'PeDitX Singing', titleFa: 'PeDitX خوانندگی',
+    count: 0, totalSeconds: 0, selectedSeconds: 0,
+    fullTargetMinSeconds: 1800, fullTargetMaxSeconds: 2700,
+    categories: [], pilot: [],
+  },
+  {
+    id: 'speaking', expName: 'PeDitX-Speaking',
+    titleEn: 'PeDitX Speaking', titleFa: 'PeDitX گفتار',
+    count: 0, totalSeconds: 0, selectedSeconds: 0,
+    fullTargetMinSeconds: 1800, fullTargetMaxSeconds: 2700,
+    categories: [], pilot: [],
+  },
+];
+
+export function RecordingStudioView({onBridgeReceipt, onContinueToTraining, initialProject}: RecordingStudioViewProps) {
   const {tr} = useI18n();
   const [recordings, setRecordings] = useState<RecordingEntry[]>([]);
   const [category, setCategory] = useState('natural');
   const [tags, setTags] = useState('');
   const [expName, setExpName] = useState('PeDitX-Singing');
   const [projects, setProjects] = useState<VoiceProjectSummary[]>([]);
-  const [projectTab, setProjectTab] = useState<string>('singing');
+  const [projectTab, setProjectTab] = useState<string>(initialProject || 'singing');
   const [recordingsRoot, setRecordingsRoot] = useState('');
   const [rootPath, setRootPath] = useState('');
   const [moveExisting, setMoveExisting] = useState(false);
@@ -82,6 +104,14 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
   useEffect(() => {
     void refresh();
   }, []);
+
+  useEffect(() => {
+    if (initialProject) {
+      setProjectTab(initialProject);
+      setExpName(initialProject === 'speaking' ? 'PeDitX-Speaking' : 'PeDitX-Singing');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialProject]);
 
   const startRecording = async () => {
     try {
@@ -237,12 +267,15 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
   const visibleRecordings = recordings.filter((entry) => entry.project === projectTab);
   const categories = Array.from(new Set(visibleRecordings.map((entry) => entry.category)));
   const selectedCount = visibleRecordings.filter((entry) => entry.selected).length;
-  const activeProject = projects.find((item) => item.id === projectTab);
+  const shownProjects = FALLBACK_PROJECTS.map(
+    (fallback) => projects.find((item) => item.id === fallback.id) ?? fallback
+  );
+  const activeProject = shownProjects.find((item) => item.id === projectTab);
   const formatSeconds = (seconds: number) =>
     seconds >= 60 ? `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, '0')}` : `${Math.round(seconds)}s`;
   const switchProject = (next: string) => {
     setProjectTab(next);
-    const summary = projects.find((item) => item.id === next);
+    const summary = shownProjects.find((item) => item.id === next);
     if (summary) {
       setExpName(summary.expName);
       setCategory(summary.categories[0]?.id ?? 'default');
@@ -281,7 +314,7 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
   return (
     <div className="space-y-6">
       <SectionHeader
-        title={tr('Recording Studio', 'استودیوی ضبط صدا')}
+        title={tr('Record Singing & Speaking', 'ضبط خوانندگی و گفتار')}
         subtitle={tr(
           'Record training takes with your microphone, organise them by session/category and tags, keep the best ones, and send them to a training dataset.',
           'با میکروفون برای آموزش مدل ضبط کنید، بر اساس جلسه/دسته و برچسب مرتبشان کنید، بهترین‌ها را انتخاب کنید و به دیتاست آموزش بفرستید.'
@@ -299,20 +332,33 @@ export function RecordingStudioView({onBridgeReceipt, onContinueToTraining}: Rec
       />
 
       <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
-        <div className="flex flex-wrap gap-2">
-          {projects.map((item) => (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {shownProjects.map((item) => (
             <button key={item.id} type="button" onClick={() => switchProject(item.id)}
-              className={`h-10 px-4 rounded-md text-xs font-semibold border ${projectTab === item.id ? 'bg-[#DC4433] text-white border-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
-              {tr(item.titleEn, item.titleFa)}
-              {item.id === 'singing' ? tr(' (priority)', ' (اولویت‌دار)') : ''}
-              <span className="opacity-80"> · {formatSeconds(item.totalSeconds)}</span>
+              className={`text-start rounded-xl border p-4 space-y-1 ${projectTab === item.id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+              <span className="block text-base font-bold">
+                {item.id === 'singing'
+                  ? tr('🎤 PeDitX Singing — singing voice (priority)', '🎤 PeDitX خوانندگی — صدای خوانندگی (اولویت‌دار)')
+                  : tr('🗣 PeDitX Speaking — speaking voice', '🗣 PeDitX گفتار — صدای صحبت و دوبله')}
+              </span>
+              <span className="block text-xs text-zinc-500 dark:text-zinc-400">
+                {item.id === 'singing'
+                  ? tr('Record singing here: natural, low/mid/high, vibrato, falsetto, belt, rap, rock/metal… All categories combine into ONE dataset -> PeDitX-Singing model.',
+                       'خوانندگی را اینجا ضبط کن: طبیعی، بم/میانی/اوج، ویبره، فالستو، بلت، رپ، راک/متال… همه‌ی دسته‌ها یک دیتاست واحد می‌شوند و مدل PeDitX-Singing را می‌سازند.')
+                  : tr('Record speech here: natural speech, narration, dubbing, characters, emotions… All categories combine into ONE dataset -> PeDitX-Speaking model.',
+                       'صحبت را اینجا ضبط کن: صحبت طبیعی، نریشن، دوبله، شخصیت‌ها، احساس‌ها… همه‌ی دسته‌ها یک دیتاست واحد می‌شوند و مدل PeDitX-Speaking را می‌سازند.')}
+              </span>
+              <span className="block text-xs font-semibold">
+                {tr('Recorded so far', 'تا حالا ضبط شده')}: {formatSeconds(item.totalSeconds)}
+                {projectTab === item.id ? tr(' · selected now', ' · الان انتخاب شده') : tr(' · tap to record for this model', ' · برای ضبط این مدل بزن')}
+              </span>
             </button>
           ))}
-          <button type="button" onClick={() => switchProject('')}
-            className={`h-10 px-4 rounded-md text-xs font-semibold border ${projectTab === '' ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950' : 'border-zinc-200 dark:border-[#26262D]'}`}>
-            {tr('Unassigned / custom', 'بدون پروژه / سفارشی')}
-          </button>
         </div>
+        <button type="button" onClick={() => switchProject('')}
+          className={`h-8 px-3 rounded-md text-[11px] font-medium border ${projectTab === '' ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950' : 'border-zinc-200 dark:border-[#26262D] text-zinc-500'}`}>
+          {tr('Unassigned / custom takes', 'برداشت‌های بدون پروژه / سفارشی')}
+        </button>
         <p className="text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
           {tr(
             'Two independent models, never mixed: all Singing categories combine into one Singing training dataset -> PeDitX-Singing.pth + index; all Speaking categories combine into one Speaking training dataset -> PeDitX-Speaking.pth + index. Categories are only for organising and quality control; standard RVC does not learn category labels, and no category becomes its own model.',

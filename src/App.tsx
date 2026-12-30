@@ -27,6 +27,7 @@ import {AppLocale, LanguageProvider, setGlobalLocaleSnapshot} from './i18n/trans
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<WorkspaceSectionId>('start');
+  const [recordingProject, setRecordingProject] = useState<'singing' | 'speaking'>('singing');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('rvc-studio-theme');
@@ -318,6 +319,10 @@ export default function App() {
             hasInstrumental={Boolean(mixHandoff?.instrumentalPath)}
             hasConvertedVocal={Boolean(mixHandoff?.vocalPath)}
             onNavigate={setActiveSection}
+            onOpenRecording={(project) => {
+              setRecordingProject(project);
+              setActiveSection('recording-studio');
+            }}
           />
         )}
         {activeSection === 'voice-conversion' && (
@@ -370,6 +375,7 @@ export default function App() {
         )}
         {activeSection === 'recording-studio' && (
           <RecordingStudioView
+            initialProject={recordingProject}
             onBridgeReceipt={handleBridgeReceipt}
             onContinueToTraining={(expName, datasetDir) => {
               setTrainingHandoff({expName, datasetDir, nonce: Date.now()});

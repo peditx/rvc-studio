@@ -11,6 +11,7 @@ interface StartViewProps {
   hasInstrumental: boolean;
   hasConvertedVocal: boolean;
   onNavigate: (section: WorkspaceSectionId) => void;
+  onOpenRecording?: (project: 'singing' | 'speaking') => void;
 }
 
 interface StepFacts {
@@ -61,6 +62,7 @@ export function StartView({
   hasInstrumental,
   hasConvertedVocal,
   onNavigate,
+  onOpenRecording,
 }: StartViewProps) {
   const {locale, tr} = useI18n();
   const [facts, setFacts] = useState<StepFacts>(EMPTY_FACTS);
@@ -432,6 +434,43 @@ export function StartView({
           )}
         </p>
       )}
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        {([
+          {
+            id: 'singing' as const,
+            title: tr('🎤 PeDitX Singing — singing (priority)', '🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)'),
+            desc: tr('Your singing clone: record singing categories, train one dataset, convert song vocals to your voice.',
+                     'کلون خوانندگی تو: دسته‌های خوانندگی را ضبط کن، یک دیتاست آموزش بده و وکال آهنگ را به صدای خودت تبدیل کن.'),
+            seconds: facts.singingSeconds,
+            button: tr('Record singing', 'ضبط خوانندگی'),
+          },
+          {
+            id: 'speaking' as const,
+            title: tr('🗣 PeDitX Speaking — speech & dubbing', '🗣 PeDitX گفتار — صحبت و دوبله'),
+            desc: tr('Your speaking clone: record speech categories, train one dataset, use it for dubbing and narration.',
+                     'کلون گفتاری تو: دسته‌های صحبت را ضبط کن، یک دیتاست آموزش بده و برای دوبله و نریشن استفاده کن.'),
+            seconds: facts.speakingSeconds,
+            button: tr('Record speaking', 'ضبط گفتار'),
+          },
+        ]).map((card) => (
+          <div key={card.id} className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-4 space-y-2">
+            <p className="text-base font-bold">{card.title}</p>
+            <p className="text-xs text-zinc-600 dark:text-zinc-300">{card.desc}</p>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {card.seconds == null
+                ? tr('Checking recorded time…', 'در حال بررسی مدت ضبط‌شده…')
+                : tr(`Recorded: ${Math.round(card.seconds / 60)} min of 30-45 useful minutes (pilot first).`,
+                     `ضبط‌شده: ${Math.round(card.seconds / 60)} دقیقه از ۳۰ تا ۴۵ دقیقه‌ی مفید (اول پایلوت).`)}
+            </p>
+            <button type="button"
+              onClick={() => (onOpenRecording ? onOpenRecording(card.id) : onNavigate('recording-studio'))}
+              className="h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold">
+              {card.button}
+            </button>
+          </div>
+        ))}
+      </div>
 
       <ol className="space-y-3">
         {steps.map((step, index) => {

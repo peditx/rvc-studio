@@ -72,7 +72,7 @@ export const SECTION_TITLES_LOCALE: Record<WorkspaceSectionId, {en: string; fa: 
   'audio-separation': {en: 'Separate a Song', fa: 'جداسازی آهنگ'},
   'final-mix': {en: 'Final Mix', fa: 'میکس نهایی آهنگ'},
   'training-pipeline': {en: 'Train My Clone', fa: 'آموزش و ساخت کلون من'},
-  'recording-studio': {en: 'Record My Voice', fa: 'ضبط صدای من'},
+  'recording-studio': {en: 'Record Singing & Speaking', fa: 'ضبط خوانندگی و گفتار'},
   'model-workshop': {en: 'Models (download & manage)', fa: 'مدل‌ها (دانلود و مدیریت)'},
   'system-dependencies': {en: 'Install What the App Needs', fa: 'نصب لازم‌های برنامه'},
   'global-settings': {en: 'Settings (advanced)', fa: 'تنظیمات (پیشرفته)'},
