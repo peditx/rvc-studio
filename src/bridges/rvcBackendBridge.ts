@@ -215,6 +215,16 @@ export const rvcBackendBridge = {
   inspectModelMetadata: (modelPath: string) =>
     dispatch('ckpt.inspect', '/api/models/inspect', {modelPath}),
 
+  listRecordings: () => dispatch('recordings.list', '/api/recordings', undefined, 'GET'),
+  saveRecording: (category: string, tags: string, format: string, audioBase64: string) =>
+    dispatch('recordings.save', '/api/recordings', {category, tags, format, audioBase64}),
+  selectRecording: (path: string, selected: boolean) =>
+    dispatch('recordings.select', '/api/recordings/select', {path, selected}),
+  deleteRecording: (path: string) =>
+    dispatch('recordings.delete', '/api/recordings/delete', {path}),
+  sendRecordingsToDataset: (expName: string, category: string) =>
+    dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category}),
+
   loadGlobalConfig: () => dispatch<GlobalConfigParams>('config.load', '/api/config', undefined, 'GET'),
   saveGlobalConfig: (params: GlobalConfigParams) =>
     dispatch('config.save', '/api/config', params, 'PUT'),

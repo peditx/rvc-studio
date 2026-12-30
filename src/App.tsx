@@ -16,6 +16,7 @@ import {VoiceConversionView} from './components/sections/VoiceConversionView';
 import {RealtimeView} from './components/sections/RealtimeView';
 import {AudioSeparationView} from './components/sections/AudioSeparationView';
 import {TrainingPipelineView} from './components/sections/TrainingPipelineView';
+import {RecordingStudioView} from './components/sections/RecordingStudioView';
 import {ModelWorkshopView} from './components/sections/ModelWorkshopView';
 import {SystemDependenciesView} from './components/sections/SystemDependenciesView';
 import {GlobalSettingsView} from './components/sections/GlobalSettingsView';
@@ -177,6 +178,9 @@ export default function App() {
         )}
         {activeSection === 'audio-separation' && (
           <AudioSeparationView onBridgeReceipt={handleBridgeReceipt} />
+        )}
+        {activeSection === 'recording-studio' && (
+          <RecordingStudioView onBridgeReceipt={handleBridgeReceipt} />
         )}
         {activeSection === 'training-pipeline' && (
           <TrainingPipelineView onBridgeReceipt={handleBridgeReceipt} />

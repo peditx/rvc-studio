@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local, authenticated FastAPI adapter for the bundled RVC engine."""
 
+import base64
 import copy
 import hashlib
 import importlib
@@ -38,7 +39,7 @@ DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser(
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")
-AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma"}
+AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".webm"}
 OUTPUT_FORMATS = {"wav", "flac", "mp3", "m4a"}
 SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
 
@@ -2906,6 +2907,166 @@ def dependency_verify(dependency_id: str, body: dict):
 @app.post("/api/dependencies/{dependency_id}/cancel")
 def dependency_cancel(dependency_id: str, body: dict):
     return dependency_action("cancel", dependency_id, body)
+
+
+# --- Recording studio -------------------------------------------------------
+# Takes recorded in the app live under DATA_DIR/recordings/<category>/ with a
+# small index.json for tags/selection, so a training dataset can be built
+# from the best takes without hunting through folders by hand.
+
+RECORDING_EXTENSIONS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
+
+
+def recordings_root():
+    return (DATA_DIR / "recordings").resolve()
+
+
+def _recordings_index():
+    path = recordings_root() / "index.json"
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if type(data) is dict:
+                return data
+        except (OSError, ValueError):
+            LOGGER.warning("Recordings index unreadable; starting a fresh one")
+    return {}
+
+
+def _save_recordings_index(index):
+    root = recordings_root()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _recording_path(value):
+    root = recordings_root()
+    path = Path(value).expanduser().resolve()
+    if root not in path.parents or path.suffix.lower() not in RECORDING_EXTENSIONS:
+        raise HTTPException(403, "Recording path is outside the recordings folder")
+    return path
+
+
+def save_recording(body):
+    params = parse_body({"category": str, "tags": str, "format": str, "audioBase64": str}, body)
+    category = valid_name(params["category"].strip() or "default", "category")
+    extension = "." + params["format"].strip().lower().lstrip(".")
+    if extension not in RECORDING_EXTENSIONS:
+        raise HTTPException(415, f"Unsupported recording format: {params['format']}")
+    try:
+        audio = base64.b64decode(params["audioBase64"], validate=True)
+    except Exception as error:
+        raise HTTPException(400, "audioBase64 is not valid base64") from error
+    if not audio or len(audio) > 100 * 1024 * 1024:
+        raise HTTPException(400, "Recording is empty or larger than 100 MB")
+    folder = recordings_root() / category
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = folder / f"take-{stamp}-{uuid.uuid4().hex[:6]}{extension}"
+    path.write_bytes(audio)
+    index = _recordings_index()
+    tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
+    index[str(path)] = {"category": category, "tags": tags, "selected": False,
+                        "createdIso": utc_now()}
+    _save_recordings_index(index)
+    LOGGER.info("Recording saved: %s (%d bytes, category %s)", path, len(audio), category)
+    return {"path": str(path), "category": category, "tags": tags, "sizeBytes": len(audio)}
+
+
+def list_recordings():
+    index = _recordings_index()
+    recordings = []
+    root = recordings_root()
+    if root.is_dir():
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.suffix.lower() in RECORDING_EXTENSIONS:
+                meta = index.get(str(path), {})
+                recordings.append({
+                    "path": str(path), "fileName": path.name,
+                    "category": meta.get("category", path.parent.name),
+                    "tags": meta.get("tags", []),
+                    "selected": bool(meta.get("selected", False)),
+                    "createdIso": meta.get("createdIso", ""),
+                    "sizeLabel": _size_label(path.stat().st_size),
+                })
+    categories = sorted({item["category"] for item in recordings})
+    return {"recordings": recordings, "categories": categories,
+            "selectedCount": sum(1 for item in recordings if item["selected"])}
+
+
+def select_recording(body):
+    params = parse_body({"path": str, "selected": bool}, body)
+    path = _recording_path(params["path"])
+    if not path.is_file():
+        raise HTTPException(404, f"Recording not found: {params['path']}")
+    index = _recordings_index()
+    meta = index.setdefault(str(path), {"category": path.parent.name, "tags": []})
+    meta["selected"] = params["selected"]
+    _save_recordings_index(index)
+    return {"path": str(path), "selected": params["selected"]}
+
+
+def delete_recording(body):
+    params = parse_body({"path": str}, body)
+    path = _recording_path(params["path"])
+    path.unlink(missing_ok=True)
+    index = _recordings_index()
+    index.pop(str(path), None)
+    _save_recordings_index(index)
+    LOGGER.info("Recording deleted: %s", path)
+    return {"path": str(path), "deleted": True}
+
+
+def send_recordings_to_dataset(body):
+    """Copy selected takes (or one category) into a training dataset folder."""
+    params = parse_body({"expName": str, "category": str}, body)
+    exp_name = valid_name(params["expName"].strip(), "expName")
+    listing = list_recordings()["recordings"]
+    if params["category"].strip():
+        chosen = [item for item in listing if item["category"] == params["category"].strip()]
+    else:
+        chosen = [item for item in listing if item["selected"]]
+    if not chosen:
+        raise HTTPException(400, "No recordings chosen: select takes or give a category first")
+    dataset_dir = (DATA_DIR / "datasets" / exp_name).resolve()
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for item in chosen:
+        source = Path(item["path"])
+        target = dataset_dir / source.name
+        if target.exists() and target.stat().st_size == source.stat().st_size:
+            copied.append(str(target))
+            continue
+        shutil.copy2(source, target)
+        copied.append(str(target))
+    LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
+    return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied}
+
+
+@app.get("/api/recordings")
+def recordings_list():
+    return envelope("recordings.list", "Recordings listed", list_recordings())
+
+
+@app.post("/api/recordings")
+def recordings_save(body: dict):
+    return envelope("recordings.save", "Recording saved", save_recording(body))
+
+
+@app.post("/api/recordings/select")
+def recordings_select(body: dict):
+    return envelope("recordings.select", "Recording selection updated", select_recording(body))
+
+
+@app.post("/api/recordings/delete")
+def recordings_delete(body: dict):
+    return envelope("recordings.delete", "Recording deleted", delete_recording(body))
+
+
+@app.post("/api/recordings/send-to-dataset")
+def recordings_send(body: dict):
+    return envelope("recordings.dataset", "Recordings copied to training dataset",
+                    send_recordings_to_dataset(body))
 
 
 @app.get("/api/config")

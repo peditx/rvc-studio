@@ -3,6 +3,7 @@ export type WorkspaceSectionId =
   | 'realtime'
   | 'audio-separation'
   | 'training-pipeline'
+  | 'recording-studio'
   | 'model-workshop'
   | 'system-dependencies'
   | 'global-settings';
@@ -379,4 +380,14 @@ export interface DependencyRuntimeView {
   isRelevantToHardware: boolean;
   verificationStatus: VerificationStatus;
   errorDetails?: string;
+}
+
+export interface RecordingEntry {
+  path: string;
+  fileName: string;
+  category: string;
+  tags: string[];
+  selected: boolean;
+  createdIso: string;
+  sizeLabel: string;
 }

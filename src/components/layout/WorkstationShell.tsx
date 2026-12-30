@@ -45,6 +45,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     groupKey: 'training',
     items: [
+      {id: 'recording-studio', icon: Mic},
       {id: 'training-pipeline', icon: Activity},
       {id: 'model-workshop', icon: Layers},
     ],

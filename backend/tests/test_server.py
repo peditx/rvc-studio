@@ -1112,5 +1112,30 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertEqual(server.load_config(config_path)["downloadRoot"], str(chosen))
 
 
+    def test_recording_studio_save_select_dataset_delete(self):
+        import base64 as base64_module
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data_dir = server.DATA_DIR
+            server.DATA_DIR = Path(temporary)
+            try:
+                saved = server.save_recording({
+                    "category": "session-1", "tags": "warmup, clean", "format": "wav",
+                    "audioBase64": base64_module.b64encode(b"RIFF-fake-wav").decode(),
+                })
+                listing = server.list_recordings()
+                self.assertEqual(listing["categories"], ["session-1"])
+                self.assertEqual(listing["recordings"][0]["tags"], ["warmup", "clean"])
+                server.select_recording({"path": saved["path"], "selected": True})
+                result = server.send_recordings_to_dataset({"expName": "my-voice", "category": ""})
+                self.assertEqual(len(result["copied"]), 1)
+                self.assertTrue(Path(result["datasetDir"]).is_dir())
+                server.delete_recording({"path": saved["path"]})
+                self.assertEqual(server.list_recordings()["recordings"], [])
+                with self.assertRaises(server.HTTPException):
+                    server.delete_recording({"path": str(Path(temporary) / "outside.wav")})
+            finally:
+                server.DATA_DIR = old_data_dir
+
+
 if __name__ == "__main__":
     unittest.main()
