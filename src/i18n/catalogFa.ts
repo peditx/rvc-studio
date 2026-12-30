@@ -1,41 +1,5 @@
 import {AppLocale} from './translations';
 
-export const PITCH_METHODS_FA: Record<string, {label: string; description: string; sublabel: string}> = {
-  rmvpe: {
-    label: 'RMVPE (پیشنهادی)',
-    description: 'تخمین عصبی دقیق گام آواز و گفتار با حداقل نویز و خطا.',
-    sublabel: 'استاندارد آواز',
-  },
-  fcpe: {
-    label: 'FCPE (بسیار سریع)',
-    description: 'تخمین گام فوق‌سریع با تأخیر بسیار کم، مناسب استریم زنده و پردازش دسته‌ای.',
-    sublabel: 'تأخیر بسیار کم',
-  },
-  crepe: {
-    label: 'CREPE',
-    description: 'ردیاب گام CNN با دقت بالا و طول گام (Hop Length) قابل تنظیم.',
-    sublabel: 'دقت ویبراتو',
-  },
-  harvest: {
-    label: 'Harvest',
-    description: 'الگوریتم کلاسیک دقیق F0 با پشتیبانی از فیلتر میانه برای نرم‌سازی گام.',
-    sublabel: 'الگوریتم کلاسیک',
-  },
-  pm: {
-    label: 'PM (Parselmouth)',
-    description: 'تخمین سریع روی CPU با حداقل مصرف منابع پردازشی.',
-    sublabel: 'سریع روی CPU',
-  },
-};
-
-export const TRAINING_PITCH_METHODS_FA: Record<string, string> = {
-  rmvpe_gpu: 'rmvpe_gpu (پیشنهادی روی کارت گرافیک)',
-  rmvpe: 'rmvpe (پردازشگر CPU / تکی)',
-  harvest: 'harvest (چندنخی روی CPU)',
-  pm: 'pm (سریع روی CPU)',
-  dio: 'dio (قدیمی روی CPU)',
-};
-
 export const SAMPLE_RATES_FA: Record<string, string> = {
   '32k': '32k (۳۲,۰۰۰ هرتز)',
   '40k': '40k (۴۰,۰۰۰ هرتز · استاندارد RVC v2)',
@@ -83,7 +47,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'pytorch-core': {
     name: 'هسته PyTorch و TorchAudio',
     shortDescription: 'موتور پردازش تانسور و ابزارهای اسپکتروگرام صوتی مورد استفاده در کل RVC.',
-    whyRequired: 'استخراج ویژگی HuBERT، سنتز صدا، RMVPE و گراف آموزش VITS همگی روی PyTorch اجرا می‌شوند.',
+    whyRequired: 'استخراج ویژگی HuBERT، سنتز صدا، استخراج گام AstraF0 (با شتاب CPU از numba و threadpoolctl) و گراف آموزش VITS همگی روی PyTorch اجرا می‌شوند.',
     downloadSourceLabel: 'مخزن رسمی PyTorch (download.pytorch.org)',
   },
   'fairseq-core': {
@@ -98,23 +62,17 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     whyRequired: 'استخراج محتوای آوایی از صدای ورودی بدون وابستگی به هویت گوینده اصلی.',
     downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI',
   },
-  'rmvpe-weights': {
-    name: 'تخمین‌گر گام RMVPE (rmvpe.pt)',
-    shortDescription: 'مدل مقاوم تشخیص گام آواز در فایل‌های چندصدایی و نویزدار.',
-    whyRequired: 'بهترین و پیشنهادی‌ترین روش استخراج فرکانس پایه (F0) برای آواز و گفتار تمیز در RVC v2.',
-    downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI',
+  'astraf0-weights': {
+    name: 'وزن استخراج گام AstraF0 (astraf0.pt)',
+    shortDescription: 'چک‌پوینت رسمی AstraF0 نسخه ۰.۱.۰؛ تنها استخراج‌گر گام در موتور تازه، جایگزین pm و rmvpe و fcpe.',
+    whyRequired: 'برای مدل‌های دارای F0 در تبدیل صدا، تبدیل زنده و استخراج گام آموزش لازم است؛ مدل‌های بدون F0 به آن نیاز ندارند. دانلود از منبع رسمی KdaiP/AstraF0 با راستی‌آزمایی اندازه و هش انجام می‌شود.',
+    downloadSourceLabel: 'GitHub · KdaiP/AstraF0 (چک‌پوینت رسمی ۰.۱.۰)',
   },
   'faiss-index': {
     name: 'موتور جستجوی برداری Faiss (faiss-cpu)',
     shortDescription: 'موتور جستجوی نزدیک‌ترین همسایه برای تطبیق رنگ صدا از فایل‌های .index.',
     whyRequired: 'بارگذاری و جستجوی بانک ویژگی‌های .index هنگام تبدیل صدا و ساخت IndexIVFFlat پس از آموزش.',
     downloadSourceLabel: 'مخزن PyPI (faiss-cpu)',
-  },
-  'pitch-extractors-pack': {
-    name: 'بسته Parselmouth، TorchFCPE و Hyper-Connections',
-    shortDescription: 'کتابخانه‌های استخراج گام نصب‌شده توسط برنامه (pm با Parselmouth و fcpe با TorchFCPE).',
-    whyRequired: 'تأمین الگوریتم‌های گام pm و fcpe در بخش‌های تبدیل و آموزش مدل.',
-    downloadSourceLabel: 'مخزن PyPI',
   },
   'pretrained-v2-f0': {
     name: 'وزن‌های پایه پیش‌آموزش‌دیده RVC v2 (با F0)',
@@ -157,12 +115,6 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
     shortDescription: 'رابط جریان صوتی کم‌تأخیر برای WASAPI و ASIO در ویندوز.',
     whyRequired: 'دریافت بافر میکروفون و ارسال صدای تبدیل‌شده به خروجی یا کابل مجازی صدا.',
     downloadSourceLabel: 'مخزن PyPI (sounddevice)',
-  },
-  'fcpe-realtime-weights': {
-    name: 'مدل گام فوق‌سریع FCPE (fcpe.pt)',
-    shortDescription: 'مدل تخمین سریع گام بر پایه کانتکست؛ وزن‌ها داخل بسته torchfcpe قرار دارند.',
-    whyRequired: 'استخراج‌گر اختیاری که تأخیر هر فریم در حالت تبدیل زنده را به زیر ۲۰ میلی‌ثانیه می‌رساند؛ وزن‌های fcpe همراه بسته pip ‏torchfcpe عرضه می‌شوند و دانلود جداگانه لازم ندارند.',
-    downloadSourceLabel: 'مخزن PyPI (torchfcpe)',
   },
   'uvr5-weights-pack': {
     name: 'وزن‌های جداسازی PyMSS (بسته Roformer)',

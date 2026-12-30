@@ -3,15 +3,10 @@ import {FolderSync, Play, RefreshCw, Sliders, Square} from 'lucide-react';
 import {
   AudioOutputFormat,
   BatchConversionParams,
-  PitchMethod,
   ModelInventoryEntry,
   VoiceConversionParams,
 } from '../../types/rvc';
-import {
-  OUTPUT_FORMATS,
-  PITCH_METHODS,
-  RESAMPLE_RATES,
-} from '../../data/rvcOptions';
+import {OUTPUT_FORMATS, RESAMPLE_RATES} from '../../data/rvcOptions';
 import {audioObjectUrl, BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
 import {
@@ -27,7 +22,7 @@ import {
 import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {AcousticParticleOrb, OrbOperationMode} from '../shared/AcousticParticleOrb';
 import {useI18n} from '../../i18n/translations';
-import {PITCH_METHODS_FA, RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
+import {RESAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface VoiceConversionViewProps {
   initialModelPath?: string;
@@ -38,12 +33,6 @@ interface VoiceConversionViewProps {
   onOrbModeChange: (mode: OrbOperationMode) => void;
   theme: 'dark' | 'light';
 }
-
-const PITCH_MATRIX_OPTIONS = [
-  {value: 'rmvpe', label: 'RMVPE', sublabel: 'Vocal Standard'},
-  {value: 'fcpe', label: 'FCPE', sublabel: 'Low Latency'},
-  {value: 'pm', label: 'PM', sublabel: 'Fast Praat'},
-];
 
 export function VoiceConversionView({
   initialModelPath,
@@ -70,11 +59,7 @@ export function VoiceConversionView({
     indexPath: '',
     autoMatchIndex: true,
     f0UpKey: 0,
-    f0Method: 'rmvpe',
-    crepeHopLength: 128,
-    f0FilePath: '',
     indexRate: 0.75,
-    filterRadius: 3,
     resampleSr: 0,
     rmsMixRate: 0.25,
     protect: 0.33,
@@ -88,29 +73,17 @@ export function VoiceConversionView({
     outputDir: 'opt',
     indexPath: '',
     f0UpKey: 0,
-    f0Method: 'rmvpe',
     indexRate: 0.75,
-    filterRadius: 3,
     resampleSr: 0,
     rmsMixRate: 0.25,
     protect: 0.33,
     outputFormat: 'wav',
   });
 
-  const pitchMatrixOptions = PITCH_MATRIX_OPTIONS.map((opt) => ({
-    ...opt,
-    sublabel: locale === 'fa' ? PITCH_METHODS_FA[opt.value]?.sublabel ?? opt.sublabel : opt.sublabel,
-  }));
-
   const resampleOptions = RESAMPLE_RATES.map((r) => ({
     value: String(r.value),
     label: locale === 'fa' ? RESAMPLE_RATES_FA[r.value] ?? r.label : r.label,
   }));
-
-  const activePitchDesc =
-    locale === 'fa'
-      ? PITCH_METHODS_FA[single.f0Method]?.description
-      : PITCH_METHODS.find((m) => m.value === single.f0Method)?.description;
 
   // Arriving from training with a finished clone selects it (and its fresh
   // index) in both single and batch conversion.
@@ -469,14 +442,12 @@ export function VoiceConversionView({
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2 border-t border-zinc-100 dark:border-[#1E1E24] items-end">
               <div className="lg:col-span-6 space-y-3">
-                <StudioSegmentedControl
-                  label={tr('Pitch Extraction Engine (f0_method)', 'موتور استخراج گام صدا (f0_method)')}
-                  value={single.f0Method}
-                  options={pitchMatrixOptions}
-                  hint={activePitchDesc}
-                  onChange={(v) => setSingle((s) => ({...s, f0Method: v as PitchMethod}))}
+                <Phase1ReadinessNote
+                  message={tr(
+                    'Pitch extraction: AstraF0 (automatic, no method to choose). F0 models need astraf0.pt from System & Dependencies; no-F0 models convert without it.',
+                    'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود و روش دیگری برای انتخاب نیست. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند؛ مدل‌های بدون F0 بدون آن تبدیل می‌شوند.'
+                  )}
                 />
-
               </div>
 
               <div className="lg:col-span-3 space-y-3">
@@ -686,11 +657,11 @@ export function VoiceConversionView({
               />
             </div>
 
-            <StudioSegmentedControl
-              label={tr('Pitch Extraction Algorithm', 'الگوریتم استخراج گام')}
-              value={batch.f0Method}
-              options={pitchMatrixOptions}
-              onChange={(v) => setBatch((b) => ({...b, f0Method: v as PitchMethod}))}
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch extraction: AstraF0 (automatic). F0 models need astraf0.pt from System & Dependencies.',
+                'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند.'
+              )}
             />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-zinc-100 dark:border-[#1E1E24]">

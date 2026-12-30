@@ -19,14 +19,8 @@ import {
   PretrainedVariant,
   RvcSampleRate,
   RvcVersion,
-  TrainingPitchMethod,
 } from '../../types/rvc';
-import {
-  PRETRAINED_WEIGHT_OPTIONS,
-  RVC_VERSIONS,
-  SAMPLE_RATES,
-  TRAINING_PITCH_METHODS,
-} from '../../data/rvcOptions';
+import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
 import {
@@ -39,11 +33,7 @@ import {
 } from '../shared/AudioControls';
 import {TaskStatus, useTask} from '../shared/TaskStatus';
 import {useI18n} from '../../i18n/translations';
-import {
-  RVC_VERSIONS_FA,
-  SAMPLE_RATES_FA,
-  TRAINING_PITCH_METHODS_FA,
-} from '../../i18n/catalogFa';
+import {RVC_VERSIONS_FA, SAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface TrainingPipelineViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
@@ -77,9 +67,6 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
     Omit<FeatureExtractionParams, 'expName' | 'version' | 'ifF0'>
   >({
     gpuIndices: '',
-    f0Method: 'rmvpe',
-    cpuThreads: 8,
-    rmvpeGpuMode: false,
   });
 
   const [totalEpoch, setTotalEpoch] = useState(200);
@@ -523,43 +510,13 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
                 />
               </div>
 
-              <SelectField
-                id="fe-pitch-method"
-                label={tr('Pitch Extraction Method', 'روش استخراج گام صدا')}
-                value={features.f0Method}
-                options={TRAINING_PITCH_METHODS.map((m) => ({
-                  value: m.value,
-                  label: locale === 'fa' ? TRAINING_PITCH_METHODS_FA[m.value] ?? m.label : m.label,
-                }))}
-                onChange={(v) =>
-                  setFeatures((f) => ({...f, f0Method: v as TrainingPitchMethod}))
-                }
-              />
             </div>
 
-            <SliderParameter
-              id="fe-threads"
-              label={tr(
-                'CPU Extraction Threads (for pm / harvest / dio)',
-                'تعداد رشته‌های CPU (برای pm / harvest / dio)'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch extraction: AstraF0 (automatic; CUDA when available, CPU otherwise). Re-running this step regenerates stale pre-AstraF0 pitch and skips current slices, so old experiments are repaired here before training.',
+                'استخراج گام با AstraF0 به‌صورت خودکار انجام می‌شود (CUDA در صورت موجود بودن، وگرنه CPU). اجرای دوباره‌ی این گام، گام کهنه‌ی پیش از AstraF0 را بازسازی و برش‌های به‌روز را رد می‌کند؛ پس اکسپریمنت‌های قدیمی پیش از آموزش همین‌جا اصلاح می‌شوند.'
               )}
-              value={features.cpuThreads}
-              min={1}
-              max={32}
-              step={1}
-              defaultValue={8}
-              onChange={(v) => setFeatures((f) => ({...f, cpuThreads: v}))}
-            />
-
-            <ToggleParameter
-              id="fe-rmvpe-gpu"
-              label={tr('GPU-Accelerated RMVPE Extraction', 'استخراج شتاب‌یافته RMVPE روی GPU')}
-              description={tr(
-                'Run rmvpe.pt inference on the selected CUDA device for faster F0 extraction.',
-                'اجرای مدل rmvpe.pt روی کارت گرافیک CUDA برای استخراج بسیار سریع‌تر F0.'
-              )}
-              checked={features.rmvpeGpuMode}
-              onChange={(checked) => setFeatures((f) => ({...f, rmvpeGpuMode: checked}))}
             />
           </div>
 
@@ -604,8 +561,8 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
 
             <Phase1ReadinessNote
               message={tr(
-                'Requires the hubert_base weights and rmvpe.pt from System & Dependencies.',
-                'نیازمند وزن‌های hubert_base و فایل rmvpe.pt از بخش سیستم و وابستگی‌ها است.'
+                'Requires the hubert_base weights and, for F0 training, astraf0.pt from System & Dependencies.',
+                'نیازمند وزن‌های hubert_base و برای آموزش دارای F0، فایل astraf0.pt از بخش سیستم و وابستگی‌ها است.'
               )}
             />
           </div>

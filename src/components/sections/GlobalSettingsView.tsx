@@ -35,7 +35,6 @@ export function GlobalSettingsView({
     weightRoot: 'assets/weights',
     weightUvr5Root: 'assets/pymss_weights',
     indexRoot: 'logs',
-    rmvpeRoot: 'assets/rmvpe',
     hubertPath: 'assets/hubert_base/pytorch_model.bin',
     downloadRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
@@ -306,19 +305,6 @@ export function GlobalSettingsView({
                 if (path) setConfig((c) => ({...c, indexRoot: path}));
               }}
             />
-
-            <PathInputField
-              id="cfg-rmvpe-root"
-              label={tr('RMVPE Weights Directory (rmvpe_root)', 'پوشه وزن RMVPE (rmvpe_root)')}
-              value={config.rmvpeRoot}
-              placeholder="assets/rmvpe"
-              onChange={(v) => setConfig((c) => ({...c, rmvpeRoot: v}))}
-              onBrowseRequest={async () => {
-                const path = await pickFolder();
-                if (path) setConfig((c) => ({...c, rmvpeRoot: path}));
-              }}
-            />
-
 
             <PathInputField
               id="cfg-download-root"

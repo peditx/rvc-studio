@@ -83,8 +83,8 @@ class AdapterTests(unittest.TestCase):
     def voice(self, **changes):
         value = {
             "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav", "indexPath": "",
-            "autoMatchIndex": True, "f0UpKey": 0, "f0Method": "rmvpe", "crepeHopLength": 160,
-            "f0FilePath": "", "indexRate": 0.75, "filterRadius": 3, "resampleSr": 0,
+            "autoMatchIndex": True, "f0UpKey": 0,
+            "indexRate": 0.75, "resampleSr": 0,
             "rmsMixRate": 1.0, "protect": 0.33, "outputFormat": "wav",
         }
         value.update(changes)
@@ -106,14 +106,16 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(server.HTTPException):
             server.parse_body({"a": int}, {})
 
-    def test_inference_rejects_unsupported_f0_and_f0_file(self):
-        with self.assertRaises(server.HTTPException) as caught:
-            server.validate_inference(self.voice(f0Method="crepe"))
-        self.assertIn("only pm, rmvpe and fcpe", caught.exception.detail)
+    def test_inference_has_no_pitch_method_to_choose(self):
+        # AstraF0 is the only extractor upstream; the retired method
+        # fields are unknown body fields, never silently ignored.
+        server.validate_inference(self.voice())
+        for dead in ({"f0Method": "rmvpe"}, {"f0FilePath": "pitch.npy"},
+                     {"crepeHopLength": 160}, {"filterRadius": 3}):
+            with self.subTest(dead=dead), self.assertRaises(server.HTTPException):
+                server.parse_body(server.VOICE_SCHEMA, self.voice(**dead))
         with self.assertRaises(server.HTTPException):
-            server.validate_inference(self.voice(f0FilePath="pitch.npy"))
-        for method in ("pm", "rmvpe", "fcpe"):
-            server.validate_inference(self.voice(f0Method=method))
+            server.validate_inference(self.voice(outputFormat="ogg"))
 
     def test_names_and_audio_paths_are_safe(self):
         for value in ("../model", "a/b", "a\\b", ".", "..", "a b", ""):
@@ -145,6 +147,11 @@ class AdapterTests(unittest.TestCase):
             bad = dict(value, unknown=True)
             with self.assertRaises(server.HTTPException):
                 server.save_config(bad, path)
+            # A pre-AstraF0 config still carrying rmvpeRoot loads and
+            # drops the retired key instead of bricking startup.
+            legacy = dict(value, rmvpeRoot="assets/rmvpe")
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(server.load_config(path), value)
 
     def test_bearer_and_x_rvc_token(self):
         with mock.patch.object(server, "API_TOKEN", "secret"):
@@ -172,7 +179,7 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(server.HTTPException):
                 server.preprocess_command(dict(params, normalizeLoudness=False))
 
-    def test_rmvpe_gpu_maps_to_cuda_rmvpe_and_hubert(self):
+    def test_feature_commands_use_astraf0_exp_dir_form(self):
         with tempfile.TemporaryDirectory() as temporary:
             server.ENGINE_DIR = Path(temporary)
             exp = server.ENGINE_DIR / "logs/voice/1_16k_wavs"
@@ -180,15 +187,24 @@ class AdapterTests(unittest.TestCase):
             server.CONFIG = dict(server.CONFIG, device="cuda:0", isHalf=True)
             params = {
                 "expName": "voice", "version": "v2", "ifF0": True, "gpuIndices": "0-1",
-                "f0Method": "rmvpe_gpu", "cpuThreads": 4, "rmvpeGpuMode": True,
             }
             commands = server.feature_commands(params)
-            self.assertEqual(len(commands), 4)
-            self.assertEqual(commands[0][2:4], ["cuda", "2"])
-            self.assertEqual(commands[1][4], "1")
-            self.assertNotIn("rmvpe_gpu", str(commands))
-            self.assertTrue(all(command[1].startswith("train/") for command in commands))
+            # One cache-aware AstraF0 pass, then one HuBERT shard per GPU.
+            self.assertEqual(len(commands), 3)
+            self.assertEqual(
+                commands[0][1:],
+                ["train/dataset/extract_f0.py", "--exp-dir",
+                 str(server.ENGINE_DIR / "logs/voice")])
+            self.assertEqual(commands[1][2:4], ["cuda", "2"])
+            self.assertEqual(commands[2][4], "1")
             self.assertTrue(all(isinstance(command, list) for command in commands))
+            # No-F0 training extracts HuBERT only; dead method fields are
+            # unknown body fields.
+            no_f0 = server.feature_commands(dict(params, ifF0=False))
+            self.assertFalse(any("extract_f0" in command[1] for command in no_f0))
+            with self.assertRaises(server.HTTPException):
+                server.parse_body(server.EXTRACT_SCHEMA,
+                                  dict(params, f0Method="rmvpe", rmvpeGpuMode=True))
 
     def test_training_command_has_no_shell_and_preserves_boolean_flags(self):
         params = {
@@ -200,7 +216,8 @@ class AdapterTests(unittest.TestCase):
         with mock.patch.object(server, "prepare_training", return_value=Path("/tmp/voice")):
             command = server.training_command(params)
         self.assertIsInstance(command, list)
-        self.assertEqual(command[command.index("-f0") + 1], "1")
+        # train.py has no -f0 flag anymore; the filelist selects pitch use.
+        self.assertNotIn("-f0", command)
         self.assertEqual(command[command.index("-c") + 1], "0")
         self.assertEqual(command[command.index("-l") + 1], "1")
         self.assertEqual(command[command.index("-g") + 1], "")
@@ -216,15 +233,27 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(kwargs["cwd"], str(server.ENGINE_DIR))
 
     def test_dependency_url_and_destination_allowlist(self):
-        valid = {"sourceUrl": server.SOURCE_PAGES["rmvpe-weights"], "destPath": "./assets/rmvpe/rmvpe.pt"}
-        server.validate_dependency_request("rmvpe-weights", valid)
+        valid = {"sourceUrl": server.SOURCE_PAGES["astraf0-weights"], "destPath": "./assets/astraf0.pt"}
+        server.validate_dependency_request("astraf0-weights", valid)
+        self.assertIn("raw.githubusercontent.com", server.ALLOWED_DOWNLOAD_HOSTS)
+        server._validate_remote_url(server.ASTRAF0_URL)
         for bad in (
-            dict(valid, sourceUrl="https://evil.example/rmvpe.pt"),
-            dict(valid, destPath="../../rmvpe.pt"),
-            dict(valid, destPath="/tmp/rmvpe.pt"),
+            dict(valid, sourceUrl="https://evil.example/astraf0.pt"),
+            dict(valid, destPath="../../astraf0.pt"),
+            dict(valid, destPath="/tmp/astraf0.pt"),
         ):
             with self.subTest(bad=bad), self.assertRaises(server.HTTPException):
-                server.validate_dependency_request("rmvpe-weights", bad)
+                server.validate_dependency_request("astraf0-weights", bad)
+        # Retired pitch dependencies are gone from every catalog surface.
+        for retired in ("rmvpe-weights", "pitch-extractors-pack", "fcpe-realtime-weights"):
+            self.assertNotIn(retired, server.DEPENDENCY_IDS)
+            self.assertNotIn(retired, server.MODULE_DEPENDENCIES)
+            self.assertNotIn(retired, server.MODULE_CHECKS)
+        # The AstraF0 CPU fast path ships with the core runtime pack.
+        self.assertIn("numba>=0.60,<1", server.MODULE_DEPENDENCIES["pytorch-core"])
+        self.assertIn("threadpoolctl>=3.5,<4", server.MODULE_DEPENDENCIES["pytorch-core"])
+        checked = {name for name, _dist, _spec in server.MODULE_CHECKS["pytorch-core"]}
+        self.assertTrue({"numba", "threadpoolctl"} <= checked)
 
     def test_archive_traversal_is_rejected_and_valid_binaries_extract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -246,35 +275,48 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(len(outputs), 2)
             self.assertEqual((root / "out/ffmpeg").read_bytes(), b"real")
 
-    def test_merge_wraps_bool_in_upstream_localized_f0(self):
+    def test_merge_and_extract_use_new_upstream_signatures(self):
+        # merge(path1, path2, alpha, sr, info, name, version) and
+        # extract_small_model(path, name, sr, info, version): no f0
+        # argument, upstream derives it from the pitch embedding.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             server.ENGINE_DIR = root / "engine"
             server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "weights"))
-            for flag in (True, False):
-                module = types.ModuleType("train.process_ckpt")
-                module.i18n = lambda value: {"是": "Yes", "否": "No", "成功": "OK"}[value]
-                name = f"merged-{flag}"
-                def merge(*args):
-                    target = server.ENGINE_DIR / "assets/weights" / f"{name}.pth"
+            calls = {}
+            def writer(key):
+                def run(*args):
+                    calls[key] = args
+                    target = server.ENGINE_DIR / "assets/weights" / f"{args[5] if key == 'merge' else args[1]}.pth"
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(b"model")
-                    merge.args = args
                     return "OK"
-                module.merge = merge
-                package = types.ModuleType("train")
-                package.process_ckpt = module
-                body = {
-                    "modelAPath": "a.pth", "modelBPath": "b.pth", "alpha": 0.5, "saveName": name,
-                    "sampleRate": "40k", "ifF0": flag, "version": "v2", "info": "test",
-                }
-                with mock.patch.dict(sys.modules, {"train": package, "train.process_ckpt": module}), \
-                     mock.patch.object(server, "require_dependencies"), \
-                     mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
-                    result = server.model_merge(body)
-                self.assertEqual(merge.args[4], "Yes" if flag else "No")
-                self.assertEqual(result["payload"]["ifF0"], flag)
-                self.assertTrue(Path(result["payload"]["outputPath"]).is_file())
+                return run
+            module = types.ModuleType("train.process_ckpt")
+            module.i18n = lambda value: {"成功": "OK"}[value]
+            module.merge = writer("merge")
+            module.extract_small_model = writer("extract")
+            package = types.ModuleType("train")
+            package.process_ckpt = module
+            merge_body = {
+                "modelAPath": "a.pth", "modelBPath": "b.pth", "alpha": 0.5,
+                "saveName": "merged", "sampleRate": "40k", "version": "v2", "info": "test",
+            }
+            extract_body = {
+                "checkpointPath": "G_1.pth", "saveName": "small",
+                "sampleRate": "40k", "version": "v2", "info": "test",
+            }
+            with mock.patch.dict(sys.modules, {"train": package, "train.process_ckpt": module}), \
+                 mock.patch.object(server, "require_dependencies"), \
+                 mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
+                merged = server.model_merge(merge_body)
+                extracted = server.model_extract(extract_body)
+            self.assertEqual(calls["merge"], ("a.pth", "b.pth", 0.5, "40k", "test", "merged", "v2"))
+            self.assertEqual(calls["extract"], ("G_1.pth", "small", "40k", "test", "v2"))
+            self.assertNotIn("ifF0", merged["payload"])
+            self.assertNotIn("ifF0", extracted["payload"])
+            with self.assertRaises(server.HTTPException):
+                server.parse_body(server.MERGE_SCHEMA, dict(merge_body, ifF0=True))
 
     def test_onnx_export_validates_opset_sr_and_suffix(self):
         body = {"sourceModelPath": "a.pth", "outputOnnxPath": "a.onnx", "sampleRate": "40k", "opsetVersion": 14}
@@ -302,7 +344,7 @@ class AdapterTests(unittest.TestCase):
                 "modelPath": "assets/weights/test.pth", "indexPath": "", "speakerId": 0,
                 "hostApi": "ALSA", "inputDevice": "mic", "outputDevice": "spk",
                 "exclusiveMode": False, "sampleRate": 40000, "thresholdDb": -45,
-                "pitch": 0, "formantShift": 0, "f0Method": "rmvpe", "indexRate": 0,
+                "pitch": 0, "formantShift": 0, "indexRate": 0,
                 "rmsMixRate": 0.25, "blockTime": 0.25, "crossfadeLength": 0.05,
                 "extraTime": 2.5, "cpuThreads": 4, "inputNoiseReduce": False,
                 "outputNoiseReduce": False,
@@ -312,7 +354,7 @@ class AdapterTests(unittest.TestCase):
 
         server.validate_realtime(body())  # baseline passes
         bad_params = (
-            {"f0Method": "crepe"}, {"speakerId": 1}, {"sampleRate": 44100},
+            {"speakerId": 1}, {"sampleRate": 44100},
             {"thresholdDb": -70}, {"blockTime": 5}, {"indexRate": 1.5},
             {"cpuThreads": 0}, {"formantShift": 3}, {"pitch": 30},
         )
@@ -320,9 +362,11 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaises(server.HTTPException) as caught:
                 server.validate_realtime(body(**override))
             self.assertEqual(caught.exception.status_code, 400)
-        # phaseVocoder is gone from the schema: the upstream engine has no such knob.
-        with self.assertRaises(server.HTTPException):
-            server.parse_body(server.REALTIME_SCHEMA, {**body(), "phaseVocoder": False})
+        # phaseVocoder and the pitch method are gone from the schema:
+        # the upstream engine has neither knob (AstraF0 only).
+        for dead in ("phaseVocoder", "f0Method"):
+            with self.subTest(dead=dead), self.assertRaises(server.HTTPException):
+                server.parse_body(server.REALTIME_SCHEMA, {**body(), dead: False})
 
     def test_realtime_devices_are_honest_without_sounddevice(self):
         with mock.patch.dict(sys.modules, {"sounddevice": None}):
@@ -866,15 +910,15 @@ class SyncRegressionTests(unittest.TestCase):
         self.assertEqual(download.call_args.args[2]["indexUrl"], "https://mirror.example.com/simple")
 
     def test_running_dependency_operation_is_reported_active(self):
-        server.DOWNLOADS["rmvpe-weights"] = threading.Event()
+        server.DOWNLOADS["astraf0-weights"] = threading.Event()
         try:
-            status = server.dependency_status()["payload"]["rmvpe-weights"]
+            status = server.dependency_status()["payload"]["astraf0-weights"]
             # A second download click while one is running is a readable
             # 409, and the UI disables the row buttons while active.
             with self.assertRaises(server.HTTPException) as caught:
-                server.download_dependency("rmvpe-weights")
+                server.download_dependency("astraf0-weights")
         finally:
-            server.DOWNLOADS.pop("rmvpe-weights")
+            server.DOWNLOADS.pop("astraf0-weights")
         self.assertTrue(status["active"])
         self.assertEqual(caught.exception.status_code, 409)
         self.assertIn("already downloading/installing", caught.exception.detail)
@@ -916,12 +960,12 @@ class SyncRegressionTests(unittest.TestCase):
         # installed and be skipped by every later download.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            model = root / "rmvpe.pt"
+            model = root / "astraf0.pt"
             model.write_bytes(b"PK\x03\x04 truncated checkpoint without central directory")
             self.assertFalse(server._file_looks_complete(model))
-            with mock.patch.object(server, "rmvpe_path", return_value=model):
+            with mock.patch.object(server, "astraf0_path", return_value=model):
                 with self.assertRaises(RuntimeError):
-                    server.verify_dependency("rmvpe-weights", load=False)
+                    server.verify_dependency("astraf0-weights", load=False)
             calls = []
             def fake_stream(url, destination, event, expected_size=None):
                 calls.append(url)
@@ -929,7 +973,7 @@ class SyncRegressionTests(unittest.TestCase):
                     bundle.writestr("weights", b"ok")
             with mock.patch.object(server, "_stream_download", fake_stream):
                 downloaded, skipped = server._download_files(
-                    [("https://huggingface.co/x/rmvpe.pt", model)], threading.Event())
+                    [(server.ASTRAF0_URL, model, server.ASTRAF0_SIZE)], threading.Event())
             self.assertEqual(downloaded, [str(model)])
             self.assertEqual(skipped, [])
             self.assertTrue(server._file_looks_complete(model))
@@ -984,7 +1028,7 @@ class SyncRegressionTests(unittest.TestCase):
         server.DOWNLOADS["training-toolkit"] = threading.Event()
         try:
             with self.assertRaises(server.HTTPException) as caught:
-                server.download_dependency("rmvpe-weights")
+                server.download_dependency("astraf0-weights")
             with self.assertRaises(server.HTTPException):
                 server.download_pymss_weights(["vocals-bs-roformer-368"])
         finally:
@@ -1196,7 +1240,7 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertIn("System & Dependencies", caught.exception.detail)
             with self.assertRaises(server.HTTPException) as caught:
                 server.single_conversion({
-                    "f0Method": "rmvpe", "f0FilePath": "", "outputFormat": "wav",
+                    "modelPath": "model.pth", "outputFormat": "wav",
                     "indexRate": 0.5, "rmsMixRate": 0.25, "protect": 0.33,
                     "resampleSr": 0,
                 })
@@ -1218,11 +1262,11 @@ class SyncRegressionTests(unittest.TestCase):
 
         with self.assertLogs(server.LOGGER, level="ERROR") as captured:
             error = server._download_error(
-                "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt",
+                server.ASTRAF0_URL,
                 ConnectionError("cut off"),
             )
-        self.assertIn("huggingface.co", str(error))
-        self.assertTrue(any("rmvpe.pt" in line and "huggingface.co" in line for line in captured.output))
+        self.assertIn("raw.githubusercontent.com", str(error))
+        self.assertTrue(any("astraf0.pt" in line and "raw.githubusercontent.com" in line for line in captured.output))
 
         import asyncio
         request = types.SimpleNamespace(
@@ -1476,6 +1520,124 @@ class SyncRegressionTests(unittest.TestCase):
             models = {model["name"]: model for model in inventory["models"]}
             self.assertIn("my-voice_e200_s1000", models)
             self.assertTrue(models["my-voice_e200_s1000"]["associatedIndexPath"].endswith(".index"))
+
+
+    def _write_checkpoint(self, path, with_pitch):
+        import zipfile as zip_module
+        keys = b"weight enc_g.weight " + (b"enc_p.emb_pitch.weight" if with_pitch else b"")
+        with zip_module.ZipFile(path, "w") as bundle:
+            bundle.writestr("archive/data.pkl", keys)
+        return path
+
+    def test_astraf0_gate_follows_model_pitch_embedding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            f0_model = self._write_checkpoint(root / "f0.pth", True)
+            plain_model = self._write_checkpoint(root / "plain.pth", False)
+            self.assertTrue(server._model_uses_f0(f0_model))
+            self.assertFalse(server._model_uses_f0(plain_model))
+            # Unreadable checkpoints count as F0 (gate, never crash mid-run).
+            broken = root / "broken.pth"
+            broken.write_bytes(b"not a checkpoint")
+            self.assertTrue(server._model_uses_f0(broken))
+            params = {"modelPath": str(f0_model), "indexRate": 0}
+            self.assertIn("astraf0-weights", server._inference_dependencies(params))
+            params = {"modelPath": str(plain_model), "indexRate": 0}
+            self.assertNotIn("astraf0-weights", server._inference_dependencies(params))
+            self.assertEqual(server._astraf0_dependencies(str(f0_model)), ["astraf0-weights"])
+            self.assertEqual(server._astraf0_dependencies(str(plain_model)), [])
+
+    def test_vc_single_call_has_no_pitch_method_argument(self):
+        captured = {}
+        class FakeVc:
+            def vc_single(self, *args):
+                captured["args"] = args
+                return "ok", (40000, [0.0])
+        cli = types.ModuleType("infer.cli")
+        cli.write_audio = lambda path, audio, sr, fmt: Path(path).write_bytes(b"wav")
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.dict(sys.modules, {"infer": types.ModuleType("infer"), "infer.cli": cli}):
+            output = Path(temporary) / "out.wav"
+            params = {"f0UpKey": 2, "indexRate": 0.75, "resampleSr": 0,
+                      "rmsMixRate": 0.25, "protect": 0.33, "outputFormat": "wav"}
+            server._convert_one(FakeVc(), 0, "voice.index", params, Path("in.wav"), output)
+        self.assertEqual(captured["args"], (0, "in.wav", 2, "voice.index", 0.75, 0, 0.25, 0.33))
+
+    def test_training_paths_active_slices_stale_f0_and_speaker_column(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            exp = Path(temporary) / "voice"
+            for folder in ("0_gt_wavs", "1_16k_wavs", "3_feature768", "2a_f0", "2b-f0nsf"):
+                (exp / folder).mkdir(parents=True)
+            def slice_files(name):
+                (exp / "0_gt_wavs" / f"{name}.wav").write_bytes(b"gt")
+                (exp / "1_16k_wavs" / f"{name}.wav").write_bytes(b"16k")
+                (exp / "3_feature768" / f"{name}.npy").write_bytes(b"feat")
+                (exp / "2a_f0" / f"{name}.wav.npy").write_bytes(b"f0")
+                (exp / "2b-f0nsf" / f"{name}.wav.npy").write_bytes(b"f0nsf")
+            slice_files("keep")
+            slice_files("old")
+            # Only "keep" is in the latest preprocessing run; "old" is a
+            # leftover slice that must not enter the filelist.
+            cache = exp / ".rvc_cache"
+            cache.mkdir()
+            (cache / "slices.json").write_text(json.dumps(["keep.wav"]), encoding="utf-8")
+            # Legacy F0 (no AstraF0 record) blocks training readably.
+            with self.assertRaises(server.HTTPException) as caught:
+                server._training_paths(exp, "v2", True, speaker_id=3)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("stale", caught.exception.detail)
+            self.assertIn("feature extraction again", caught.exception.detail)
+            # Stamp a current AstraF0 record exactly as upstream does.
+            stamp = lambda path: [path.stat().st_size, path.stat().st_mtime_ns]
+            record_dir = cache / "f0"
+            record_dir.mkdir()
+            (record_dir / "keep.wav.json").write_text(json.dumps({
+                "source": stamp(exp / "1_16k_wavs/keep.wav"),
+                "method": server.ASTRAF0_CACHE_ID,
+                "outputs": [stamp(exp / "2a_f0/keep.wav.npy"),
+                            stamp(exp / "2b-f0nsf/keep.wav.npy")],
+            }), encoding="utf-8")
+            lines, _mute = server._training_paths(exp, "v2", True, speaker_id=3)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("keep.wav", lines[0])
+            self.assertNotIn("old", lines[0])
+            # 5 columns with pitch, speaker last: the upstream loader
+            # and architecture selection depend on exactly this shape.
+            self.assertEqual(lines[0].split("|")[-1], "3")
+            self.assertEqual(len(lines[0].split("|")), 5)
+            no_f0, _mute = server._training_paths(exp, "v2", False, speaker_id=3)
+            self.assertEqual(len(no_f0[0].split("|")), 3)
+
+    def test_astraf0_download_is_blob_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            target = server.astraf0_path()
+            def fake_download(files, event, force=False):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"same-size-substitute")
+                return [str(target)], []
+            with mock.patch.object(server, "_download_files", side_effect=fake_download):
+                with self.assertRaises(RuntimeError) as caught:
+                    server.download_dependency("astraf0-weights")
+            self.assertIn("SHA-1 verification", str(caught.exception))
+            self.assertFalse(target.exists())
+            # The official bytes pass: pin the expected digest to the
+            # fake payload and confirm the success path verifies.
+            import hashlib
+            payload = b"official-checkpoint-bytes"
+            digest = hashlib.sha1(b"blob %d\0" % len(payload) + payload).hexdigest()
+            def good_download(files, event, force=False):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+                return [str(target)], []
+            with mock.patch.object(server, "_download_files", side_effect=good_download), \
+                    mock.patch.object(server, "ASTRAF0_BLOB_SHA1", digest), \
+                    mock.patch.object(server, "verify_dependency",
+                                      return_value={"verified": True}):
+                result = server.download_dependency("astraf0-weights")
+            self.assertEqual(result["downloaded"], [str(target)])
+            self.assertTrue(target.is_file())
 
 
 if __name__ == "__main__":

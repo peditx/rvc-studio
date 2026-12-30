@@ -1,6 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {Mic, Play, RefreshCw, Square} from 'lucide-react';
-import {PitchMethod, RealtimeDeviceList, RealtimeParams, RealtimeSessionStatus} from '../../types/rvc';
+import {RealtimeDeviceList, RealtimeParams, RealtimeSessionStatus} from '../../types/rvc';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {
   PathInputField,
@@ -9,12 +9,10 @@ import {
   SelectField,
   SliderParameter,
   StudioRotaryKnob,
-  StudioSegmentedControl,
   ToggleParameter,
 } from '../shared/AudioControls';
 import {AcousticParticleOrb, OrbOperationMode} from '../shared/AcousticParticleOrb';
 import {useI18n} from '../../i18n/translations';
-import {PITCH_METHODS_FA} from '../../i18n/catalogFa';
 
 interface RealtimeViewProps {
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
@@ -23,20 +21,13 @@ interface RealtimeViewProps {
   theme: 'dark' | 'light';
 }
 
-// The upstream real-time engine (infer/rtrvc.py) supports pm, rmvpe and fcpe only.
-const LIVE_PITCH_OPTIONS = [
-  {value: 'fcpe', label: 'FCPE', sublabel: 'Ultra Low Latency'},
-  {value: 'rmvpe', label: 'RMVPE', sublabel: 'Clean Vocal'},
-  {value: 'pm', label: 'PM', sublabel: 'Minimal CPU'},
-];
-
 export function RealtimeView({
   onBridgeReceipt,
   orbMode,
   onOrbModeChange,
   theme,
 }: RealtimeViewProps) {
-  const {locale, tr} = useI18n();
+  const {tr} = useI18n();
   const [devices, setDevices] = useState<RealtimeDeviceList | null>(null);
   const [status, setStatus] = useState<RealtimeSessionStatus | null>(null);
   const [streamArmed, setStreamArmed] = useState(false);
@@ -52,7 +43,6 @@ export function RealtimeView({
     thresholdDb: -45,
     pitch: 0,
     formantShift: 0,
-    f0Method: 'fcpe',
     indexRate: 0.3,
     rmsMixRate: 0.25,
     blockTime: 0.25,
@@ -110,11 +100,6 @@ export function RealtimeView({
       window.clearInterval(timer);
     };
   }, [streamArmed]);
-
-  const livePitchOptions = LIVE_PITCH_OPTIONS.map((opt) => ({
-    ...opt,
-    sublabel: locale === 'fa' ? PITCH_METHODS_FA[opt.value]?.sublabel ?? opt.sublabel : opt.sublabel,
-  }));
 
   const handleStart = async () => {
     const res = await rvcBackendBridge.startRealtimeConversion(params);
@@ -392,15 +377,11 @@ export function RealtimeView({
               />
             </div>
 
-            <StudioSegmentedControl
-              label={tr('Pitch Detection Engine', 'موتور تشخیص گام')}
-              value={params.f0Method}
-              options={livePitchOptions}
-              hint={tr(
-                'FCPE or RMVPE recommended for live voice streams.',
-                'الگوریتم FCPE یا RMVPE برای استریم زنده پیشنهاد می‌شود.'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch detection: AstraF0 (automatic, streaming). F0 models need astraf0.pt from System & Dependencies; no-F0 models run without it.',
+                'تشخیص گام با AstraF0 به‌صورت خودکار و جریانی انجام می‌شود. مدل‌های دارای F0 به فایل astraf0.pt از بخش سیستم و وابستگی‌ها نیاز دارند؛ مدل‌های بدون F0 بدون آن اجرا می‌شوند.'
               )}
-              onChange={(v) => setParams((p) => ({...p, f0Method: v as PitchMethod}))}
             />
           </div>
 
@@ -452,7 +433,7 @@ export function RealtimeView({
 
             <SliderParameter
               id="rt-cpu-threads"
-              label={tr('I/O & Harvest CPU Threads', 'تعداد رشته‌های CPU')}
+              label={tr('CPU Threads', 'تعداد رشته‌های CPU')}
               value={params.cpuThreads}
               min={1}
               max={16}
@@ -487,7 +468,7 @@ export function RealtimeView({
             <Phase1ReadinessNote
               message={tr(
                 'Real-time runs in a separate worker process on sounddevice/PortAudio. Install the sounddevice-portaudio dependency first. The start receipt carries the worker log path; live timing streams from the worker heartbeat.',
-                ''
+                'تبدیل زنده در یک پردازش جداگانه با sounddevice/PortAudio اجرا می‌شود. ابتدا وابستگی sounddevice-portaudio را نصب کنید. رسید شروع، مسیر لاگ پردازش را نشان می‌دهد و زمان‌بندی زنده از ضربان همان پردازش می‌رسد.'
               )}
             />
           </div>

@@ -49,7 +49,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 1. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
 2. **Dataset Prep** (Training Pipeline) — slices, resamples and normalizes the recordings into training segments.
-3. **Feature Extraction** — HuBERT features (and pitch/f0) are extracted from the prepared dataset.
+3. **Feature Extraction** — HuBERT features and AstraF0 pitch (f0) are extracted from the prepared dataset. Pitch extraction is automatic — there is no method to choose — and re-running this step regenerates stale pre-AstraF0 pitch in old experiments before training.
 4. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
 5. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
 6. **Convert & sing** — finished clone weights and the fresh index are copied into your chosen model folder; **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
@@ -78,7 +78,8 @@ This is a Windows-only app. Linux and macOS are not supported.
 - **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
 - **Storage location is selectable** — Settings → Storage & Data Location chooses where new runtime, engine, model, and output data lives (e.g. D:) and can open the data folder in one click. Existing files are not moved automatically; copy them yourself if you change location
 - **Self-downloaded weights work at any size** — files you place yourself (RVC `.pth` / `.index`, PyMSS separation checkpoints — e.g. a multi-GB pack from another app) are used as-is; pinned byte sizes only integrity-check files the app downloads itself from the upstream catalog, and user files are never modified or deleted
-- **Upstream RVC pinned** to commit `81eed5e8f68b6bed1789f682fe78cdd324495afc` (submodule)
+- **Upstream RVC**: the adapter targets commit `18fe9fc8e820b9845cdfdb3b20409f5f4b17113c` (AstraF0 pitch extraction). The submodule pin bump from `81eed5e8f68b6bed1789f682fe78cdd324495afc` is still pending — until it lands, this branch must not be released, because the adapter calls the new upstream signatures
+- **AstraF0 weights** (`assets/astraf0.pt`, ~4.1 MB) download from System & Dependencies with size and SHA-1 verification against the official KdaiP/AstraF0 0.1.0 checkpoint; F0 models need them for conversion, real-time and training extraction, no-F0 models do not
 
 ---
 
@@ -86,7 +87,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 
 | Feature | Status |
 |---------|--------|
-| **Single Inference** | Implemented (`pm` • `rmvpe` • `fcpe` pitch extractors); end-to-end verification on a real Windows GPU is still pending |
+| **Single Inference** | Implemented (AstraF0 pitch extraction, automatic); end-to-end verification on a real Windows GPU is still pending |
 | **Batch Conversion** | Implemented; end-to-end verification pending |
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
 | **PyMSS (UVR5) Separation** | Implemented (only the selected model's weights are required; download per model, or use your own); end-to-end verification pending |
@@ -138,7 +139,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (62 tests)
+# Backend tests (66 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting
@@ -154,7 +155,7 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 
 | Component | Source | Commit |
 |-----------|--------|--------|
-| **RVC Engine** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | `81eed5e8f68b6bed1789f682fe78cdd324495afc` |
+| **RVC Engine** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | adapter targets `18fe9fc8e820b9845cdfdb3b20409f5f4b17113c`; submodule pin bump pending (still `81eed5e8f68b6bed1789f682fe78cdd324495afc`) |
 | **License** | MIT (RVC upstream + PeDitX wrapper) | Root LICENSE · submodule LICENSE |
 
 ---

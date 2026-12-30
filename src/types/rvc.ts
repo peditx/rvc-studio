@@ -20,8 +20,7 @@ export type RvcFeatureTag =
   | 'Index Creation'
   | 'Model Export & Conversion';
 
-export type PitchMethod = 'rmvpe' | 'fcpe' | 'crepe' | 'harvest' | 'pm';
-export type TrainingPitchMethod = 'rmvpe' | 'rmvpe_gpu' | 'harvest' | 'pm' | 'dio';
+// Pitch extraction is AstraF0 only upstream; there is no method type.
 export type RvcVersion = 'v1' | 'v2';
 export type RvcSampleRate = '32k' | '40k' | '48k';
 export type AudioOutputFormat = 'wav' | 'flac' | 'mp3' | 'm4a';
@@ -33,11 +32,7 @@ export interface VoiceConversionParams {
   indexPath: string;
   autoMatchIndex: boolean;
   f0UpKey: number;
-  f0Method: PitchMethod;
-  crepeHopLength: number;
-  f0FilePath: string;
   indexRate: number;
-  filterRadius: number;
   resampleSr: number;
   rmsMixRate: number;
   protect: number;
@@ -61,9 +56,7 @@ export interface BatchConversionParams {
   outputDir: string;
   indexPath: string;
   f0UpKey: number;
-  f0Method: PitchMethod;
   indexRate: number;
-  filterRadius: number;
   resampleSr: number;
   rmsMixRate: number;
   protect: number;
@@ -82,7 +75,6 @@ export interface RealtimeParams {
   thresholdDb: number;
   pitch: number;
   formantShift: number;
-  f0Method: PitchMethod;
   indexRate: number;
   rmsMixRate: number;
   blockTime: number;
@@ -151,9 +143,6 @@ export interface FeatureExtractionParams {
   version: RvcVersion;
   ifF0: boolean;
   gpuIndices: string;
-  f0Method: TrainingPitchMethod;
-  cpuThreads: number;
-  rmvpeGpuMode: boolean;
 }
 
 export interface TrainingParams {
@@ -248,7 +237,6 @@ export interface ModelMergeParams {
   alpha: number;
   saveName: string;
   sampleRate: RvcSampleRate;
-  ifF0: boolean;
   version: RvcVersion;
   info: string;
 }
@@ -257,7 +245,6 @@ export interface ModelExtractParams {
   checkpointPath: string;
   saveName: string;
   sampleRate: RvcSampleRate;
-  ifF0: boolean;
   version: RvcVersion;
   info: string;
 }
@@ -279,7 +266,6 @@ export interface GlobalConfigParams {
   weightRoot: string;
   weightUvr5Root: string;
   indexRoot: string;
-  rmvpeRoot: string;
   hubertPath: string;
   downloadRoot: string;
   ffmpegBinaryPath: string;

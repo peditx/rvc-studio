@@ -205,7 +205,7 @@ export function SystemDependenciesView({
     {
       label: tr('Pretrained RVC Weights', 'وزن‌های پیش‌آموزش‌دیده RVC'),
       value: localizeUnprobedText(activeProfile.pretrainedWeightsStatus, locale),
-      sub: 'hubert_base · rmvpe.pt · pretrained_v2',
+      sub: 'hubert_base · astraf0.pt · pretrained_v2',
     },
   ];
 

@@ -25,7 +25,6 @@ import {
   SectionHeader,
   SelectField,
   StudioRotaryKnob,
-  ToggleParameter,
 } from '../shared/AudioControls';
 import {useI18n} from '../../i18n/translations';
 
@@ -45,18 +44,12 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
   const [inspectInfo, setInspectInfo] = useState('');
   const [models, setModels] = useState<ModelInventoryEntry[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
-  // True when the selected checkpoint's metadata does not say whether it was
-  // trained with F0; the toggle then keeps the user's current choice and the
-  // export tab says so instead of silently guessing.
-  const [extractF0Unknown, setExtractF0Unknown] = useState(false);
-
   const [mergeParams, setMergeParams] = useState<ModelMergeParams>({
     modelAPath: '',
     modelBPath: '',
     alpha: 0.5,
     saveName: 'merged_voice_v2',
     sampleRate: '40k',
-    ifF0: true,
     version: 'v2',
     info: '',
   });
@@ -65,7 +58,6 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
     checkpointPath: '',
     saveName: 'extracted_speaker',
     sampleRate: '40k',
-    ifF0: true,
     version: 'v2',
     info: '',
   });
@@ -334,16 +326,12 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                   type="button"
                   key={checkpoint.id}
                   onClick={() => {
-                    const {generatorFile: checkpointPath, sampleRate, version, ifF0} = checkpoint;
-                    setExtractF0Unknown(ifF0 === null);
+                    const {generatorFile: checkpointPath, sampleRate, version} = checkpoint;
                     setExtractParams((p) => ({
                       ...p,
                       checkpointPath,
                       sampleRate,
                       version,
-                      // Unknown F0 metadata: keep the user's current toggle
-                      // choice (default on) rather than inventing a value.
-                      ifF0: ifF0 ?? p.ifF0,
                     }));
                     setTab('export');
                   }}
@@ -471,15 +459,11 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
               />
             </div>
 
-            <ToggleParameter
-              id="merge-f0"
-              label={tr('Pitch Guidance (if_f0)', 'هدایت گام (if_f0)')}
-              description={tr(
-                'Must match source models A and B.',
-                'باید با وضعیت مدل‌های مبدأ A و B مطابقت داشته باشد.'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch guidance (F0) is detected from the source weights automatically; both models must share the same structure.',
+                'هدایت گام (F0) به‌صورت خودکار از وزن‌های مبدأ تشخیص داده می‌شود؛ هر دو مدل باید ساختار یکسانی داشته باشند.'
               )}
-              checked={mergeParams.ifF0}
-              onChange={(checked) => setMergeParams((m) => ({...m, ifF0: checked}))}
             />
 
             <div className="space-y-1.5">
@@ -579,27 +563,12 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
               />
             </div>
 
-            <ToggleParameter
-              id="ext-f0"
-              label={tr('Pitch Guidance (if_f0)', 'هدایت گام (if_f0)')}
-              description={tr(
-                'Enable if checkpoint was trained with F0 pitch contours.',
-                'در صورتی که چک‌پوینت با راهنمای گام F0 آموزش دیده، فعال بگذارید.'
+            <Phase1ReadinessNote
+              message={tr(
+                'Pitch guidance (F0) is detected from the checkpoint weights automatically; nothing to set here.',
+                'هدایت گام (F0) به‌صورت خودکار از وزن‌های چک‌پوینت تشخیص داده می‌شود؛ اینجا چیزی برای تنظیم نیست.'
               )}
-              checked={extractParams.ifF0}
-              onChange={(checked) => {
-                setExtractF0Unknown(false);
-                setExtractParams((p) => ({...p, ifF0: checked}));
-              }}
             />
-            {extractF0Unknown && (
-              <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                {tr(
-                  'This checkpoint does not record whether it was trained with F0, so your current toggle choice above is kept. Change it if the model was trained without pitch guidance.',
-                  'این چک‌پوینت مشخص نمی‌کند با F0 آموزش دیده یا نه، پس انتخاب فعلی شما در بالا حفظ شد. اگر مدل بدون راهنمای گام آموزش دیده، آن را تغییر دهید.'
-                )}
-              </p>
-            )}
 
             <button
               type="button"

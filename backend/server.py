@@ -43,6 +43,18 @@ AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".
 OUTPUT_FORMATS = {"wav", "flac", "mp3", "m4a"}
 SAMPLE_RATES = {"32k": 32000, "40k": 40000, "48k": 48000}
 
+# Upstream 18fe9fc8 replaced every pitch extractor (pm/rmvpe/fcpe) with
+# AstraF0 0.1.0: bundled code in infer/astraf0, weights at
+# assets/astraf0.pt, F0 cache records stamped with this identifier
+# (train/feature_cache.py F0_CACHE_ID). The checkpoint is pinned to the
+# official KdaiP/AstraF0 commit the upstream README names; size and git
+# blob SHA-1 verify what this app downloads.
+ASTRAF0_DEPENDENCY_ID = "astraf0-weights"
+ASTRAF0_URL = "https://raw.githubusercontent.com/KdaiP/AstraF0/f1b4d62dc9e71cae825133b83aad1dfa58d81478/astraf0/astraf0.pt"
+ASTRAF0_SIZE = 4335412
+ASTRAF0_BLOB_SHA1 = "c55613ce55bdfd1416a8e6f77c69c46ecafb4c29"
+ASTRAF0_CACHE_ID = "astraf0-0.1.0"
+
 # The desktop shell redirects stderr to logs/backend.log in the data
 # folder. Everything a user might need to send for diagnosis — failed
 # operations with their cause, not just uvicorn access lines — goes
@@ -101,7 +113,7 @@ def download_root():
 def ensure_dirs():
     for path in (DATA_DIR / "outputs", DATA_DIR / "logs", DATA_DIR / "tasks", DATA_DIR / "downloads"):
         path.mkdir(parents=True, exist_ok=True)
-    for path in ("assets/weights", "assets/indices", "assets/rmvpe", "assets/hubert_base", "assets/pretrained", "assets/pretrained_v2", "logs"):
+    for path in ("assets/weights", "assets/indices", "assets/hubert_base", "assets/pretrained", "assets/pretrained_v2", "logs"):
         (ENGINE_DIR / path).mkdir(parents=True, exist_ok=True)
 
 
@@ -111,7 +123,6 @@ def default_config():
         "weightRoot": str(ENGINE_DIR / "assets/weights"),
         "weightUvr5Root": str(ENGINE_DIR / "assets/pymss_weights"),
         "indexRoot": str(ENGINE_DIR / "logs"),
-        "rmvpeRoot": str(ENGINE_DIR / "assets/rmvpe"),
         "hubertPath": str(ENGINE_DIR / "assets/hubert_base"),
         "downloadRoot": str(DATA_DIR / "downloads"),
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
@@ -120,7 +131,7 @@ def default_config():
 
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
-    "weightRoot": str, "weightUvr5Root": str, "indexRoot": str, "rmvpeRoot": str,
+    "weightRoot": str, "weightUvr5Root": str, "indexRoot": str,
     "hubertPath": str, "downloadRoot": str, "ffmpegBinaryPath": str, "language": str,
 }
 
@@ -158,7 +169,12 @@ def load_config(path=None):
     if config_path.is_file():
         with config_path.open(encoding="utf-8") as handle:
             saved = json.load(handle)
-        if type(saved) is not dict or set(saved) - set(CONFIG_SCHEMA):
+        if type(saved) is not dict:
+            raise ValueError("Config contains unknown fields or is not an object")
+        # rmvpeRoot belonged to the retired RMVPE extractor; an existing
+        # config carrying it must load (and drop it), not brick the app.
+        saved.pop("rmvpeRoot", None)
+        if set(saved) - set(CONFIG_SCHEMA):
             raise ValueError("Config contains unknown fields or is not an object")
         parse_body({key: CONFIG_SCHEMA[key] for key in saved}, saved)
         result.update(saved)
@@ -170,7 +186,6 @@ def apply_config(value):
     os.environ["weight_pymss_root"] = value["weightUvr5Root"]
     os.environ["index_root"] = value["indexRoot"]
     os.environ["outside_index_root"] = str(ENGINE_DIR / "assets/indices")
-    os.environ["rmvpe_root"] = value["rmvpeRoot"]
     binary = Path(value["ffmpegBinaryPath"]).expanduser()
     extra_paths = [str(DATA_DIR / "bin")]
     if binary.parent != Path("."):
@@ -319,19 +334,18 @@ app.add_middleware(
 
 VOICE_SCHEMA = {
     "modelPath": str, "speakerId": int, "inputAudioPath": str, "indexPath": str,
-    "autoMatchIndex": bool, "f0UpKey": int, "f0Method": str, "crepeHopLength": int,
-    "f0FilePath": str, "indexRate": (int, float), "filterRadius": int,
+    "autoMatchIndex": bool, "f0UpKey": int, "indexRate": (int, float),
     "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
 }
 BATCH_SCHEMA = {
     "modelPath": str, "speakerId": int, "inputDir": str, "outputDir": str, "indexPath": str,
-    "f0UpKey": int, "f0Method": str, "indexRate": (int, float), "filterRadius": int,
+    "f0UpKey": int, "indexRate": (int, float),
     "resampleSr": int, "rmsMixRate": (int, float), "protect": (int, float), "outputFormat": str,
 }
 REALTIME_SCHEMA = {
     "modelPath": str, "indexPath": str, "speakerId": int, "hostApi": str,
     "inputDevice": str, "outputDevice": str, "exclusiveMode": bool, "sampleRate": int,
-    "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float), "f0Method": str,
+    "thresholdDb": (int, float), "pitch": int, "formantShift": (int, float),
     "indexRate": (int, float), "rmsMixRate": (int, float), "blockTime": (int, float),
     "crossfadeLength": (int, float), "extraTime": (int, float), "cpuThreads": int,
     "inputNoiseReduce": bool, "outputNoiseReduce": bool,
@@ -345,8 +359,7 @@ PREPROCESS_SCHEMA = {
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
 }
 EXTRACT_SCHEMA = {
-    "expName": str, "version": str, "ifF0": bool, "gpuIndices": str, "f0Method": str,
-    "cpuThreads": int, "rmvpeGpuMode": bool,
+    "expName": str, "version": str, "ifF0": bool, "gpuIndices": str,
 }
 TRAIN_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "speakerId": int,
@@ -359,22 +372,21 @@ TRAIN_SCHEMA = {
     "baseModelPath": str, "resumeMode": str, "buildIndexAfterTraining": bool,
 }
 INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str}
+# Merge/extract carry no ifF0: upstream process_ckpt derives it from the
+# pitch embedding present in the weights themselves.
 MERGE_SCHEMA = {
     "modelAPath": str, "modelBPath": str, "alpha": (int, float), "saveName": str,
-    "sampleRate": str, "ifF0": bool, "version": str, "info": str,
+    "sampleRate": str, "version": str, "info": str,
 }
 EXTRACT_MODEL_SCHEMA = {
-    "checkpointPath": str, "saveName": str, "sampleRate": str, "ifF0": bool,
+    "checkpointPath": str, "saveName": str, "sampleRate": str,
     "version": str, "info": str,
 }
 ONNX_SCHEMA = {"sourceModelPath": str, "outputOnnxPath": str, "sampleRate": str, "opsetVersion": int}
 
 
-def validate_inference(params, batch=False):
-    if params["f0Method"] not in {"pm", "rmvpe", "fcpe"}:
-        raise HTTPException(400, "This upstream supports only pm, rmvpe and fcpe for inference")
-    if not batch and params.get("f0FilePath"):
-        raise HTTPException(400, "f0FilePath is not supported by this upstream VC pipeline")
+def validate_inference(params):
+    # Pitch extraction is AstraF0 only; there is no method to validate.
     if params["outputFormat"] not in OUTPUT_FORMATS:
         raise HTTPException(400, "Unsupported output format")
     for key, maximum in (("indexRate", 1), ("rmsMixRate", 1), ("protect", 0.5)):
@@ -632,10 +644,41 @@ def _prepare_vc(params):
     return vc, speaker_id, index_path
 
 
+def _model_uses_f0(model_path):
+    """True when the checkpoint carries a pitch embedding (F0 model).
+
+    Mirrors upstream has_pitch_embedding (any key ending
+    enc_p.emb_pitch.weight) by scanning the checkpoint zip's pickle
+    index — no torch import, so the dependency gate can run before the
+    engine loads. Anything unreadable counts as F0: requiring AstraF0
+    for a model that turns out not to need it is recoverable, starting
+    an F0 conversion without astraf0.pt is a mid-run crash.
+    """
+    try:
+        with zipfile.ZipFile(model_path) as bundle:
+            pickles = [name for name in bundle.namelist() if name.endswith("data.pkl")]
+            if not pickles:
+                return True
+            return b"enc_p.emb_pitch.weight" in bundle.read(pickles[0])
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+        return True
+
+
+def _astraf0_dependencies(model_path_value):
+    """[astraf0-weights] when the selected model needs pitch extraction."""
+    try:
+        model_path = existing_file(model_path_value, ".pth", CONFIG["weightRoot"])
+    except HTTPException:
+        return [ASTRAF0_DEPENDENCY_ID]
+    return [ASTRAF0_DEPENDENCY_ID] if _model_uses_f0(model_path) else []
+
+
 def _convert_one(vc, speaker_id, index_path, params, input_path, output_path):
     from infer.cli import write_audio
+    # Upstream vc_single has no f0_method argument anymore: AstraF0 is
+    # the only pitch extractor, loaded lazily by the pipeline.
     status, result = vc.vc_single(
-        speaker_id, str(input_path), params["f0UpKey"], params["f0Method"], index_path,
+        speaker_id, str(input_path), params["f0UpKey"], index_path,
         params["indexRate"], params["resampleSr"], params["rmsMixRate"], params["protect"],
     )
     if not result or result[0] is None or result[1] is None:
@@ -665,7 +708,7 @@ def batch_worker(request_path):
     with Path(request_path).open(encoding="utf-8") as handle:
         params = json.load(handle)
     parse_body(BATCH_SCHEMA, params)
-    validate_inference(params, batch=True)
+    validate_inference(params)
     input_dir = existing_dir(params["inputDir"])
     output_dir = Path(params["outputDir"]).expanduser()
     output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
@@ -708,7 +751,7 @@ def inference_convert(body: dict):
 @app.post("/api/inference/batch")
 def inference_batch(body: dict):
     params = parse_body(BATCH_SCHEMA, body)
-    validate_inference(params, batch=True)
+    validate_inference(params)
     input_dir = existing_dir(params["inputDir"])
     output_dir = Path(params["outputDir"]).expanduser()
     output_dir = (ENGINE_DIR / output_dir).resolve() if not output_dir.is_absolute() else output_dir.resolve()
@@ -736,12 +779,9 @@ def inference_batch_cancel(body: dict):
 
 REALTIME_WORKER = Path(__file__).resolve().parent / "realtime_worker.py"
 REALTIME_STATUS_PATH = DATA_DIR / "tasks" / "realtime-status.json"
-REALTIME_F0_METHODS = {"pm", "rmvpe", "fcpe"}
 
 
 def validate_realtime(params):
-    if params["f0Method"] not in REALTIME_F0_METHODS:
-        raise HTTPException(400, "The upstream real-time engine supports only pm, rmvpe and fcpe")
     if params["speakerId"] != 0:
         raise HTTPException(400, "The upstream real-time engine converts speaker 0 only; use a single-speaker model or speaker 0")
     if params["sampleRate"] not in (40000, 48000):
@@ -826,12 +866,7 @@ def realtime_start(body: dict):
     params = parse_body(REALTIME_SCHEMA, body)
     validate_realtime(params)
     required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile", "sounddevice-portaudio"]
-    if params["f0Method"] == "rmvpe":
-        required.append("rmvpe-weights")
-    elif params["f0Method"] == "fcpe":
-        required.append("fcpe-realtime-weights")
-    elif params["f0Method"] == "pm":
-        required.append("pitch-extractors-pack")
+    required += _astraf0_dependencies(params["modelPath"])
     if params["indexRate"]:
         required.append("faiss-index")
     require_dependencies("real-time conversion", required)
@@ -909,12 +944,11 @@ def realtime_status():
 
 DEPENDENCY_DISPLAY_NAMES = {
     "pytorch-core": "PyTorch Core", "fairseq-core": "Transformers (HuBERT loader)",
-    "hubert-base": "HuBERT Base weights", "rmvpe-weights": "RMVPE weights",
-    "faiss-index": "Faiss", "pitch-extractors-pack": "Pitch extractors pack",
+    "hubert-base": "HuBERT Base weights", "astraf0-weights": "AstraF0 pitch weights (astraf0.pt)",
+    "faiss-index": "Faiss",
     "training-toolkit": "TensorBoard, SciPy, scikit-learn & Matplotlib",
     "librosa-soundfile": "Librosa & SoundFile",
     "sounddevice-portaudio": "SoundDevice / PortAudio",
-    "fcpe-realtime-weights": "FCPE realtime weights",
     "uvr5-weights-pack": "PyMSS separation weights",
     "cuda-pytorch-wheel": "CUDA PyTorch wheel",
     "directml-runtime": "DirectML runtime",
@@ -922,12 +956,13 @@ DEPENDENCY_DISPLAY_NAMES = {
 
 
 def _inference_dependencies(params):
-    """Heavy modules/weights conversion imports, checked before any work."""
+    """Heavy modules/weights conversion imports, checked before any work.
+
+    An F0 model runs AstraF0 pitch extraction, so astraf0.pt is gated
+    here; a no-F0 model never touches it and is not blocked on it.
+    """
     required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
-    if params["f0Method"] == "rmvpe":
-        required.append("rmvpe-weights")
-    elif params["f0Method"] in {"pm", "fcpe"}:
-        required.append("pitch-extractors-pack")
+    required += _astraf0_dependencies(params["modelPath"])
     if params["indexRate"]:
         required.append("faiss-index")
     return required
@@ -1302,10 +1337,8 @@ def _training_device():
 
 def feature_commands(params):
     exp_name = valid_name(params["expName"], "expName")
-    if params["version"] not in {"v1", "v2"} or params["cpuThreads"] < 1:
-        raise HTTPException(400, "Unsupported version or cpuThreads")
-    if params["ifF0"] and params["f0Method"] not in {"pm", "rmvpe", "rmvpe_gpu"}:
-        raise HTTPException(400, "This upstream training extractor supports only pm, rmvpe and rmvpe_gpu; harvest/dio are unavailable")
+    if params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported version")
     exp_dir = ENGINE_DIR / "logs" / exp_name
     if not (exp_dir / "1_16k_wavs").is_dir():
         raise HTTPException(409, "Run dataset preprocessing before feature extraction")
@@ -1315,21 +1348,13 @@ def feature_commands(params):
     device = _training_device()
     commands = []
     if params["ifF0"]:
-        use_gpu = params["f0Method"] == "rmvpe_gpu" or (params["f0Method"] == "rmvpe" and params["rmvpeGpuMode"])
-        if use_gpu:
-            if not gpus or not device.startswith("cuda"):
-                raise HTTPException(400, "rmvpe_gpu requires gpuIndices and a CUDA training device")
-            count = len(gpus)
-            for index, gpu in enumerate(gpus):
-                commands.append([
-                    sys.executable, "train/dataset/extract_f0.py", "cuda", str(count), str(index), gpu,
-                    str(exp_dir), str(bool(CONFIG["isHalf"])).lower(),
-                ])
-        else:
-            commands.append([
-                sys.executable, "train/dataset/extract_f0.py", "cpu", str(exp_dir),
-                str(params["cpuThreads"]), "rmvpe" if params["f0Method"] == "rmvpe_gpu" else params["f0Method"],
-            ])
+        # AstraF0 extraction is one cache-aware pass over the active
+        # slices: CUDA when available, CPU otherwise, chosen upstream.
+        # Legacy F0 without an astraf0 cache record is regenerated;
+        # current records are skipped, so re-running is cheap and safe.
+        commands.append([
+            sys.executable, "train/dataset/extract_f0.py", "--exp-dir", str(exp_dir),
+        ])
     if gpus:
         if not device.startswith("cuda"):
             raise HTTPException(400, "gpuIndices requires a CUDA device; leave it empty for CPU/DML")
@@ -1348,21 +1373,88 @@ def feature_commands(params):
     return commands
 
 
-def _training_paths(exp_dir, version, if_f0):
+def _active_slice_names(exp_dir):
+    """Slice filenames from the latest preprocessing run, or None.
+
+    Upstream preprocess records the slices it wrote in
+    .rvc_cache/slices.json; older slices left on disk from a previous
+    dataset must never leak into a new filelist.
+    """
+    record = exp_dir / ".rvc_cache" / "slices.json"
+    if not record.is_file():
+        return None
+    try:
+        names = json.loads(record.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        names = None
+    if type(names) is not list or not all(type(name) is str for name in names):
+        raise HTTPException(
+            409,
+            "The experiment slice record (.rvc_cache/slices.json) is unreadable; "
+            "run dataset preprocessing again before training",
+        )
+    return set(names)
+
+
+def _f0_cache_is_current(exp_dir, name):
+    """True only for an AstraF0-stamped F0 pair matching its source slice.
+
+    Mirrors upstream FeatureCache.matches_source for the f0 stage: the
+    completion record must name the AstraF0 cache id and the exact
+    size/mtime of the 16 kHz slice and both pitch files. F0 extracted
+    by the retired pm/rmvpe/fcpe extractors has no such record, so an
+    old experiment is detected here instead of silently training on
+    stale pitch (upstream would drop those rows one by one).
+    """
+    record = exp_dir / ".rvc_cache" / "f0" / f"{name}.wav.json"
+    source = exp_dir / "1_16k_wavs" / f"{name}.wav"
+    outputs = [exp_dir / "2a_f0" / f"{name}.wav.npy",
+               exp_dir / "2b-f0nsf" / f"{name}.wav.npy"]
+    try:
+        meta = json.loads(record.read_text(encoding="utf-8-sig"))
+        stamp = lambda path: [path.stat().st_size, path.stat().st_mtime_ns]
+        return (
+            type(meta) is dict
+            and meta.get("method") == ASTRAF0_CACHE_ID
+            and meta.get("source") == stamp(source)
+            and meta.get("outputs") == [stamp(path) for path in outputs]
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _training_paths(exp_dir, version, if_f0, speaker_id=0):
     gt_dir = exp_dir / "0_gt_wavs"
     feature_dir = exp_dir / ("3_feature256" if version == "v1" else "3_feature768")
-    names = {path.name.split(".")[0] for path in gt_dir.glob("*.wav")}
+    active = _active_slice_names(exp_dir)
+    names = {path.name.split(".")[0] for path in gt_dir.glob("*.wav")
+             if active is None or path.name in active}
     names &= {path.stem.split(".")[0] for path in feature_dir.glob("*.npy")}
     if if_f0:
         names &= {path.name.split(".")[0] for path in (exp_dir / "2a_f0").glob("*.npy")}
         names &= {path.name.split(".")[0] for path in (exp_dir / "2b-f0nsf").glob("*.npy")}
     if not names:
         raise HTTPException(409, "No complete preprocessed feature/F0 records are available for training")
+    if if_f0:
+        stale = sorted(name for name in names if not _f0_cache_is_current(exp_dir, name))
+        if stale:
+            raise HTTPException(
+                409,
+                f"F0 pitch for {len(stale)} of {len(names)} slices is stale "
+                f"(extracted before AstraF0, or the dataset changed since): "
+                f"{', '.join(stale[:5])}{'...' if len(stale) > 5 else ''}. "
+                "Run Step 2 feature extraction again so AstraF0 regenerates "
+                "the pitch, then start training.",
+            )
     lines = []
     for name in sorted(names):
+        # Upstream loaders require the speaker column: 5 fields with
+        # pitch, 3 without; the column count also selects the model
+        # architecture now that train.py has no -f0 flag.
         parts = [str(gt_dir / f"{name}.wav"), str(feature_dir / f"{name}.npy")]
         if if_f0:
             parts += [str(exp_dir / "2a_f0" / f"{name}.wav.npy"), str(exp_dir / "2b-f0nsf" / f"{name}.wav.npy")]
+        parts.append(str(speaker_id))
         lines.append("|".join(parts))
     mute = ENGINE_DIR / "logs/mute"
     return lines, mute
@@ -1378,7 +1470,7 @@ def prepare_training(params):
         raise HTTPException(400, "Invalid saveEveryEpoch or batchSize")
     gpu_list(params["gpus"], "gpus")
     exp_dir = ENGINE_DIR / "logs" / exp_name
-    lines, mute = _training_paths(exp_dir, params["version"], params["ifF0"])
+    lines, mute = _training_paths(exp_dir, params["version"], params["ifF0"], params["speakerId"])
     sample_rate = params["sampleRate"]
     mute_wav = mute / "0_gt_wavs" / f"mute{sample_rate}.wav"
     mute_feature = mute / ("3_feature256" if params["version"] == "v1" else "3_feature768") / "mute.npy"
@@ -1450,9 +1542,11 @@ def training_commands(params):
     device = _training_device()
     if not gpus and device.startswith("cuda"):
         gpus = device.partition(":")[2] or "0"  # an empty -g hides every GPU from train.py
+    # No -f0 flag: upstream train.py reads pitch use from the filelist
+    # column count written by prepare_training.
     command = [
         sys.executable, "train/train.py", "-e", params["expName"], "-sr", params["sampleRate"],
-        "-f0", str(int(params["ifF0"])), "-bs", str(params["batchSize"]), "-g", gpus,
+        "-bs", str(params["batchSize"]), "-g", gpus,
         "-te", str(params["totalEpoch"]), "-se", str(params["saveEveryEpoch"]),
         "-l", str(int(params["saveOnlyLatest"])), "-c", str(int(params["cacheDataInGpu"])),
         "-sw", str(int(params["saveEveryWeights"])), "-v", params["version"],
@@ -1492,8 +1586,7 @@ def training_extract(body: dict):
     params = parse_body(EXTRACT_SCHEMA, body)
     required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
     if params["ifF0"]:
-        # rmvpe/rmvpe_gpu load the RMVPE weights; pm uses parselmouth.
-        required.append("pitch-extractors-pack" if params["f0Method"] == "pm" else "rmvpe-weights")
+        required.append(ASTRAF0_DEPENDENCY_ID)
     require_dependencies("F0/HuBERT feature extraction", required)
     commands = feature_commands(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "extract_f0_feature.log"
@@ -1662,8 +1755,10 @@ def pymss_root():
     return (ENGINE_DIR / Path(CONFIG["weightUvr5Root"]).expanduser()).resolve()
 
 
-def rmvpe_path():
-    return (ENGINE_DIR / Path(CONFIG["rmvpeRoot"]).expanduser()).resolve() / "rmvpe.pt"
+def astraf0_path():
+    # Fixed upstream location: infer/astraf0/model.py resolves
+    # assets/astraf0.pt relative to the engine tree.
+    return ENGINE_DIR / "assets" / "astraf0.pt"
 
 
 def _pymss_entries(model_ids):
@@ -1855,15 +1950,15 @@ def model_merge(body: dict):
     require_dependencies("model merging", ["pytorch-core"])
     with CKPT_LOCK:
         from train import process_ckpt
-        # Upstream compares f0 with i18n("是"), not with a bool.
-        localized_f0 = process_ckpt.i18n("是") if params["ifF0"] else process_ckpt.i18n("否")
+        # New upstream merge() takes no f0 argument; it derives pitch
+        # use from the merged weights' pitch embedding.
         result = process_ckpt.merge(
-            str(model_a), str(model_b), params["alpha"], params["sampleRate"], localized_f0,
+            str(model_a), str(model_b), params["alpha"], params["sampleRate"],
             params["info"], name, params["version"],
         )
         _checkpoint_success(result)
         output = _move_ckpt_output(name)
-    return envelope("ckpt.merge", "Models merged", {"outputPath": str(output), "ifF0": params["ifF0"]})
+    return envelope("ckpt.merge", "Models merged", {"outputPath": str(output)})
 
 
 @app.post("/api/models/extract")
@@ -1881,11 +1976,11 @@ def model_extract(body: dict):
     with CKPT_LOCK:
         from train.process_ckpt import extract_small_model
         result = extract_small_model(
-            str(checkpoint), name, params["sampleRate"], int(params["ifF0"]), params["info"], params["version"],
+            str(checkpoint), name, params["sampleRate"], params["info"], params["version"],
         )
         _checkpoint_success(result)
         output = _move_ckpt_output(name)
-    return envelope("ckpt.extract", "Inference model extracted", {"outputPath": str(output), "ifF0": params["ifF0"]})
+    return envelope("ckpt.extract", "Inference model extracted", {"outputPath": str(output)})
 
 
 @app.post("/api/models/inspect")
@@ -2576,20 +2671,20 @@ def probe_system(body: dict):
 
 
 DEPENDENCY_IDS = {
-    "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "rmvpe-weights", "faiss-index",
-    "pitch-extractors-pack", "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
+    "python-runtime", "pytorch-core", "fairseq-core", "hubert-base", "astraf0-weights", "faiss-index",
+    "pretrained-v2-f0", "training-toolkit", "cuda-pytorch-wheel",
     "directml-runtime", "ffmpeg-ffprobe",
-    "librosa-soundfile", "sounddevice-portaudio", "fcpe-realtime-weights", "uvr5-weights-pack",
+    "librosa-soundfile", "sounddevice-portaudio", "uvr5-weights-pack",
 }
 HF_ROOT = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main"
 SOURCE_PAGES = {
-    "hubert-base": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/hubert_base", "rmvpe-weights": f"{HF_ROOT}/rmvpe.pt",
+    "hubert-base": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/hubert_base", "astraf0-weights": ASTRAF0_URL,
     "pretrained-v2-f0": "https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main/pretrained_v2",
     "ffmpeg-ffprobe": f"{HF_ROOT}/ffmpeg.exe",
     "uvr5-weights-pack": "https://huggingface.co/baicai1145/pymss",
 }
 DESTINATION_LABELS = {
-    "hubert-base": "assets/hubert_base", "rmvpe-weights": "assets/rmvpe/rmvpe.pt",
+    "hubert-base": "assets/hubert_base", "astraf0-weights": "assets/astraf0.pt",
     "pretrained-v2-f0": "assets/pretrained_v2", "ffmpeg-ffprobe": "bin/ffmpeg",
     "uvr5-weights-pack": "assets/pymss_weights",
 }
@@ -2601,21 +2696,23 @@ CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
 CUDA_TORCH_INDEX = "https://download.pytorch.org/whl/cu124"
 MODULE_INDEX_URLS = {"cuda-pytorch-wheel": CUDA_TORCH_INDEX}
 MODULE_DEPENDENCIES = {
-    "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2"],
+    # numba/threadpoolctl power the AstraF0 CPU fast path
+    # (infer/astraf0_cpu); without them it silently falls back to the
+    # slower PyTorch pitch path, so they ship with the core runtime
+    # every conversion/realtime/extraction gate already requires.
+    "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2",
+                     "numba>=0.60,<1", "threadpoolctl>=3.5,<4"],
     "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"],
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
     "faiss-index": ["faiss-cpu>=1.13.0,<2"],
-    # hyper-connections 0.4.3+ needs torch 2.5 and would make pip replace the pinned build.
-    "pitch-extractors-pack": ["praat-parselmouth>=0.4.5,<1", "torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
     "training-toolkit": ["tensorboard>=2.19.0", "scipy>=1.13.1,<2", "scikit-learn>=1.6.0,<2", "matplotlib>=3.8.2,<4"],
     "librosa-soundfile": [
         "librosa>=0.10.2,<0.11", "soundfile>=0.13.0,<1", "av>=15.1.0,<16",
         "ffmpeg-python>=0.2.0,<1", "PyYAML>=6.0", "tqdm>=4.67.0,<5",
     ],
     "sounddevice-portaudio": ["sounddevice>=0.5.0,<1"],
-    "fcpe-realtime-weights": ["torchfcpe>=0.0.4,<0.1", "hyper-connections>=0.1.8,<0.4.3"],
     "directml-runtime": ["torch-directml==0.2.5.dev240914"],
 }
 # Dependencies this runtime cannot fulfil; explicit errors instead of silent
@@ -2625,7 +2722,7 @@ UNSUPPORTED_DEPENDENCIES = {
 }
 DOWNLOADS = {}
 DOWNLOADS_LOCK = threading.RLock()
-ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+ALLOWED_DOWNLOAD_HOSTS = {"huggingface.co", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com"}
 
 
 def _normal_destination(value):
@@ -2830,8 +2927,8 @@ def _dependency_files(dependency_id):
             (f"{HF_ROOT}/hubert_base/{name}", ENGINE_DIR / "assets/hubert_base" / name)
             for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")
         ]
-    if dependency_id == "rmvpe-weights":
-        return [(f"{HF_ROOT}/rmvpe.pt", rmvpe_path())]
+    if dependency_id == ASTRAF0_DEPENDENCY_ID:
+        return [(ASTRAF0_URL, astraf0_path(), ASTRAF0_SIZE)]
     if dependency_id == "pretrained-v2-f0":
         files = []
         for kind in ("G", "D"):
@@ -3062,6 +3159,17 @@ def download_dependency(dependency_id, force=False, options=None):
             downloaded, skipped = _download_pymss(_pymss_entries(PYMSS_MODEL_DOWNLOADS), event, force)
         else:
             downloaded, skipped = _download_files(_dependency_files(dependency_id), event, force)
+            if dependency_id == ASTRAF0_DEPENDENCY_ID and str(astraf0_path()) in downloaded:
+                # Size was already pinned by the stream; the git blob
+                # SHA-1 proves the bytes are the official checkpoint,
+                # not a same-size substitute. A file the user placed
+                # themselves (skipped) is never touched.
+                if _git_blob_sha1(astraf0_path()) != ASTRAF0_BLOB_SHA1:
+                    astraf0_path().unlink(missing_ok=True)
+                    raise RuntimeError(
+                        "astraf0.pt failed SHA-1 verification against the official "
+                        "KdaiP/AstraF0 checkpoint; the corrupt file was removed, retry the download"
+                    )
             if dependency_id == "pretrained-v2-f0":
                 _install_mute_bundle(event)
         # A download is only a success when the result verifies on disk;
@@ -3095,6 +3203,14 @@ def download_dependency(dependency_id, force=False, options=None):
             DOWNLOADS.pop(dependency_id, None)
 
 
+def _git_blob_sha1(path):
+    digest = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _require_files(paths):
     missing = [str(path) for path in paths if not _file_looks_complete(path)]
     if missing:
@@ -3107,12 +3223,11 @@ def _require_files(paths):
 # old or half-installed pack showed green and failed later at runtime.
 MODULE_CHECKS = {
     "pytorch-core": [("torch", "torch", "==2.4.1"), ("torchaudio", "torchaudio", "==2.4.1"),
-                     ("numpy", "numpy", ">=1.26.4,<2")],
+                     ("numpy", "numpy", ">=1.26.4,<2"),
+                     ("numba", "numba", ">=0.60,<1"),
+                     ("threadpoolctl", "threadpoolctl", ">=3.5,<4")],
     "fairseq-core": [("transformers", "transformers", ">=4.49.0,<4.50")],
     "faiss-index": [("faiss", "faiss-cpu", ">=1.13.0,<2")],
-    "pitch-extractors-pack": [("parselmouth", "praat-parselmouth", ">=0.4.5,<1"),
-                              ("torchfcpe", "torchfcpe", ">=0.0.4,<0.1"),
-                              ("hyper_connections", "hyper-connections", ">=0.1.8,<0.4.3")],
     "training-toolkit": [("tensorboard", "tensorboard", ">=2.19.0"),
                          ("scipy", "scipy", ">=1.13.1,<2"),
                          ("sklearn", "scikit-learn", ">=1.6.0,<2"),
@@ -3126,8 +3241,6 @@ MODULE_CHECKS = {
                           ("yaml", "PyYAML", ">=6.0"),
                           ("tqdm", "tqdm", ">=4.67.0,<5")],
     "sounddevice-portaudio": [("sounddevice", "sounddevice", ">=0.5.0,<1")],
-    "fcpe-realtime-weights": [("torchfcpe", "torchfcpe", ">=0.0.4,<0.1"),
-                              ("hyper_connections", "hyper-connections", ">=0.1.8,<0.4.3")],
 }
 
 
@@ -3168,8 +3281,15 @@ def verify_dependency(dependency_id, load=True):
         checks["files"] = _require_files([root / name for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin")])
         for name in ("config.json", "preprocessor_config.json"):
             json.loads((root / name).read_text(encoding="utf-8"))
-    elif dependency_id == "rmvpe-weights":
-        checks["files"] = _require_files([rmvpe_path()])
+    elif dependency_id == ASTRAF0_DEPENDENCY_ID:
+        path = astraf0_path()
+        checks["astraf0"] = f"AstraF0 0.1.0 checkpoint ({ASTRAF0_SIZE} bytes)"
+        checks["files"] = _require_files([path])
+        if path.stat().st_size != ASTRAF0_SIZE:
+            raise RuntimeError(
+                f"astraf0.pt is {path.stat().st_size} bytes, expected {ASTRAF0_SIZE} "
+                "(official AstraF0 0.1.0 checkpoint); repair this dependency to download it again"
+            )
     elif dependency_id == "pretrained-v2-f0":
         # The mute bundle is part of this dependency: without it training
         # stops later even though all six checkpoints are present.

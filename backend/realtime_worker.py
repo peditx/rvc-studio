@@ -252,7 +252,7 @@ class RealtimeSession:
         self.stream.start()
         print(
             f"Realtime stream started: {self.samplerate} Hz, "
-            f"block={self.block_frame}, f0={self.request['f0Method']}",
+            f"block={self.block_frame}, f0=AstraF0",
             flush=True,
         )
         self.status.write(state="running", samplerate=self.samplerate)
@@ -338,12 +338,13 @@ class RealtimeSession:
                     lambda audio: self.resampler(audio),
                     resample_input,
                 )[160:]
+            # Upstream RVC.infer takes no pitch-method argument anymore;
+            # AstraF0 runs inside the engine for F0 models.
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
                 self.skip_head,
                 self.return_length,
-                request["f0Method"],
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
