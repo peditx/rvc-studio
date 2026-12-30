@@ -48,7 +48,7 @@ export default function App() {
       const saved = window.localStorage.getItem('rvc-studio-locale');
       if (saved === 'fa' || saved === 'en') return saved;
     }
-    return 'fa';
+    return 'en';
   });
   const [probedProfile, setProbedProfile] = useState<SystemProfile | null>(null);
   const [dependencyStatuses, setDependencyStatuses] = useState<DependencyStatusMap>({});
