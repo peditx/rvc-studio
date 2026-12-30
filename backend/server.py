@@ -530,6 +530,28 @@ app.add_event_handler("shutdown", cleanup_tasks)
 INFERENCE_LOCK = threading.Lock()
 
 
+# The pinned runtime recipe is the torch 2.4.1 family (see
+# MODULE_DEPENDENCIES); other versions are not what this app installs or
+# verifies, so they are honestly reported as unsupported.
+SUPPORTED_TORCH_SPEC = "==2.4.1"
+
+
+def torch_import_version_is_supported(version=None):
+    """True only when an importable torch of the supported version exists.
+
+    With no argument the installed torch is imported; a missing or broken
+    torch is "not supported" (False), never silently OK — callers use this
+    to decide whether torch-dependent paths can run at all.
+    """
+    if version is None:
+        try:
+            import torch
+        except Exception:
+            return False
+        version = getattr(torch, "__version__", "")
+    return _spec_satisfied(str(version), SUPPORTED_TORCH_SPEC)
+
+
 def _torch_load(path):
     import torch
     try:
