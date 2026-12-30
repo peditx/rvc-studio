@@ -84,6 +84,19 @@ if str(ENGINE_DIR) not in sys.path:
 os.chdir(ENGINE_DIR)
 
 
+def download_root():
+    """User-chosen folder for downloaded files (Settings > download folder).
+
+    Model downloads go to weightRoot and dependency weights to their asset
+    folders; staging archives such as mute.zip land here instead of a
+    hard-coded data/downloads path.
+    """
+    root = Path(CONFIG.get("downloadRoot") or (DATA_DIR / "downloads")).expanduser()
+    if not root.is_absolute():
+        root = DATA_DIR / root
+    return root.resolve()
+
+
 def ensure_dirs():
     for path in (DATA_DIR / "outputs", DATA_DIR / "logs", DATA_DIR / "tasks", DATA_DIR / "downloads"):
         path.mkdir(parents=True, exist_ok=True)
@@ -99,6 +112,7 @@ def default_config():
         "indexRoot": str(ENGINE_DIR / "logs"),
         "rmvpeRoot": str(ENGINE_DIR / "assets/rmvpe"),
         "hubertPath": str(ENGINE_DIR / "assets/hubert_base"),
+        "downloadRoot": str(DATA_DIR / "downloads"),
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
     }
 
@@ -106,7 +120,7 @@ def default_config():
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
     "weightRoot": str, "weightUvr5Root": str, "indexRoot": str, "rmvpeRoot": str,
-    "hubertPath": str, "ffmpegBinaryPath": str, "language": str,
+    "hubertPath": str, "downloadRoot": str, "ffmpegBinaryPath": str, "language": str,
 }
 
 
@@ -2403,7 +2417,7 @@ def _dependency_files(dependency_id):
                 destination = _pretrained_path("v2", True, rate, kind) or (
                     ENGINE_DIR / "assets/pretrained_v2" / f"f0{kind}{rate}.pth")
                 files.append((f"{HF_ROOT}/pretrained_v2/f0{kind}{rate}.pth", destination))
-        files.append((f"{HF_ROOT}/mute.zip", DATA_DIR / "downloads/mute.zip"))
+        files.append((f"{HF_ROOT}/mute.zip", download_root() / "mute.zip"))
         return files
     return []
 
@@ -2456,7 +2470,7 @@ def extract_ffmpeg_archive(archive, destination_dir, event=None):
 
 
 def _install_mute_bundle(event):
-    archive = DATA_DIR / "downloads/mute.zip"
+    archive = download_root() / "mute.zip"
     with zipfile.ZipFile(archive) as bundle:
         if sum(member.file_size for member in bundle.infolist()) > 1024**3:
             raise RuntimeError("Mute archive exceeds the extraction safety limit")

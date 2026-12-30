@@ -37,6 +37,7 @@ export function GlobalSettingsView({
     indexRoot: 'logs',
     rmvpeRoot: 'assets/rmvpe',
     hubertPath: 'assets/hubert_base/pytorch_model.bin',
+    downloadRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
   });
@@ -317,6 +318,25 @@ export function GlobalSettingsView({
                 if (path) setConfig((c) => ({...c, rmvpeRoot: path}));
               }}
             />
+
+
+            <PathInputField
+              id="cfg-download-root"
+              label={tr('Download Folder (download_root)', 'پوشه‌ی دانلودها (download_root)')}
+              value={config.downloadRoot ?? ''}
+              placeholder="downloads"
+              onChange={(v) => setConfig((c) => ({...c, downloadRoot: v}))}
+              onBrowseRequest={async () => {
+                const path = await pickFolder();
+                if (path) setConfig((c) => ({...c, downloadRoot: path}));
+              }}
+            />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Downloaded staging files go here; voice models download into the Voice Weights Directory above and are recognised from there. The choice is saved and used for later downloads.',
+                'فایل‌های دانلودشده اینجا ذخیره می‌شوند؛ مدل‌های صدا در پوشه‌ی مدل‌های صدا (بالا) دانلود و از همان‌جا شناسایی می‌شوند. این انتخاب ذخیره می‌شود و برای دانلودهای بعدی هم استفاده می‌شود.'
+              )}
+            </p>
 
             <PathInputField
               id="cfg-ffmpeg"

@@ -1095,5 +1095,22 @@ class SyncRegressionTests(unittest.TestCase):
                 server._hf_repo_files("not-a-repo")
 
 
+    def test_download_root_is_configurable_and_used_for_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chosen = root / "my-downloads"
+            server.CONFIG = dict(server.CONFIG, downloadRoot=str(chosen))
+            self.assertEqual(server.download_root(), chosen.resolve())
+            files = server._dependency_files("pretrained-v2-f0")
+            self.assertTrue(any(str(chosen.resolve() / "mute.zip") == str(dest)
+                                for _url, dest in files))
+            # The choice persists through the saved config file.
+            config_path = root / "config.json"
+            value = server.default_config()
+            value["downloadRoot"] = str(chosen)
+            server.save_config(value, config_path)
+            self.assertEqual(server.load_config(config_path)["downloadRoot"], str(chosen))
+
+
 if __name__ == "__main__":
     unittest.main()

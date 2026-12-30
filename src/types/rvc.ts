@@ -259,6 +259,7 @@ export interface GlobalConfigParams {
   indexRoot: string;
   rmvpeRoot: string;
   hubertPath: string;
+  downloadRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
 }
