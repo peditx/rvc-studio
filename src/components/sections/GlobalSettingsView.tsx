@@ -72,17 +72,23 @@ export function GlobalSettingsView({
   const handleChangeDataDir = async () => {
     const chosen = await pickFolder();
     if (!chosen) return;
+    const moveExisting = window.confirm(
+      locale === 'fa'
+        ? 'فایل‌های موجود (ران‌تایم، موتور، مدل‌ها و وابستگی‌ها) از محل فعلی به محل تازه کپی شوند؟ چیزی از محل قبلی حذف نمی‌شود.'
+        : 'Copy existing files (runtime, engine, models and dependencies) from the current location to the new one? Nothing is deleted from the old location.',
+    );
     setStorageBusy(true);
     try {
-      const saved = await setDataDir(chosen);
+      const result = await setDataDir(chosen, moveExisting);
+      const [saved, report] = result.split('|');
       setDataDirState(saved);
       await restartBackend();
       onBridgeReceipt(
         storageReceipt(
           true,
           locale === 'fa'
-            ? `محل ذخیره‌سازی داده‌ها به ${saved} منتقل شد؛ بک‌اند دوباره راه‌اندازی شد.`
-            : `Data storage moved to ${saved}; backend restarted.`,
+            ? `محل ذخیره‌سازی داده‌ها از این پس ${saved} است و بک‌اند دوباره راه‌اندازی شد.${report ? ` گزارش انتقال: ${report}` : ' فایل‌های قبلی در پوشه‌ی قبلی مانده‌اند.'}`
+            : `Data storage now points at ${saved} and the backend restarted.${report ? ` Migration report: ${report}` : ' Existing files stayed in the old folder.'}`,
         ),
       );
     } catch (error) {
@@ -173,8 +179,8 @@ export function GlobalSettingsView({
 
         <Phase1ReadinessNote
           message={tr(
-            'Changing the location restarts the backend; files already downloaded stay in the old folder (move them manually if you wish). On Windows the installer already lets you pick the install directory; this setting points the large data tree (models included) at any drive you choose.',
-            'با تغییر محل، بک‌اند دوباره راه‌اندازی می‌شود؛ فایل‌هایی که قبلاً دانلود شده‌اند در پوشه قبلی می‌مانند (در صورت تمایل خودتان منتقلشان کنید). در ویندوز نصب‌کننده از قبل اجازه انتخاب پوشه نصب را می‌دهد؛ این تنظیم درخت داده بزرگ (شامل مدل‌ها) را به هر درایوی که انتخاب کنید هدایت می‌کند.'
+            'Everything heavy follows this folder: Python runtime, engine and assets, dependencies and models, datasets, recordings, outputs, plus pip/Hugging Face/torch caches and temp files. Changing it restarts the backend and asks whether to copy existing files over (nothing is deleted from the old folder). Note the installer folder and this data folder are different choices.',
+            'همه‌ی چیزهای سنگین از همین پوشه پیروی می‌کنند: ران‌تایم پایتون، موتور و assets، وابستگی‌ها و مدل‌ها، دیتاست و ضبط‌ها و خروجی‌ها، و کش‌های pip و Hugging Face و torch و فایل‌های موقت. با تغییر محل، بک‌اند دوباره راه‌اندازی می‌شود و می‌پرسد فایل‌های موجود کپی شوند یا نه (چیزی از پوشه‌ی قبلی حذف نمی‌شود). توجه: پوشه‌ی نصب برنامه و این پوشه‌ی دیتا دو انتخاب جدا هستند.'
           )}
         />
       </div>

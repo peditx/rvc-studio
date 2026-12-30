@@ -3,6 +3,7 @@
 
 import base64
 import copy
+import errno
 import hashlib
 import importlib
 import importlib.metadata
@@ -56,6 +57,24 @@ def sanitize_python_env(environ=None):
 sanitize_python_env()
 
 DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser().resolve()
+# The user's chosen data drive governs EVERYTHING heavy, not just models:
+# pip's wheel cache and build temp default to the Windows profile on C:
+# (the multi-GB CUDA wheel lands there even when data lives on E:, which
+# is how a full C: killed installs the user had pointed at E:), and the
+# Hugging Face / torch / numba / matplotlib caches do the same. Pin them
+# all under DATA_DIR so child processes (pip, training, conversion)
+# inherit the chosen drive.
+for _env_key, _env_path in (
+        ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
+        ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
+        ("TMPDIR", DATA_DIR / "tmp"),
+        ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
+        ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
+        ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
+        ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
+        ("XDG_CACHE_HOME", DATA_DIR / "cache")):
+    _env_path.mkdir(parents=True, exist_ok=True)
+    os.environ[_env_key] = str(_env_path)
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")
@@ -2331,8 +2350,28 @@ def download_pymss_weights(model_ids, force=False):
         event = threading.Event()
         DOWNLOADS["uvr5-weights-pack"] = event
     try:
-        downloaded, skipped = _download_pymss(_pymss_entries(model_ids), event, force)
+        entries = _pymss_entries(model_ids)
+        if force or any(not _file_looks_complete(dest, size)
+                        for _url, dest, size in entries):
+            _require_disk_space("uvr5-weights-pack")
+        downloaded, skipped = _download_pymss(entries, event, force)
         return {"downloaded": downloaded, "skipped": skipped, "cancelled": False}
+    except OSError as error:
+        if not _is_no_space_error(error):
+            raise
+        required = DEPENDENCY_DISK_REQUIREMENTS.get("uvr5-weights-pack", 0)
+        free = _free_disk_bytes(DATA_DIR)
+        message = (_disk_space_message("uvr5-weights-pack", required, free)
+                   if required and free is not None else
+                   "The disk filled up during download (No space left on "
+                   f"device). Free up space on the drive holding {DATA_DIR}, "
+                   "or move the app data folder to another drive "
+                   "(Settings > Storage & Data Location > Change Location), "
+                   "then retry; completed files are kept and the partial "
+                   "file resumes where it stopped.")
+        LOGGER.error("PyMSS download failed: %s", message)
+        LAST_DEPENDENCY_ERRORS["uvr5-weights-pack"] = message
+        raise RuntimeError(message) from error
     except urllib.error.URLError as error:
         raise RuntimeError(f"PyMSS download failed: {error}") from error
     finally:
@@ -3717,6 +3756,81 @@ INSTALL_ALL_STATE = {"state": "idle", "current": "", "completed": [],
 # (host, HTTP reason, pip tail). Status used to show only the follow-up
 # "missing files" verification line, hiding why the download failed.
 LAST_DEPENDENCY_ERRORS = {}
+# Free space each dependency needs on the data drive before its download or
+# pip install starts (download + installed copy + staging headroom). The
+# staged CUDA swap keeps the live torch and a second full copy, so it is
+# the largest; starting it on a nearly full C: drive used to die mid-pip
+# with a raw "Errno 28 No space left on device".
+_GIB = 1024 ** 3
+DEPENDENCY_DISK_REQUIREMENTS = {
+    "cuda-pytorch-wheel": 10 * _GIB,
+    "pytorch-core": 3 * _GIB,
+    "directml-runtime": 1 * _GIB,
+    "training-toolkit": 2 * _GIB,
+    "fairseq-core": 1 * _GIB,
+    "faiss-index": _GIB // 2,
+    "librosa-soundfile": 1 * _GIB,
+    "onnx-export": _GIB // 2,
+    "sounddevice-portaudio": _GIB // 4,
+    "hubert-base": 1 * _GIB,
+    "astraf0-weights": _GIB // 4,
+    "pretrained-v2-f0": 1 * _GIB,
+    "pretrained-all": 3 * _GIB,
+    "uvr5-weights-pack": 5 * _GIB,
+    "ffmpeg-ffprobe": _GIB // 4,
+}
+
+
+def _format_gib(byte_count):
+    return f"{byte_count / _GIB:.1f} GB"
+
+
+def _free_disk_bytes(path):
+    """Free bytes on the drive holding path (nearest existing ancestor)."""
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return shutil.disk_usage(probe).free
+    except OSError:
+        return None
+
+
+def _disk_space_message(dependency_id, required, free):
+    name = DEPENDENCY_DISPLAY_NAMES.get(dependency_id, dependency_id)
+    return (
+        f"Not enough free disk space for {name}: it needs about "
+        f"{_format_gib(required)} free on the drive holding the app data "
+        f"folder ({DATA_DIR}), but only {_format_gib(free)} is free. "
+        "Free up space on that drive, or move the app data folder to a "
+        "drive with more room (Settings > Storage & Data Location > "
+        "Change Location, e.g. drive E:; already-downloaded files stay "
+        "in the old folder, so move them yourself if you want to keep "
+        "them), then retry. / "
+        f"فضای آزاد دیسک برای {name} کافی نیست: حدود "
+        f"{_format_gib(required)} فضای آزاد روی درایو پوشه‌ی دیتای "
+        f"برنامه ({DATA_DIR}) لازم است ولی فقط {_format_gib(free)} آزاد "
+        "است. روی همان درایو فضا آزاد کنید یا پوشه‌ی دیتای برنامه را "
+        "به درایوی با فضای بیشتر منتقل کنید (تنظیمات > محل ذخیره‌سازی "
+        "داده‌ها > تغییر محل، مثلاً درایو E:؛ فایل‌های دانلودشده در "
+        "پوشه‌ی قبلی می‌مانند و اگر می‌خواهید نگهشان دارید خودتان "
+        "منتقلشان کنید)، بعد دوباره تلاش کنید."
+    )
+
+
+def _require_disk_space(dependency_id):
+    """Fail before a large download/install if the data drive is full."""
+    required = DEPENDENCY_DISK_REQUIREMENTS.get(dependency_id)
+    if not required:
+        return
+    free = _free_disk_bytes(DATA_DIR)
+    if free is not None and free < required:
+        raise RuntimeError(_disk_space_message(dependency_id, required, free))
+
+
+def _is_no_space_error(error):
+    return isinstance(error, OSError) and error.errno == errno.ENOSPC
+
 INSTALL_ALL_THREAD = None
 
 
@@ -4228,6 +4342,20 @@ def _pip_error_summary(log_path, dependency_id, returncode):
         picked = [line.strip()[:300] for line in text.splitlines()
                   if line.strip() and not line.strip().startswith("Moving to ")][-3:]
     cause = " | ".join(picked[-4:]) or "pip gave no error line; see the full log"
+    if "No space left" in cause or "Errno 28" in cause:
+        required = DEPENDENCY_DISK_REQUIREMENTS.get(dependency_id, 0)
+        free = _free_disk_bytes(DATA_DIR)
+        if required and free is not None:
+            return (f"pip install failed for {dependency_id} (exit code "
+                    f"{returncode}). "
+                    + _disk_space_message(dependency_id, required, free)
+                    + f" Full log: {log_path}")
+        return (f"pip install failed for {dependency_id} (exit code "
+                f"{returncode}): the disk filled up during install "
+                "(No space left on device). Free up space on the drive "
+                f"holding {DATA_DIR}, or move the app data folder to "
+                "another drive (Settings > Storage & Data Location > "
+                f"Change Location), then retry. Full log: {log_path}")
     hint = ""
     if any(word in cause for word in ("PermissionError", "WinError", "Access is denied")):
         hint = (" Existing package files are in use; restart the app and retry "
@@ -4400,6 +4528,13 @@ def download_dependency(dependency_id, force=False, options=None):
         DOWNLOADS[dependency_id] = event
     LOGGER.info("Dependency operation started: %s (force=%s)", dependency_id, force)
     try:
+        if not force:
+            try:
+                verify_dependency(dependency_id, load=False)
+            except Exception:
+                _require_disk_space(dependency_id)
+        else:
+            _require_disk_space(dependency_id)
         if dependency_id in MODULE_DEPENDENCIES:
             verification = _install_python_packages(dependency_id, event, force, options)
             LAST_DEPENDENCY_ERRORS.pop(dependency_id, None)
@@ -4446,6 +4581,22 @@ def download_dependency(dependency_id, force=False, options=None):
             "verification": verification,
             "restartRequired": False, "cancelled": False,
         }
+    except OSError as error:
+        if not _is_no_space_error(error):
+            raise
+        required = DEPENDENCY_DISK_REQUIREMENTS.get(dependency_id, 0)
+        free = _free_disk_bytes(DATA_DIR)
+        message = (_disk_space_message(dependency_id, required, free)
+                   if required and free is not None else
+                   "The disk filled up during download (No space left on "
+                   f"device). Free up space on the drive holding {DATA_DIR}, "
+                   "or move the app data folder to another drive "
+                   "(Settings > Storage & Data Location > Change Location), "
+                   "then retry; completed files are kept and the partial "
+                   "file resumes where it stopped.")
+        LOGGER.error("Dependency operation failed: %s: %s", dependency_id, message)
+        LAST_DEPENDENCY_ERRORS[dependency_id] = message
+        raise RuntimeError(message) from error
     except urllib.error.URLError as error:
         LOGGER.error("Dependency operation failed: %s: %s", dependency_id, error)
         LAST_DEPENDENCY_ERRORS[dependency_id] = f"Dependency download failed: {error}"

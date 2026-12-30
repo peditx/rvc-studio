@@ -89,7 +89,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 
 - **Python 3.12 runtime downloads automatically** on first launch (CPython from astral-sh; CPU, plus DirectML on Windows). Every launch health-checks it (critical files plus an `encodings` smoke test) with an isolated `PYTHONHOME`; an incomplete or broken runtime is moved aside as `python-runtime.broken-<timestamp>` and reinstalled automatically, with the checked paths logged to `logs/backend.log`
 - **Large model weights** (RVC `.pth` / `.index`) are downloaded separately via the **System & Dependencies** panel
-- **Storage location is selectable** — Settings → Storage & Data Location chooses where new runtime, engine, model, and output data lives (e.g. D:) and can open the data folder in one click. Existing files are not moved automatically; copy them yourself if you change location
+- **Storage location is selectable** — Settings → Storage & Data Location chooses where new runtime, engine, model, and output data lives (e.g. D:) and can open the data folder in one click. Changing location asks whether to copy existing files over (nothing is deleted from the old folder) and rewrites config roots that pointed at the old drive. Everything heavy follows the chosen folder, including pip/Hugging Face/torch caches and temp files, so a multi-GB CUDA wheel no longer lands in the Windows profile on C:. Before a large dependency download/install (the staged CUDA PyTorch swap needs about 10 GB free) the app checks free space on the data drive and stops up front with the required/free amounts and the fix (free space or change the data location) instead of dying mid-install with a raw Errno 28
 - **Self-downloaded weights work at any size** — files you place yourself (RVC `.pth` / `.index`, PyMSS separation checkpoints — e.g. a multi-GB pack from another app) are used as-is; pinned byte sizes only integrity-check files the app downloads itself from the upstream catalog, and user files are never modified or deleted
 - **Upstream RVC**: the adapter targets commit `18fe9fc8e820b9845cdfdb3b20409f5f4b17113c` (AstraF0 pitch extraction). The submodule is pinned to that commit
 - **AstraF0 weights** (`assets/astraf0.pt`, ~4.1 MB) download from System & Dependencies with size and SHA-1 verification against the official KdaiP/AstraF0 0.1.0 checkpoint; F0 models need them for conversion, real-time and training extraction, no-F0 models do not
@@ -152,7 +152,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (94 tests)
+# Backend tests (98 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

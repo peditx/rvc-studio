@@ -1996,6 +1996,56 @@ class SyncRegressionTests(unittest.TestCase):
         self.assertIn("restart the app", summary)
         self.assertLess(len(summary), 700)
 
+    def test_heavy_caches_and_temp_live_under_data_dir(self):
+        import os
+        for key in ("PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME",
+                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR"):
+            value = os.environ.get(key, "")
+            self.assertTrue(
+                value.startswith(str(server.DATA_DIR)),
+                f"{key}={value} escapes the chosen data folder")
+
+    def test_disk_space_precheck_blocks_cuda_before_download(self):
+        with mock.patch.object(server, "_free_disk_bytes",
+                               return_value=2 * 1024 ** 3):
+            with self.assertRaises(RuntimeError) as caught:
+                server._require_disk_space("cuda-pytorch-wheel")
+        message = str(caught.exception)
+        self.assertIn("10.0 GB", message)
+        self.assertIn("2.0 GB", message)
+        self.assertIn("Change Location", message)
+        self.assertIn("فضای آزاد دیسک", message)
+        with mock.patch.object(server, "_free_disk_bytes",
+                               return_value=64 * 1024 ** 3):
+            server._require_disk_space("cuda-pytorch-wheel")  # enough: no raise
+
+    def test_download_dependency_checks_space_before_installing(self):
+        with mock.patch.object(server, "verify_dependency",
+                               side_effect=RuntimeError("missing")), \
+             mock.patch.object(server, "_free_disk_bytes", return_value=0), \
+             mock.patch.object(server, "_install_python_packages",
+                               side_effect=AssertionError("must not install")):
+            with self.assertRaises(RuntimeError) as caught:
+                server.download_dependency("cuda-pytorch-wheel")
+        self.assertIn("Not enough free disk space", str(caught.exception))
+        self.assertIn("Not enough free disk space",
+                      server.LAST_DEPENDENCY_ERRORS["cuda-pytorch-wheel"])
+
+    def test_pip_no_space_error_becomes_readable_disk_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "pip.log"
+            log.write_text(
+                "ERROR: Could not install packages due to an OSError: "
+                "[Errno 28] No space left on device", encoding="utf-8")
+            with mock.patch.object(server, "_free_disk_bytes",
+                                   return_value=1024 ** 3):
+                summary = server._pip_error_summary(
+                    log, "cuda-pytorch-wheel", 1)
+        self.assertIn("Not enough free disk space", summary)
+        self.assertIn("10.0 GB", summary)
+        self.assertIn("1.0 GB", summary)
+        self.assertIn("فضای آزاد دیسک", summary)
+
     def test_install_all_with_gpu_installs_cuda_before_cpu_core(self):
         attempted = []
 
