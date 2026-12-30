@@ -732,12 +732,18 @@ class SyncRegressionTests(unittest.TestCase):
         self.assertEqual(download.call_args.args[2]["indexUrl"], "https://mirror.example.com/simple")
 
     def test_running_dependency_operation_is_reported_active(self):
-        server.DOWNLOADS["faiss-index"] = threading.Event()
+        server.DOWNLOADS["rmvpe-weights"] = threading.Event()
         try:
-            status = server.dependency_status()["payload"]["faiss-index"]
+            status = server.dependency_status()["payload"]["rmvpe-weights"]
+            # A second download click while one is running is a readable
+            # 409, and the UI disables the row buttons while active.
+            with self.assertRaises(server.HTTPException) as caught:
+                server.download_dependency("rmvpe-weights")
         finally:
-            server.DOWNLOADS.pop("faiss-index")
+            server.DOWNLOADS.pop("rmvpe-weights")
         self.assertTrue(status["active"])
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("already downloading/installing", caught.exception.detail)
 
     def test_dependency_catalog_is_windows_only(self):
         # Windows-only app: no ROCm/macOS dependency rows exist, and asking
@@ -747,6 +753,29 @@ class SyncRegressionTests(unittest.TestCase):
         for dependency_id in ("rocm-pytorch-wheel", "apple-mps-runtime"):
             with self.subTest(dependency_id), self.assertRaises(server.HTTPException):
                 server.verify_dependency(dependency_id, load=False)
+
+    def test_preprocess_without_training_toolkit_fails_readably(self):
+        # Real Windows failure: preprocess.py died with a raw
+        # ModuleNotFoundError: scipy because nothing gated the stage.
+        def fake_verify(dependency_id, load=True):
+            if dependency_id == "training-toolkit":
+                raise ImportError("No module named 'scipy'")
+            return {"dependencyId": dependency_id, "verified": True, "checks": {}}
+
+        body = {
+            "expName": "my-voice-v2", "sampleRate": "40k", "version": "v2", "ifF0": True,
+            "trainsetDir": "D:/dataset", "cpuProcesses": 8, "normalizeLoudness": True,
+            "maxSliceSeconds": 3.7,
+        }
+        with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
+                mock.patch.object(server, "launch_task") as launch:
+            with self.assertRaises(server.HTTPException) as caught:
+                server.training_preprocess(body)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("training-toolkit", caught.exception.detail)
+        self.assertIn("scipy", caught.exception.detail)
+        self.assertIn("System & Dependencies", caught.exception.detail)
+        launch.assert_not_called()
 
     def test_missing_auto_matched_index_turns_retrieval_off(self):
         cli = types.ModuleType("infer.cli")

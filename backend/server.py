@@ -819,6 +819,36 @@ def realtime_status():
     return envelope("realtime.status", "Real-time session status", payload)
 
 
+DEPENDENCY_DISPLAY_NAMES = {
+    "pytorch-core": "PyTorch Core", "fairseq-core": "Transformers (HuBERT loader)",
+    "hubert-base": "HuBERT Base weights", "rmvpe-weights": "RMVPE weights",
+    "faiss-index": "Faiss", "pitch-extractors-pack": "Pitch extractors pack",
+    "training-toolkit": "TensorBoard, SciPy, scikit-learn & Matplotlib",
+    "librosa-soundfile": "Librosa & SoundFile",
+}
+
+
+def require_dependencies(stage, dependency_ids):
+    """Fail before launch with a readable message, not an engine traceback.
+
+    Presence check only (load=False), the same truth the dependencies page
+    shows; importing here would lock DLLs against a later pip install.
+    """
+    missing = []
+    for dependency_id in dependency_ids:
+        try:
+            verify_dependency(dependency_id, load=False)
+        except Exception as error:
+            name = DEPENDENCY_DISPLAY_NAMES.get(dependency_id, dependency_id)
+            missing.append(f"'{name}' ({dependency_id}): {error}")
+    if missing:
+        raise HTTPException(
+            409,
+            f"Cannot start {stage}: missing dependencies — " + "; ".join(missing)
+            + ". Install them from System & Dependencies, then try again.",
+        )
+
+
 def preprocess_command(params):
     exp_name = valid_name(params["expName"], "expName")
     if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
@@ -981,6 +1011,8 @@ def training_command(params):
 @app.post("/api/training/preprocess")
 def training_preprocess(body: dict):
     params = parse_body(PREPROCESS_SCHEMA, body)
+    # preprocess.py imports scipy.signal and librosa at module load.
+    require_dependencies("dataset preprocessing", ["training-toolkit", "librosa-soundfile"])
     command = preprocess_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
     payload = launch_task(f"train:{params['expName']}", [command], log_path)
@@ -990,6 +1022,11 @@ def training_preprocess(body: dict):
 @app.post("/api/training/extract")
 def training_extract(body: dict):
     params = parse_body(EXTRACT_SCHEMA, body)
+    required = ["pytorch-core", "fairseq-core", "hubert-base", "librosa-soundfile"]
+    if params["ifF0"]:
+        # rmvpe/rmvpe_gpu load the RMVPE weights; pm uses parselmouth.
+        required.append("pitch-extractors-pack" if params["f0Method"] == "pm" else "rmvpe-weights")
+    require_dependencies("F0/HuBERT feature extraction", required)
     commands = feature_commands(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "extract_f0_feature.log"
     payload = launch_task(f"train:{params['expName']}", commands, log_path)
@@ -1000,6 +1037,10 @@ def training_extract(body: dict):
 @app.post("/api/training/start")
 def training_start(body: dict):
     params = parse_body(TRAIN_SCHEMA, body)
+    # train.py needs torch, the toolkit (tensorboard/scipy/sklearn) and
+    # librosa. Pretrained paths are checked as files in training_command,
+    # and an empty path (train from scratch) stays allowed.
+    require_dependencies("model training", ["pytorch-core", "training-toolkit", "librosa-soundfile"])
     command = training_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
     payload = launch_task(f"train:{params['expName']}", [command], log_path, {"RVC_CUDA_GRAPH": "0"})
@@ -1046,6 +1087,12 @@ def training_index(body: dict):
     exp_name = valid_name(params["expName"], "expName")
     if params["version"] not in {"v1", "v2"} or params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
         raise HTTPException(400, "Unsupported version or indexAlgorithm")
+    # Both builders import faiss; upstream train_index.py also uses
+    # scikit-learn KMeans, the flat worker only numpy (pytorch-core bundle).
+    require_dependencies(
+        "index build",
+        ["faiss-index", "training-toolkit" if params["indexAlgorithm"] == "IndexIVFFlat" else "pytorch-core"],
+    )
     default_feature = ENGINE_DIR / "logs" / exp_name / ("3_feature256" if params["version"] == "v1" else "3_feature768")
     feature_dir = existing_dir(params["featureDir"] or str(default_feature))
     if params["indexAlgorithm"] == "IndexIVFFlat" and feature_dir != default_feature.resolve():
@@ -2004,7 +2051,11 @@ def download_dependency(dependency_id, force=False, options=None):
     ensure_dirs()
     with DOWNLOADS_LOCK:
         if dependency_id in DOWNLOADS:
-            raise HTTPException(409, f"Dependency operation already running: {dependency_id}")
+            raise HTTPException(
+                409,
+                f"{dependency_id} is already downloading/installing; "
+                "wait for it to finish or cancel it first.",
+            )
         event = threading.Event()
         DOWNLOADS[dependency_id] = event
     try:

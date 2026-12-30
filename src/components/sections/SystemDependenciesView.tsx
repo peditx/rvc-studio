@@ -478,6 +478,13 @@ function DependencyRowCard({
 
   const [manualWheelPath, setManualWheelPath] = useState('');
   const [manualIndexUrl, setManualIndexUrl] = useState('');
+  // Download/install requests are synchronous and can run for minutes.
+  // Until the next backend status poll flips this row to "installing",
+  // the local busy flag is what stops a second click from hitting the
+  // backend's 409 "already running" and showing it as an error.
+  const [busy, setBusy] = useState(false);
+  const isActive =
+    busy || dep.lifecycleState === 'downloading' || dep.lifecycleState === 'installing';
   const installOptions = () => {
     const paths = manualWheelPath.split(/[;,\n]/).map((v) => v.trim()).filter(Boolean);
     const options: {localWheelPaths?: string[]; indexUrl?: string} = {};
@@ -486,24 +493,25 @@ function DependencyRowCard({
     return Object.keys(options).length ? options : undefined;
   };
 
-  const handleDownload = async () => {
-    const res = await rvcBackendBridge.downloadDependency(
-      item.id,
-      item.downloadSourceUrl,
-      item.destinationPath
+  const runBusy = async (action: () => Promise<BridgeDispatchResult>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      onBridgeReceipt(await action());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownload = () =>
+    runBusy(() =>
+      rvcBackendBridge.downloadDependency(item.id, item.downloadSourceUrl, item.destinationPath)
     );
-    onBridgeReceipt(res);
-  };
 
-  const handleInstall = async () => {
-    const res = await rvcBackendBridge.installDependency(item.id, installOptions());
-    onBridgeReceipt(res);
-  };
+  const handleInstall = () => runBusy(() => rvcBackendBridge.installDependency(item.id, installOptions()));
 
-  const handleUpdateOrRepair = async () => {
-    const res = await rvcBackendBridge.updateOrRepairDependency(item.id, installOptions());
-    onBridgeReceipt(res);
-  };
+  const handleUpdateOrRepair = () =>
+    runBusy(() => rvcBackendBridge.updateOrRepairDependency(item.id, installOptions()));
 
   const handleVerify = async () => {
     const res = await rvcBackendBridge.verifyDependency(item.id);
@@ -568,10 +576,14 @@ function DependencyRowCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <StatusBadge status={dep.statusIndicator} lifecycleState={dep.lifecycleState} />
+            <StatusBadge
+              status={dep.statusIndicator}
+              lifecycleState={busy ? 'installing' : dep.lifecycleState}
+            />
 
-            {(dep.lifecycleState === 'not_installed' ||
-              dep.lifecycleState === 'ready_to_install') &&
+            {!isActive &&
+              (dep.lifecycleState === 'not_installed' ||
+                dep.lifecycleState === 'ready_to_install') &&
               dep.statusIndicator !== 'Not Required' && (
                 <>
                   <button
@@ -593,7 +605,7 @@ function DependencyRowCard({
                 </>
               )}
 
-            {(dep.lifecycleState === 'downloading' || dep.lifecycleState === 'installing') && (
+            {isActive && (
               <button
                 type="button"
                 onClick={handleCancel}
@@ -604,7 +616,7 @@ function DependencyRowCard({
               </button>
             )}
 
-            {dep.lifecycleState === 'installed' && (
+            {!isActive && dep.lifecycleState === 'installed' && (
               <>
                 <button
                   type="button"
@@ -625,7 +637,7 @@ function DependencyRowCard({
               </>
             )}
 
-            {dep.lifecycleState === 'update_available' && (
+            {!isActive && dep.lifecycleState === 'update_available' && (
               <button
                 type="button"
                 onClick={handleUpdateOrRepair}
@@ -636,7 +648,7 @@ function DependencyRowCard({
               </button>
             )}
 
-            {dep.lifecycleState === 'failed' && (
+            {!isActive && dep.lifecycleState === 'failed' && (
               <>
                 <button
                   type="button"
@@ -656,7 +668,7 @@ function DependencyRowCard({
               </>
             )}
 
-            {dep.lifecycleState === 'compatibility_error' && (
+            {!isActive && dep.lifecycleState === 'compatibility_error' && (
               <button
                 type="button"
                 onClick={handleUpdateOrRepair}

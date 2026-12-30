@@ -125,7 +125,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'training-toolkit': {
     name: 'ابزارهای آموزش TensorBoard، SciPy، scikit-learn و Matplotlib',
     shortDescription: 'ثبت نمودارهای خطای آموزش، ارزیابی مل‌اسپکتروگرام و ابزارهای بهینه‌ساز.',
-    whyRequired: 'نمایش تلفات Generator/Discriminator/KL هنگام آموزش و پشتیبانی از برش دیتاست.',
+    whyRequired: 'ضروری: آماده‌سازی دیتاست SciPy را ایمپورت می‌کند و بدون این بسته شروع نمی‌شود؛ نمودار تلفات Generator/Discriminator/KL را هم هنگام آموزش ثبت می‌کند.',
     downloadSourceLabel: 'مخزن PyPI (tensorboard)',
   },
   'cuda-pytorch-wheel': {
