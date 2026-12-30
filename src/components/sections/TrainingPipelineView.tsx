@@ -20,6 +20,7 @@ import {
   RvcSampleRate,
   TrainingMode,
   RvcVersion,
+  VoiceProjectSummary,
 } from '../../types/rvc';
 import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
@@ -50,7 +51,10 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const {locale, tr} = useI18n();
   const [stage, setStage] = useState<TrainingStageTab>('dataset');
 
-  const [expName, setExpName] = useState('my-voice-v2');
+  const [project, setProject] = useState<'singing' | 'speaking'>('singing');
+  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [voiceProjects, setVoiceProjects] = useState<VoiceProjectSummary[]>([]);
+  const [recordingsRoot, setRecordingsRoot] = useState('');
   const [sampleRate, setSampleRate] = useState<RvcSampleRate>('40k');
   const [version, setVersion] = useState<RvcVersion>('v2');
   const [ifF0, setIfF0] = useState(true);
@@ -136,7 +140,19 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
     return payload;
   };
 
+  const refreshVoiceProjects = async () => {
+    const res = await rvcBackendBridge.listRecordings();
+    const payload = res.payloadPreview as
+      | {projects?: VoiceProjectSummary[]; recordingsRoot?: string}
+      | undefined;
+    if (res.accepted && payload) {
+      setVoiceProjects(payload.projects ?? []);
+      setRecordingsRoot(payload.recordingsRoot ?? '');
+    }
+  };
+
   useEffect(() => {
+    void refreshVoiceProjects();
     void handleScanInventory(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -293,6 +309,44 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
     onBridgeReceipt(res);
   };
 
+  const activeVoiceProject = voiceProjects.find((item) => item.id === project);
+  const fallbackCategories = project === 'singing'
+    ? ['Natural','Low Register','Mid Register','High Register','Sustained Notes','Vibrato','Melisma & Runs','Falsetto','Chest Voice','Head Voice','Belt','Soft Singing','Breathiness','Vocal Fry','Rap','Emotional','Rock / Metal']
+    : ['Natural Speech','Narration','Documentary','Storytelling','Commercial','Neutral Dubbing','Emotional Dubbing','Angry','Sad','Happy','Whispering','Shouting','Deep Voice','Soft Voice','Character Voices','Laughing','Crying','Breathing'];
+  const fmtMin = (seconds?: number) => `${Math.round((seconds ?? 0) / 60)} ${tr('min','دقیقه')}`;
+  const selectVoiceProject = (next: 'singing' | 'speaking') => {
+    setProject(next);
+    setExpName(next === 'singing' ? 'PeDitX-Singing' : 'PeDitX-Speaking');
+    setDataset((d) => ({...d, trainsetDir: ''}));
+    setResumeMode('');
+  };
+  const buildDataset = async () => {
+    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true);
+    onBridgeReceipt(res);
+    const payload = res.payloadPreview as {datasetDir?: string} | undefined;
+    if (res.accepted && payload?.datasetDir) {
+      setDataset((d) => ({...d, trainsetDir: payload.datasetDir ?? d.trainsetDir}));
+    }
+    void refreshVoiceProjects();
+  };
+  const planSteps: Array<{label: string; done: boolean | null; detail: string}> = [
+    {label: tr('1. Record categories','۱. ضبط دسته‌ها'), done: (activeVoiceProject?.totalSeconds ?? 0) > 0,
+     detail: `${fmtMin(activeVoiceProject?.totalSeconds)} / ${tr('30-45 useful min','۳۰ تا ۴۵ دقیقه‌ی مفید')}`},
+    {label: tr('2. Approved takes','۲. برداشت‌های تأییدشده'), done: (activeVoiceProject?.selectedSeconds ?? 0) > 0,
+     detail: fmtMin(activeVoiceProject?.selectedSeconds)},
+    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: Boolean(dataset.trainsetDir),
+     detail: dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
+    {label: tr('4. Preprocess (slice/resample)','۴. آماده‌سازی (برش/نمونه‌برداری)'), done: task?.state === 'succeeded' ? true : null,
+     detail: task?.progress?.stageLabel ?? tr('Runs in one-click training','در آموزش یک‌کلیکه اجرا می‌شود')},
+    {label: tr('5. Pitch (AstraF0) + HuBERT features','۵. گام (AstraF0) + ویژگی HuBERT'), done: task?.state === 'succeeded' ? true : null,
+     detail: tr('Extracted automatically','خودکار استخراج می‌شود')},
+    {label: tr('6. Train model','۶. آموزش مدل'), done: existingCheckpoints.length > 0,
+     detail: existingCheckpoints.length ? `${existingCheckpoints.length} checkpoint` : tr('Not trained yet','هنوز آموزش ندیده')},
+    {label: tr('7. Index + final .pth','۷. ایندکس + مدل نهایی .pth'),
+     done: indices.some((i) => i.expName === expName) && models.some((m) => m.name.startsWith(`${expName}_e`)),
+     detail: `${expName}.pth + Index`},
+  ];
+
   const stageTabs: Array<{
     id: TrainingStageTab;
     label: string;
@@ -307,12 +361,98 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   return (
     <div className="space-y-6">
       <SectionHeader
-        title={tr('Training & Index Pipeline', 'پایپ‌لاین آموزش و ایندکس')}
+        title={tr('Train My Clone — Singing & Speaking', 'آموزش کلون من — خوانندگی و گفتار')}
         subtitle={tr(
           'Prepare sliced voice datasets, extract HuBERT embeddings and F0 contours, train RVC v1/v2 VITS models, and build Faiss retrieval indices.',
           'برش و نرمال‌سازی دیتاست صوتی، استخراج بردارهای HuBERT و منحنی گام F0، آموزش مدل‌های RVC v1/v2 و ساخت ایندکس Faiss.'
         )}
       />
+
+      <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5 space-y-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          {(['singing','speaking'] as const).map((id) => (
+            <button key={id} type="button" onClick={() => selectVoiceProject(id)}
+              className={`text-start rounded-xl border p-4 space-y-1 ${project === id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
+              <span className="block text-base font-bold">
+                {id === 'singing'
+                  ? tr('🎤 PeDitX Singing — singing (priority)','🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)')
+                  : tr('🗣 PeDitX Speaking — speech & dubbing','🗣 PeDitX گفتار — صحبت و دوبله')}
+              </span>
+              <span className="block text-xs text-zinc-500 dark:text-zinc-400">
+                {id === 'singing'
+                  ? tr('All singing categories -> ONE dataset -> PeDitX-Singing.pth + Index','همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← PeDitX-Singing.pth + ایندکس')
+                  : tr('All speaking categories -> ONE dataset -> PeDitX-Speaking.pth + Index','همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← PeDitX-Speaking.pth + ایندکس')}
+              </span>
+              <span className="block text-xs font-semibold">
+                {tr('Recorded','ضبط‌شده')}: {fmtMin(voiceProjects.find((v) => v.id === id)?.totalSeconds)}
+                {project === id ? tr(' · selected now',' · الان انتخاب شده') : ''}
+              </span>
+            </button>
+          ))}
+        </div>
+
+        <div>
+          <h2 className="text-sm font-semibold mb-2">{tr('Planned training steps','مراحل برنامه‌ریزی‌شده‌ی آموزش')}</h2>
+          <ol className="space-y-1.5">
+            {planSteps.map((step) => (
+              <li key={step.label} className="flex flex-wrap items-center gap-2 text-xs">
+                <span className={step.done ? 'text-emerald-500 font-bold' : 'text-zinc-400'}>{step.done ? '✓' : '○'}</span>
+                <span className="w-64 font-medium">{step.label}</span>
+                <span dir="auto" className="text-zinc-500 dark:text-zinc-400">{step.detail}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+
+        <div>
+          <h2 className="text-sm font-semibold mb-2">
+            {project === 'singing' ? tr('Singing categories','دسته‌های خوانندگی') : tr('Speaking categories','دسته‌های گفتار')}
+          </h2>
+          <div className="flex flex-wrap gap-1.5">
+            {(activeVoiceProject?.categories?.length
+              ? activeVoiceProject.categories.map((c) => ({id: c.id, label: tr(c.labelEn, c.labelFa), seconds: c.seconds}))
+              : fallbackCategories.map((label) => ({id: label, label, seconds: 0}))
+            ).map((c) => (
+              <span key={c.id} className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-[#26262D] text-[11px]">
+                {c.label} · {fmtMin(c.seconds)}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          <h2 className="text-sm font-semibold">{tr('Training folders','پوشه‌های آموزش')}</h2>
+          {[
+            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
+            [tr('02 Approved takes','۰۲ برداشت‌های تأییدشده'), tr('selected takes in the recording studio','برداشت‌های انتخاب‌شده در استودیو ضبط')],
+            [tr('03 Training dataset (one combined)','۰۳ دیتاست آموزش (یک دیتاست واحد)'), dataset.trainsetDir || `datasets/${expName}`],
+            [tr('04 Trained model','۰۴ مدل آموزش‌دیده'), `assets/weights/${expName}_e*.pth + Index`],
+          ].map(([label, path]) => (
+            <p key={label} className="flex flex-wrap gap-2">
+              <span className="w-64 font-medium">{label}</span>
+              <span dir="ltr" className="font-mono text-zinc-500 dark:text-zinc-400">{path}</span>
+            </p>
+          ))}
+          <div className="flex flex-wrap gap-2 pt-2">
+            <button type="button" onClick={() => void buildDataset()}
+              className="h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold">
+              {tr('Build dataset from approved takes','ساخت دیتاست از برداشت‌های تأییدشده')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={async () => { const path = await pickFolder(); if (path) { onBridgeReceipt(await rvcBackendBridge.importRecordings([path], project, '', 'copy')); void refreshVoiceProjects(); } }}>
+              {tr('Import samples from elsewhere…','واردکردن سمپل از جای دیگر…')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={async () => { const path = await pickFolder(); if (path) { onBridgeReceipt(await rvcBackendBridge.changeRecordingsRoot(path, false)); void refreshVoiceProjects(); } }}>
+              {tr('Change samples folder…','تغییر پوشه‌ی سمپل‌ها…')}
+            </button>
+            <button type="button" className="h-9 px-3 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold"
+              onClick={() => void refreshVoiceProjects()}>
+              {tr('Refresh status','تازه‌سازی وضعیت')}
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div className="studio-panel rounded-xl border border-zinc-200 dark:border-[#242429] bg-white dark:bg-[#111114] p-5">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
