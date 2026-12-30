@@ -167,7 +167,7 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   'uvr5-weights-pack': {
     name: 'وزن‌های جداسازی PyMSS (بسته Roformer)',
     shortDescription: 'پنج چک‌پوینت Roformer برای جداسازی وکال/موسیقی، کارائوکه و حذف ریورب.',
-    whyRequired: 'تنها برای بخش جداسازی صوت (UVR5) لازم است — یا هر مدل تکی را مستقیماً از همان بخش دانلود کنید.',
+    whyRequired: 'بسته‌ی کامل اختیاری برای بخش جداسازی صوت (UVR5) است. جداسازی فقط به مدل انتخابی نیاز دارد و همان مدل را می‌توانید مستقیماً از همان بخش دانلود کنید.',
     downloadSourceLabel: 'HuggingFace · baicai1145/pymss',
   },
 };

@@ -288,7 +288,7 @@ export const DEPENDENCY_CATALOG: DependencyCatalogItem[] = [
     category: 'Optional Models and Extensions',
     importance: 'optional',
     shortDescription: 'Five PyMSS Roformer checkpoints: vocal/instrumental separation, karaoke and de-reverb.',
-    whyRequired: 'Required only when using the Audio Separation (UVR5) workspace — or download a single model directly from that workspace.',
+    whyRequired: 'Optional full pack for the Audio Separation (UVR5) workspace. Separation requires only the selected model, which can be downloaded directly from that workspace.',
     dependentFeatures: ['Audio Separation (UVR5)'],
     requiredVersionRange: 'PyMSS Roformer checkpoints (5 models)',
     downloadSourceLabel: 'HuggingFace · baicai1145/pymss',

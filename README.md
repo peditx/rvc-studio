@@ -89,7 +89,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 | **Single Inference** | Implemented (`pm` • `rmvpe` • `fcpe` pitch extractors); end-to-end verification on a real Windows GPU is still pending |
 | **Batch Conversion** | Implemented; end-to-end verification pending |
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
-| **PyMSS (UVR5) Separation** | Implemented (weights download per model, or use your own); end-to-end verification pending |
+| **PyMSS (UVR5) Separation** | Implemented (only the selected model's weights are required; download per model, or use your own); end-to-end verification pending |
 | **Faiss Index Build** | Implemented; end-to-end verification pending |
 | **Clone-Voice Training** | Implemented (downloaded model as base with format adaptation, official discriminator pairing, explicit resume/fresh choice, WAV dataset handoff, automatic fresh index, outputs synced to the chosen model folder); a full clone run on real Windows hardware is not yet verified end-to-end |
 | **Model Training** | Implemented; hand-placed v1/v2 F0 and no-F0 pretrained weights in `assets/pretrained` / `assets/pretrained_v2` (including subfolders) are recognised and reused, only v2 F0 has an in-app downloader, and a full training run is not yet verified end-to-end |
@@ -138,7 +138,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (60 tests)
+# Backend tests (62 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

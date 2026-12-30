@@ -409,6 +409,87 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(user_file.is_file())  # never deleted
 
 
+    def _separation_body(self, root, model_name):
+        return {
+            "inputDir": "", "inputFiles": [str(root / "song.wav")],
+            "modelName": model_name,
+            "vocalsOutputDir": str(root / "vocals"),
+            "instrumentalOutputDir": str(root / "instrumental"),
+            "aggressiveness": 10, "outputFormat": "wav",
+        }
+
+    def test_separation_gate_needs_only_the_selected_model(self):
+        # Only the default BS Roformer 368 files exist; the other four
+        # models were never downloaded. Separation must still pass its
+        # model gate (via the legacy HP2 name), while the optional full
+        # pack dependency remains incomplete as a pack.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root
+            server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
+            weights = root / "assets/pymss_weights"
+            weights.mkdir(parents=True)
+            checkpoint = weights / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+            with __import__("zipfile").ZipFile(checkpoint, "w") as bundle:
+                bundle.writestr("weights", b"default model only")
+            (weights / "model_bs_roformer_ep_368_sdr_12.9628.yaml").write_text(
+                "model: bs_roformer\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                server.verify_dependency("uvr5-weights-pack", load=False)
+
+            (root / "song.wav").write_bytes(b"wav")
+            fake_webui = types.ModuleType("tools.pymss_webui")
+            fake_webui.config = types.SimpleNamespace(is_half=False)
+            fake_webui.resolve_model = lambda model_id: types.SimpleNamespace(
+                desired_suffix="vocals", secondary_suffix="instrumental")
+            fake_webui.collect_input_paths = (
+                lambda input_dir, input_files: [Path(path) for path in input_files])
+
+            def fake_separate(model_id, input_dir, vocals_dir, input_files,
+                              instrumental_dir, output_format, on_event):
+                self.assertEqual(model_id, "vocals-bs-roformer-368")
+                for directory, suffix in ((vocals_dir, "vocals"),
+                                          (instrumental_dir, "instrumental")):
+                    Path(directory).mkdir(parents=True, exist_ok=True)
+                    (Path(directory) / f"song_{suffix}.{output_format}").write_bytes(b"stem")
+                on_event({"event": "done", "processed": 1})
+                return ["done"]
+
+            fake_webui.pymss_separate = fake_separate
+            fake_tools = types.ModuleType("tools")
+            fake_tools.pymss_webui = fake_webui
+            gate_calls = []
+            with mock.patch.dict(sys.modules, {
+                        "tools": fake_tools, "tools.pymss_webui": fake_webui}), \
+                 mock.patch.object(
+                        server, "require_dependencies",
+                        lambda stage, ids: gate_calls.append((stage, list(ids)))):
+                result = server.uvr5_separate(
+                    self._separation_body(root, "HP2_all_vocals"))
+            self.assertEqual(result["payload"]["modelId"], "vocals-bs-roformer-368")
+            self.assertEqual(result["payload"]["requestedModelName"], "HP2_all_vocals")
+            self.assertEqual(
+                gate_calls,
+                [("audio separation", ["pytorch-core", "librosa-soundfile"])])
+
+    def test_separation_gate_missing_selected_model_is_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root
+            server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
+            (root / "song.wav").write_bytes(b"wav")
+            with self.assertRaises(server.HTTPException) as caught:
+                server.uvr5_separate(self._separation_body(root, "HP3_all_vocals"))
+            self.assertEqual(caught.exception.status_code, 409)
+            detail = caught.exception.detail
+            self.assertIn("BS Roformer 317", detail)
+            self.assertIn("vocals-bs-roformer-317", detail)
+            self.assertIn("HP3_all_vocals", detail)
+            self.assertIn("model_bs_roformer_ep_317_sdr_12.9755.ckpt", detail)
+            self.assertIn("model_bs_roformer_ep_317_sdr_12.9755.yaml", detail)
+            self.assertIn("Download this model from the Audio Separation page", detail)
+            self.assertIn("The other separation models are not required", detail)
+
     def test_cuda_install_uses_cu124_index(self):
         captured = {}
 

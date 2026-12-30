@@ -1605,10 +1605,6 @@ UVR_MODEL_MAP = {
     "VR-DeEcho-DeReverb": "dereverb-anvuew-19.1729",
     "onnx_dereverb_By_FoxJoy": "dereverb-anvuew-19.1729",
 }
-CURRENT_UVR_MODELS = {
-    "dereverb-less-aggressive-18.8050", "dereverb-anvuew-19.1729",
-    "vocals-bs-roformer-368", "vocals-bs-roformer-317", "karaoke-mel-roformer-10.1956",
-}
 
 # PyMSS weight sources: the upstream's own catalog repository
 # (backend/rvc/tools/pymss/resources/model_catalog.json). Every checkpoint
@@ -1650,6 +1646,14 @@ PYMSS_MODEL_DOWNLOADS = {
     ],
 }
 PYMSS_REQUIRED_FILES = sorted({dest for entries in PYMSS_MODEL_DOWNLOADS.values() for _, dest, _ in entries})
+PYMSS_MODEL_DISPLAY_NAMES = {
+    "vocals-bs-roformer-368": "BS Roformer 368",
+    "vocals-bs-roformer-317": "BS Roformer 317",
+    "karaoke-mel-roformer-10.1956": "Mel Roformer Karaoke",
+    "dereverb-less-aggressive-18.8050": "Mel Roformer Gentle De-Reverb",
+    "dereverb-anvuew-19.1729": "Mel Roformer Aggressive De-Reverb",
+}
+CURRENT_UVR_MODELS = set(PYMSS_MODEL_DOWNLOADS)
 
 UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
 
@@ -1709,6 +1713,35 @@ def download_pymss_weights(model_ids, force=False):
             DOWNLOADS.pop("uvr5-weights-pack", None)
 
 
+def require_pymss_model(model_name):
+    """Gate separation on the selected model only, not the full pack.
+
+    Legacy UVR names resolve to their mapped PyMSS model first. The full
+    five-model pack remains available as an optional dependency, but a
+    user who downloaded just the model they selected can separate with it.
+    """
+    model_id = UVR_MODEL_MAP.get(model_name, model_name)
+    if model_id not in PYMSS_MODEL_DOWNLOADS:
+        raise HTTPException(400, f"Unknown current PyMSS model ID: {model_name}")
+    missing = [
+        dest.name for _, dest, _ in _pymss_entries([model_id])
+        if not _file_looks_complete(dest)
+    ]
+    if missing:
+        display_name = PYMSS_MODEL_DISPLAY_NAMES.get(model_id, model_id)
+        requested = f"; requested as {model_name}" if model_name != model_id else ""
+        detail = (
+            f"Cannot start audio separation: the selected PyMSS model "
+            f"'{display_name}' ({model_id}{requested}) is not downloaded yet "
+            f"(missing or incomplete: {', '.join(missing)}). Download this "
+            "model from the Audio Separation page, then try again. "
+            "The other separation models are not required."
+        )
+        LOGGER.warning("Separation model gate blocked %s: %s", model_id, detail)
+        raise HTTPException(409, detail)
+    return model_id
+
+
 @app.get("/api/uvr5/models")
 def uvr5_models():
     models = {}
@@ -1745,12 +1778,10 @@ def uvr5_separate(body: dict):
         raise HTTPException(400, "Invalid outputFormat or inputFiles")
     if not params["inputDir"] and not params["inputFiles"]:
         raise HTTPException(400, "inputDir or inputFiles is required")
-    model_id = UVR_MODEL_MAP.get(params["modelName"], params["modelName"])
-    if model_id not in CURRENT_UVR_MODELS:
-        raise HTTPException(400, f"Unknown current PyMSS model ID: {params['modelName']}")
     if not 0 <= params["aggressiveness"] <= 20:
         raise HTTPException(400, "aggressiveness must be 0..20")
-    require_dependencies("audio separation", ["pytorch-core", "librosa-soundfile", "uvr5-weights-pack"])
+    model_id = require_pymss_model(params["modelName"])
+    require_dependencies("audio separation", ["pytorch-core", "librosa-soundfile"])
     from tools import pymss_webui
     _apply_runtime_config(pymss_webui.config)
     pymss_webui.weight_pymss_root = pymss_root()
