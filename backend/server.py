@@ -1521,7 +1521,14 @@ def build_multispeaker_manifest(root):
     names, index grouping and filelist speaker mapping all line up.
     """
     root = Path(root)
-    child_dirs = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    # Entries follow speaker-id order (the manifest speakers list is
+    # id-sorted too), not folder-name order, so repeat/filelist grouping
+    # is deterministic regardless of speaker names.
+    def _speaker_order(path):
+        match = SPEAKER_DIR_RE.match(path.name)
+        return (0, int(match.group(2)), path.name) if match else (1, 0, path.name)
+    child_dirs = (sorted((path for path in root.iterdir() if path.is_dir()),
+                         key=_speaker_order) if root.is_dir() else [])
     if not child_dirs:
         raise HTTPException(400, f"Multi-speaker dataset folder has no subfolders: {root}. "
                                  "Create one subfolder per speaker named Name_ID_Repeat (e.g. Sara_0_2).")

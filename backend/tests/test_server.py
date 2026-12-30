@@ -195,7 +195,7 @@ class AdapterTests(unittest.TestCase):
                 commands[0][1:],
                 ["train/dataset/extract_f0.py", "--exp-dir",
                  str(server.ENGINE_DIR / "logs/voice")])
-            self.assertEqual(commands[1][2:4], ["cuda", "2"])
+            self.assertEqual(commands[1][2:4], ["cuda:0", "2"])
             self.assertEqual(commands[2][4], "1")
             self.assertTrue(all(isinstance(command, list) for command in commands))
             # No-F0 training extracts HuBERT only; dead method fields are
@@ -306,11 +306,20 @@ class AdapterTests(unittest.TestCase):
                 "checkpointPath": "G_1.pth", "saveName": "small",
                 "sampleRate": "40k", "version": "v2", "info": "test",
             }
+            compatible = {"compatible": True, "reasons": [],
+                          "modelA": {"version": "v2", "sampleRate": "40k"},
+                          "modelB": {"version": "v2", "sampleRate": "40k"}}
             with mock.patch.dict(sys.modules, {"train": package, "train.process_ckpt": module}), \
-                 mock.patch.object(server, "require_dependencies"), \
+                 mock.patch.object(server, "require_dependencies") as gate, \
+                 mock.patch.object(server, "merge_compatibility", return_value=compatible), \
                  mock.patch.object(server, "existing_file", side_effect=lambda value, *args: Path(value)):
                 merged = server.model_merge(merge_body)
                 extracted = server.model_extract(extract_body)
+            # The torch gate still runs for both operations; only the
+            # checkpoint-reading compatibility check is stubbed (no torch
+            # in CI), so the upstream signatures are what is measured.
+            self.assertEqual([call.args[1] for call in gate.call_args_list],
+                             [["pytorch-core"], ["pytorch-core"]])
             self.assertEqual(calls["merge"], ("a.pth", "b.pth", 0.5, "40k", "test", "merged", "v2"))
             self.assertEqual(calls["extract"], ("G_1.pth", "small", "40k", "test", "v2"))
             self.assertNotIn("ifF0", merged["payload"])
@@ -841,6 +850,16 @@ class AdapterTests(unittest.TestCase):
                 server.verify_dependency("cuda-pytorch-wheel")
 
 class SyncRegressionTests(unittest.TestCase):
+    def voice(self, **changes):
+        value = {
+            "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav",
+            "outputDir": "", "indexPath": "", "autoMatchIndex": True, "f0UpKey": 0,
+            "indexRate": 0.75, "resampleSr": 0, "rmsMixRate": 1.0,
+            "protect": 0.33, "outputFormat": "wav",
+        }
+        value.update(changes)
+        return value
+
     def test_server_errors_keep_cors_headers(self):
         try:
             from fastapi.testclient import TestClient
@@ -948,7 +967,7 @@ class SyncRegressionTests(unittest.TestCase):
         body = {
             "expName": "my-voice-v2", "sampleRate": "40k", "version": "v2", "ifF0": True,
             "trainsetDir": "D:/dataset", "cpuProcesses": 8, "normalizeLoudness": True,
-            "maxSliceSeconds": 3.7,
+            "maxSliceSeconds": 3.7, "trainingMode": "single",
         }
         with mock.patch.object(server, "verify_dependency", side_effect=fake_verify), \
                 mock.patch.object(server, "launch_task") as launch:
@@ -1218,8 +1237,14 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertIn("18 / 24", result["checks"]["pretrainedVariants"])
             destinations = [str(dest) for _url, dest in server._dependency_files("pretrained-v2-f0")]
             self.assertTrue(any("pretrained_v2/pretrained_v2/f0G40k.pth" in d.replace("\\", "/") for d in destinations))
+            # pretrained-all covers every variant plus mute, reusing the
+            # recognised nested files instead of downloading them again.
+            all_files = server._dependency_files("pretrained-all")
+            self.assertEqual(len(all_files), 25)
+            self.assertTrue(any("pretrained_v2/pretrained_v2/f0G40k.pth" in str(dest).replace("\\", "/")
+                                for _url, dest in all_files))
             # Training resolves the recognised v1 file, and a missing
-            # manual-only variant fails readably instead of a raw 404.
+            # variant fails readably, pointing at the in-app downloader.
             params = {"version": "v1", "ifF0": True, "sampleRate": "40k",
                       "pretrainedGPath": "assets/pretrained/f0G40k.pth"}
             self.assertEqual(server._resolve_pretrained(params, "pretrainedGPath", "G").name, "f0G40k.pth")
@@ -1228,7 +1253,7 @@ class SyncRegressionTests(unittest.TestCase):
             with self.assertRaises(server.HTTPException) as caught:
                 server._resolve_pretrained(missing, "pretrainedGPath", "G")
             self.assertEqual(caught.exception.status_code, 409)
-            self.assertIn("no in-app downloader", caught.exception.detail)
+            self.assertIn("pretrained-all", caught.exception.detail)
 
     def test_heavy_endpoints_gate_missing_torch_readably(self):
         def fake_verify(dependency_id, load=True):
@@ -1909,12 +1934,16 @@ class SyncRegressionTests(unittest.TestCase):
                 return "ok"
         class FakeTensor(list):
             device = "cpu"
+            def to(self, device):
+                seen["device"] = device
+                return self
         fake_torch = types.SimpleNamespace(
             LongTensor=lambda values: FakeTensor(values))
         net = FakeNet()
         self.assertTrue(realtime_worker.wrap_speaker(net, 5, fake_torch))
         net.infer("phone", "lengths", FakeTensor([0]))
         self.assertEqual(list(seen["sid"]), [5])
+        self.assertEqual(seen["device"], "cpu")
         self.assertFalse(realtime_worker.wrap_speaker(FakeNet(), 0, fake_torch))
         with tempfile.TemporaryDirectory() as temporary:
             import wave as wave_module
