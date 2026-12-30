@@ -45,6 +45,10 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
   const [inspectInfo, setInspectInfo] = useState('');
   const [models, setModels] = useState<ModelInventoryEntry[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
+  // True when the selected checkpoint's metadata does not say whether it was
+  // trained with F0; the toggle then keeps the user's current choice and the
+  // export tab says so instead of silently guessing.
+  const [extractF0Unknown, setExtractF0Unknown] = useState(false);
 
   const [mergeParams, setMergeParams] = useState<ModelMergeParams>({
     modelAPath: '',
@@ -331,7 +335,16 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                   key={checkpoint.id}
                   onClick={() => {
                     const {generatorFile: checkpointPath, sampleRate, version, ifF0} = checkpoint;
-                    setExtractParams((p) => ({...p, checkpointPath, sampleRate, version, ifF0}));
+                    setExtractF0Unknown(ifF0 === null);
+                    setExtractParams((p) => ({
+                      ...p,
+                      checkpointPath,
+                      sampleRate,
+                      version,
+                      // Unknown F0 metadata: keep the user's current toggle
+                      // choice (default on) rather than inventing a value.
+                      ifF0: ifF0 ?? p.ifF0,
+                    }));
                     setTab('export');
                   }}
                   className="w-full px-5 py-3 flex items-center justify-between gap-4 text-start hover:bg-zinc-50 dark:hover:bg-[#17171C]"
@@ -574,8 +587,19 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                 'در صورتی که چک‌پوینت با راهنمای گام F0 آموزش دیده، فعال بگذارید.'
               )}
               checked={extractParams.ifF0}
-              onChange={(checked) => setExtractParams((p) => ({...p, ifF0: checked}))}
+              onChange={(checked) => {
+                setExtractF0Unknown(false);
+                setExtractParams((p) => ({...p, ifF0: checked}));
+              }}
             />
+            {extractF0Unknown && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                {tr(
+                  'This checkpoint does not record whether it was trained with F0, so your current toggle choice above is kept. Change it if the model was trained without pitch guidance.',
+                  'این چک‌پوینت مشخص نمی‌کند با F0 آموزش دیده یا نه، پس انتخاب فعلی شما در بالا حفظ شد. اگر مدل بدون راهنمای گام آموزش دیده، آن را تغییر دهید.'
+                )}
+              </p>
+            )}
 
             <button
               type="button"
