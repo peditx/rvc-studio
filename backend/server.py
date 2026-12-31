@@ -2605,6 +2605,130 @@ def uvr5_download_model(body: dict):
     return envelope("uvr5.download_model", "PyMSS separation model downloaded and byte-verified", result)
 
 
+
+# Stem names the upstream adapter (tools/pymss_webui ModelSpec) expects in
+# the results dict. The model configs themselves do not always agree: the
+# BS Roformer 368/317 configs declare instruments ['Vocals', 'Instrumental']
+# with target_instrument 'Vocals' (capitalised), so PyMSS returns
+# {'Vocals': ..., 'Instrumental': ...} and the adapter's exact-match check
+# for {'vocals', 'instrumental'} fails with "Missing output stems:
+# instrumental, vocals" after a full inference run. The fix is to hand the
+# worker a staged copy of the config whose stem names are normalised to the
+# adapter's, linked beside the user's checkpoint (never edited in place).
+PYMSS_MODEL_STEMS = {
+    "vocals-bs-roformer-368": ("vocals", "instrumental"),
+    "vocals-bs-roformer-317": ("vocals", "other"),
+    "karaoke-mel-roformer-10.1956": ("karaoke", "other"),
+    "dereverb-less-aggressive-18.8050": ("noreverb", "reverb"),
+    "dereverb-anvuew-19.1729": ("noreverb", "reverb"),
+}
+_PYMSS_STEM_SYNONYMS = {
+    "vocals": "desired", "vocal": "desired", "karaoke": "desired",
+    "noreverb": "desired", "no_reverb": "desired", "dry": "desired",
+    "instrumental": "secondary", "instrument": "secondary",
+    "other": "secondary", "accompaniment": "secondary",
+    "reverb": "secondary", "off_vocal": "secondary",
+}
+
+
+def _normalize_pymss_config_text(text, desired, secondary):
+    """Rewrite stem names in a PyMSS config to the adapter's exact names.
+
+    Only the training.instruments entries and target_instrument value are
+    touched, and only when they are recognisable stem synonyms, so the
+    model's architecture settings stay byte-identical otherwise.
+    """
+    mapping = {"desired": desired, "secondary": secondary}
+    def renamed(value):
+        role = _PYMSS_STEM_SYNONYMS.get(value.strip().strip("'\"").lower())
+        return mapping[role] if role else value
+    lines, in_instruments = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("instruments:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            rest = stripped[len("instruments:"):].strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                items = [renamed(item) for item in rest[1:-1].split(",") if item.strip()]
+                lines.append(f"{indent}instruments: [{', '.join(items)}]")
+                in_instruments = False
+            else:
+                lines.append(line)
+                in_instruments = True
+            continue
+        if in_instruments and stripped.startswith("- "):
+            indent = line[:len(line) - len(line.lstrip())]
+            lines.append(f"{indent}- {renamed(stripped[2:])}")
+            continue
+        in_instruments = False
+        if stripped.startswith("target_instrument:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            value = stripped[len("target_instrument:"):].strip()
+            if value and value.lower() not in {"null", "none", "~"}:
+                lines.append(f"{indent}target_instrument: {renamed(value)}")
+                continue
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _pymss_staging_root(model_id):
+    """Stage the selected model with a stem-normalised config.
+
+    The checkpoint is linked (symlink, else hardlink, else copied only as a
+    last resort) into the app data folder; the user's own files, including
+    a registered official assets folder, are never modified.
+    """
+    desired, secondary = PYMSS_MODEL_STEMS[model_id]
+    source_root = pymss_root()
+    staging = DATA_DIR / "pymss-staging" / model_id
+    staging.mkdir(parents=True, exist_ok=True)
+    for _url, dest, _size in _pymss_entries([model_id]):
+        source = source_root / dest.name
+        target = staging / dest.name
+        if dest.suffix == ".yaml":
+            target.write_text(
+                _normalize_pymss_config_text(
+                    source.read_text(encoding="utf-8", errors="replace"),
+                    desired, secondary),
+                encoding="utf-8")
+            continue
+        try:
+            if target.resolve() == source.resolve():
+                continue
+        except OSError:
+            pass
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        try:
+            target.symlink_to(source)
+        except OSError:
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+    return staging
+
+
+def _separation_error_message(raw):
+    """Readable EN/FA separation failure, without upstream tracebacks."""
+    text = str(raw or "")
+    if "Missing output stems" in text or "缺少输出音轨" in text:
+        return ("Audio separation failed: the model did not return the "
+                "vocal and instrumental stems. Repair/download the "
+                "selected separation model, then try again. / "
+                "جداسازی ناموفق بود: مدل ستم وکال و موسیقی بی‌کلام را "
+                "برنگرداند. مدل جداسازی انتخابی را تعمیر یا دوباره "
+                "دانلود کنید و دوباره تلاش کنید.")
+    # Keep the last meaningful line; drop traceback frames and Chinese
+    # upstream i18n text the user cannot act on.
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.strip().startswith(("File ", "Traceback"))]
+    detail = lines[-1] if lines else "unknown error"
+    if any("\u4e00" <= char <= "\u9fff" for char in detail):
+        detail = "the separation engine reported an internal error (see logs/backend.log)"
+    return f"Audio separation failed: {detail} / جداسازی صدا ناموفق بود: {detail}"
+
+
 SEPARATION_STATE = {"state": "idle", "percent": None, "detail": "",
                     "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0}
 SEPARATION_LOCK = threading.Lock()
@@ -2633,21 +2757,35 @@ def _run_separation(params, model_id):
                 SEPARATION_STATE["results"].append({
                     "path": str(event.get("path") or ""),
                     "ok": bool(event.get("ok")),
-                    "message": str(event.get("message") or ""),
+                    "message": (str(event.get("message") or "")
+                                if event.get("ok") else
+                                _separation_error_message(event.get("message"))),
                 })
     try:
         from tools import pymss_webui
         _apply_runtime_config(pymss_webui.config)
-        pymss_webui.weight_pymss_root = pymss_root()
+        staging_root = _pymss_staging_root(model_id)
+        pymss_webui.weight_pymss_root = staging_root
+        # The upstream worker is a subprocess that re-reads
+        # weight_pymss_root from the environment, so the staged root must
+        # be exported too, not only set on this process's module.
+        previous_root = os.environ.get("weight_pymss_root")
+        os.environ["weight_pymss_root"] = str(staging_root)
         spec = pymss_webui.resolve_model(model_id)
         events = []
         def collect(event):
             events.append(event)
             on_event(event)
-        messages = list(pymss_webui.pymss_separate(
-            model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
-            params["instrumentalOutputDir"], params["outputFormat"], collect,
-        ))
+        try:
+            messages = list(pymss_webui.pymss_separate(
+                model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
+                params["instrumentalOutputDir"], params["outputFormat"], collect,
+            ))
+        finally:
+            if previous_root is None:
+                os.environ.pop("weight_pymss_root", None)
+            else:
+                os.environ["weight_pymss_root"] = previous_root
         done = next((event for event in reversed(events) if event.get("event") == "done"), None)
         cancelled = any(event.get("event") == "cancelled" for event in events)
         busy_or_failed = [event for event in events if event.get("event") in {"fatal", "busy"}]
@@ -2656,7 +2794,8 @@ def _run_separation(params, model_id):
                 SEPARATION_STATE.update({"state": "cancelled", "detail": messages[-1] if messages else ""})
             return
         if done is None or done.get("failed") or busy_or_failed:
-            raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
+            raise RuntimeError(_separation_error_message(
+                messages[-1] if messages else "PyMSS separation failed"))
         input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
         outputs = []
         pairs = []
@@ -2682,7 +2821,7 @@ def _run_separation(params, model_id):
         LOGGER.exception("Audio separation failed")
         with SEPARATION_LOCK:
             SEPARATION_STATE.update({"state": "failed",
-                                     "error": f"{type(error).__name__}: {error}"})
+                                     "error": _separation_error_message(error)})
 
 
 @app.post("/api/uvr5/separate")

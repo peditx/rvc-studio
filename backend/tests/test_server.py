@@ -534,6 +534,63 @@ class AdapterTests(unittest.TestCase):
                 gate_calls,
                 [("audio separation", ["pytorch-core", "librosa-soundfile"])])
 
+
+    def test_pymss_config_stems_are_normalised_for_the_adapter(self):
+        # Real BS Roformer 368 config: capitalised stems. PyMSS returns
+        # {'Vocals', 'Instrumental'} while the upstream adapter checks for
+        # {'vocals', 'instrumental'} exactly, which failed PeDram's song
+        # with "Missing output stems: instrumental, vocals".
+        config = (
+            "training:\n"
+            "  instruments:\n"
+            "  - Vocals\n"
+            "  - Instrumental\n"
+            "  target_instrument: Vocals\n"
+            "model:\n"
+            "  dim: 384\n")
+        normalised = server._normalize_pymss_config_text(
+            config, "vocals", "instrumental")
+        self.assertIn("- vocals", normalised)
+        self.assertIn("- instrumental", normalised)
+        self.assertIn("target_instrument: vocals", normalised)
+        self.assertIn("dim: 384", normalised)
+        # 317's adapter expects the secondary stem named "other".
+        normalised_317 = server._normalize_pymss_config_text(
+            config, "vocals", "other")
+        self.assertIn("- other", normalised_317)
+        # Inline list form is normalised too.
+        inline = server._normalize_pymss_config_text(
+            "training:\n  instruments: [Vocals, Instrumental]\n",
+            "vocals", "instrumental")
+        self.assertIn("instruments: [vocals, instrumental]", inline)
+        # Staging links the checkpoint and writes the normalised config
+        # without touching the user's files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root
+            server.DATA_DIR = root / "data"
+            server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
+            weights = root / "assets/pymss_weights"
+            weights.mkdir(parents=True)
+            checkpoint = weights / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+            checkpoint.write_bytes(b"checkpoint")
+            config_path = weights / "model_bs_roformer_ep_368_sdr_12.9628.yaml"
+            config_path.write_text(config, encoding="utf-8")
+            staging = server._pymss_staging_root("vocals-bs-roformer-368")
+            staged_config = (staging / config_path.name).read_text(encoding="utf-8")
+            self.assertIn("- vocals", staged_config)
+            self.assertEqual(
+                (staging / checkpoint.name).read_bytes(), b"checkpoint")
+            self.assertIn("Vocals", config_path.read_text(encoding="utf-8"))
+        # The failure message is readable in both languages, with no
+        # upstream traceback or Chinese text.
+        message = server._separation_error_message(
+            "Traceback (most recent call last):\n"
+            "RuntimeError: Missing output stems: instrumental, vocals")
+        self.assertIn("did not return the vocal and instrumental stems", message)
+        self.assertIn("جداسازی ناموفق بود", message)
+        self.assertNotIn("Traceback", message)
+
     def test_separation_gate_missing_selected_model_is_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
