@@ -153,7 +153,14 @@ class RealtimeSession:
         engine_dir = Path(request["engineDir"])
         sys.path.insert(0, str(engine_dir))
         os.chdir(engine_dir)
-        os.environ.setdefault("RVC_CUDA_GRAPH", "0")
+        # Fully automatic memory: realtime blocks are small, but CUDA
+        # Graphs private pools are not (about 6 GiB on a 10 GiB card),
+        # so graphs stay off here no matter what the environment says.
+        os.environ["RVC_CUDA_GRAPH"] = "0"
+        _alloc = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        if "expandable_segments" not in _alloc:
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(
+                filter(None, [_alloc, "expandable_segments:True"]))
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         os.environ["OMP_NUM_THREADS"] = str(max(1, int(request["cpuThreads"])))
 

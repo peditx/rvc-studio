@@ -758,6 +758,136 @@ def _cuda_oom_messages(log_text, batch_size=None):
     }
 
 
+def _conversion_oom_messages(log_text):
+    """Readable bilingual message for conversion/realtime CUDA OOM.
+
+    Conversion memory is fully automatic: CUDA Graphs, chunk size and the
+    allocator are chosen from measured free VRAM and an OOM retries once
+    in low-memory mode, so the user never tunes anything by hand. If it
+    still runs out, say so plainly instead of showing a raw traceback.
+    """
+    text = log_text or ""
+    if not re.search(r"CUDA error: out of memory|CUDA out of memory|OutOfMemoryError", text, re.I):
+        return None
+    return {
+        "errorKind": "cuda_oom",
+        "currentBatchSize": None,
+        "suggestedBatchSize": None,
+        "messageEn": (
+            "Voice conversion ran out of GPU memory (CUDA out of memory), even after the "
+            "automatic low-memory retry (CUDA Graphs off, smaller audio chunks). Memory "
+            "settings are detected automatically from your card's real free VRAM, so there "
+            "is nothing for you to tune; close other GPU-heavy apps and try again, or use "
+            "a shorter input file."),
+        "messageFa": (
+            "حافظه‌ی کارت گرافیک هنگام تبدیل صدا پر شد (CUDA out of memory)، حتی بعد از "
+            "تلاش دوباره‌ی خودکار کم‌حافظه (CUDA Graphs خاموش و قطعه‌های صوتی کوچک‌تر). "
+            "تنظیمات حافظه خودکار از VRAM آزاد واقعی کارت شما شناسایی می‌شوند و چیزی برای "
+            "تنظیم‌کردن از طرف شما نیست؛ برنامه‌های سنگین گرافیکی دیگر را ببندید و دوباره "
+            "تلاش کنید، یا فایل ورودی کوتاه‌تری بدهید."),
+    }
+
+
+def _is_cuda_oom(error):
+    return bool(re.search(
+        r"CUDA error: out of memory|CUDA out of memory|OutOfMemoryError",
+        f"{type(error).__name__}: {error}", re.I))
+
+
+def inference_memory_plan(info="measure"):
+    """Fully automatic conversion-memory settings from real free VRAM.
+
+    Real failure on an RTX 3080 (10 GiB): upstream CUDA Graphs kept about
+    6 GiB in private pools and conversion died with CUDA out of memory,
+    because the conversion worker never disabled graphs (training and
+    realtime already did) and the default 60 s chunk is far too large
+    for a 10 GiB card. The user must not tune any of this: graphs only
+    stay on when there is clearly room, chunk size scales with measured
+    free VRAM, and expandable segments avoid fragmentation losses.
+    """
+    if info == "measure":
+        device = str(CONFIG.get("device") or "auto")
+        index = int(device.split(":")[1]) if device.startswith("cuda:") else 0
+        info = _gpu_memory_info(index)
+    if not info:
+        plan = {"mode": "auto", "cudaGraph": False, "lowMemory": True,
+                "xPad": 2, "xQuery": 5, "xCenter": 20, "xMax": 24,
+                "gpuModel": "CPU / no CUDA GPU measured",
+                "vramTotalGiB": None, "vramFreeGiB": None, "source": "fallback"}
+    else:
+        free = float(info["vramFreeGiB"])
+        if free < 6:
+            chunk = (2, 5, 15, 18)
+        elif free < 10:
+            chunk = (3, 8, 25, 30)
+        elif free < 14:
+            chunk = (3, 10, 40, 45)
+        elif free < 20:
+            chunk = (3, 10, 50, 55)
+        else:
+            chunk = (3, 10, 60, 65)
+        plan = {"mode": "auto", "cudaGraph": free >= 20,
+                "lowMemory": free < 14,
+                "xPad": chunk[0], "xQuery": chunk[1],
+                "xCenter": chunk[2], "xMax": chunk[3], **info}
+    graph_en = "on" if plan["cudaGraph"] else "off"
+    graph_fa = "روشن" if plan["cudaGraph"] else "خاموش"
+    if plan["vramFreeGiB"] is None:
+        plan["messageEn"] = (
+            "No CUDA GPU memory could be measured, so a safe low-memory conversion "
+            f"plan is used automatically: CUDA Graphs {graph_en}, "
+            f"{plan['xCenter']} s chunks. Nothing for you to tune.")
+        plan["messageFa"] = (
+            "حافظه‌ی کارت گرافیک CUDA قابل اندازه‌گیری نبود، پس برنامه‌ی امن کم‌حافظه‌ی "
+            f"تبدیل خودکار استفاده می‌شود: CUDA Graphs {graph_fa} و قطعه‌های "
+            f"{plan['xCenter']} ثانیه‌ای. چیزی برای تنظیم‌کردن از طرف شما نیست.")
+    else:
+        plan["messageEn"] = (
+            f"Detected automatically from {plan['gpuModel']}: {plan['vramFreeGiB']:.1f} GiB "
+            f"free of {plan['vramTotalGiB']:.1f} GiB VRAM, so CUDA Graphs {graph_en} and "
+            f"{plan['xCenter']} s chunks were chosen to fit this card. "
+            "Nothing for you to tune.")
+        plan["messageFa"] = (
+            f"خودکار از {plan['gpuModel']} شناسایی شد: {plan['vramFreeGiB']:.1f} گیگابایت "
+            f"از {plan['vramTotalGiB']:.1f} گیگابایت VRAM آزاد است، پس CUDA Graphs {graph_fa} "
+            f"و قطعه‌های {plan['xCenter']} ثانیه‌ای انتخاب شد تا روی همین کارت جا شود. "
+            "چیزی برای تنظیم‌کردن از طرف شما نیست.")
+    return plan
+
+
+def _low_memory_plan(plan):
+    """One step smaller than the automatic plan, for the OOM retry."""
+    return {**plan, "cudaGraph": False, "lowMemory": True,
+            "xPad": 2, "xQuery": 5,
+            "xCenter": max(8, int(plan["xCenter"]) // 2),
+            "xMax": max(10, int(plan["xMax"]) // 2)}
+
+
+def _inference_memory_env(plan):
+    """Worker environment for the automatic plan, set before torch loads."""
+    alloc = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    if "expandable_segments" not in alloc:
+        alloc = ",".join(filter(None, [alloc, "expandable_segments:True"]))
+    return {"RVC_CUDA_GRAPH": "1" if plan["cudaGraph"] else "0",
+            "PYTORCH_CUDA_ALLOC_CONF": alloc}
+
+
+def _apply_inference_memory_env(plan):
+    os.environ.update(_inference_memory_env(plan))
+    return plan
+
+
+def _release_cuda_cache():
+    try:
+        import gc
+        gc.collect()
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _readable_task_log_tail(log_text, messages):
     """Log tail for the UI without the raw traceback of a translated error."""
     if not messages:
@@ -829,12 +959,17 @@ def _run_task(key, task):
         if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
             state = "failed"
         task_messages = {}
-        if key.startswith("train:") and not task["cancelled"]:
+        if not task["cancelled"] and (
+                key.startswith("train:")
+                or key in {"inference.single", "inference.batch", "realtime"}):
             metadata = task.get("metadata") or {}
-            task_messages = (
-                _cuda_oom_messages(output, metadata.get("batchSize"))
-                or _zero_preprocess_success_messages(output) or {}
-            )
+            if key.startswith("train:"):
+                task_messages = (
+                    _cuda_oom_messages(output, metadata.get("batchSize"))
+                    or _zero_preprocess_success_messages(output) or {}
+                )
+            else:
+                task_messages = _conversion_oom_messages(output) or {}
             if task_messages:
                 state = "failed"
                 if task_messages["messageEn"] not in output:
@@ -1054,14 +1189,19 @@ def _apply_runtime_config(config):
     return config
 
 
-def _configure_vc():
+def _configure_vc(plan=None):
     from infer.cli import create_config
     config = _apply_runtime_config(create_config())
+    if plan is not None:
+        # Automatic memory plan wins over the stored chunk settings:
+        # the user never tunes chunk size to fit their VRAM.
+        config.x_pad, config.x_query = plan["xPad"], plan["xQuery"]
+        config.x_center, config.x_max = plan["xCenter"], plan["xMax"]
     from infer.vc.modules import VC
     return VC(config)
 
 
-def _prepare_vc(params):
+def _prepare_vc(params, plan=None):
     model_path = existing_file(params["modelPath"], ".pth", CONFIG["weightRoot"])
     from infer.cli import load_model_metadata, resolve_index, select_speaker
     speaker_count, speakers = load_model_metadata(model_path)
@@ -1076,7 +1216,7 @@ def _prepare_vc(params):
         if explicit_index:
             raise
         index_path = ""  # nothing to auto-match: convert without retrieval
-    vc = _configure_vc()
+    vc = _configure_vc(plan)
     vc.get_vc(model_path.name)
     return vc, speaker_id, index_path
 
@@ -1144,13 +1284,34 @@ def single_conversion(params):
             output_path = output_dir / f"{stem}_rvc_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
     else:
         output_path = DATA_DIR / "outputs" / f"{stem}_rvc_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}_{uuid.uuid4().hex[:8]}.{params['outputFormat']}"
+    plan = _apply_inference_memory_env(inference_memory_plan())
+    print(plan["messageEn"], flush=True)
     print("PROGRESS " + json.dumps({"percent": 10, "detail": "loading model"}), flush=True)
     with INFERENCE_LOCK:
-        vc, speaker_id, index_path = _prepare_vc(params)
-        print("PROGRESS " + json.dumps({"percent": 40, "detail": "converting"}), flush=True)
-        status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+        try:
+            vc, speaker_id, index_path = _prepare_vc(params, plan)
+            print("PROGRESS " + json.dumps({"percent": 40, "detail": "converting"}), flush=True)
+            status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+        except Exception as error:
+            if not _is_cuda_oom(error):
+                raise
+            # Automatic low-memory retry: graphs off, half-size chunks.
+            # The user changes nothing.
+            print("CUDA out of memory; retrying automatically in low-memory mode "
+                  "(CUDA Graphs off, smaller chunks).", flush=True)
+            _release_cuda_cache()
+            plan = _apply_inference_memory_env(_low_memory_plan(plan))
+            try:
+                vc, speaker_id, index_path = _prepare_vc(params, plan)
+                status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+            except Exception as retry_error:
+                if _is_cuda_oom(retry_error):
+                    messages = _conversion_oom_messages(str(retry_error))
+                    raise RuntimeError(
+                        messages["messageEn"] + " " + messages["messageFa"]) from None
+                raise
     print("PROGRESS " + json.dumps({"percent": 100, "detail": "done"}), flush=True)
-    return {"outputPath": str(output_path), "indexPath": index_path, "speakerId": speaker_id, "engineStatus": status}
+    return {"outputPath": str(output_path), "indexPath": index_path, "speakerId": speaker_id, "engineStatus": status, "inferenceMemory": plan}
 
 
 def single_worker(request_path):
@@ -1186,7 +1347,9 @@ def batch_worker(request_path):
     if not inputs:
         raise ValueError("No supported audio files found in inputDir")
     output_dir.mkdir(parents=True, exist_ok=True)
-    vc, speaker_id, index_path = _prepare_vc(params)
+    plan = _apply_inference_memory_env(inference_memory_plan())
+    print(plan["messageEn"], flush=True)
+    vc, speaker_id, index_path = _prepare_vc(params, plan)
     results = []
     for position, input_path in enumerate(inputs, 1):
         relative = input_path.relative_to(input_dir)
@@ -1198,11 +1361,25 @@ def batch_worker(request_path):
         entry = {"input": str(input_path), "relativePath": str(relative),
                  "output": str(output_path), "ok": False, "error": ""}
         try:
-            status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+            try:
+                status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
+            except Exception as error:
+                if not _is_cuda_oom(error):
+                    raise
+                print("CUDA out of memory; retrying automatically in low-memory mode "
+                      "(CUDA Graphs off, smaller chunks).", flush=True)
+                _release_cuda_cache()
+                plan = _apply_inference_memory_env(_low_memory_plan(plan))
+                vc, speaker_id, index_path = _prepare_vc(params, plan)
+                status = _convert_one(vc, speaker_id, index_path, params, input_path, output_path)
             entry.update({"ok": True, "engineStatus": status})
             print(f"OK {input_path} -> {output_path}\n{status}", flush=True)
         except Exception as error:
-            entry["error"] = f"{type(error).__name__}: {error}"
+            if _is_cuda_oom(error):
+                messages = _conversion_oom_messages(str(error))
+                entry["error"] = messages["messageEn"] + " " + messages["messageFa"]
+            else:
+                entry["error"] = f"{type(error).__name__}: {error}"
             print(f"FAILED {input_path}: {entry['error']}", flush=True)
         results.append(entry)
         print("PROGRESS " + json.dumps({
@@ -1233,7 +1410,8 @@ def inference_convert(body: dict):
     payload = launch_task(
         "inference.single",
         [[sys.executable, str(Path(__file__).resolve()), "--single-worker", str(request_path)]],
-        log_path, {"RVC_WORKER": "1"}, stages=["convert"],
+        log_path, {"RVC_WORKER": "1", **_inference_memory_env(inference_memory_plan())},
+        stages=["convert"],
     )
     return envelope("inference.single", "Voice conversion started; progress and result arrive via /api/tasks", payload)
 
@@ -1261,7 +1439,8 @@ def inference_batch(body: dict):
     log_path = DATA_DIR / "logs" / f"inference-batch-{task_suffix}.log"
     payload = launch_task(
         "inference.batch", [[sys.executable, str(Path(__file__).resolve()), "--batch-worker", str(request_path)]],
-        log_path, {"RVC_WORKER": "1"}, stages=["batch-convert"],
+        log_path, {"RVC_WORKER": "1", **_inference_memory_env(inference_memory_plan())},
+        stages=["batch-convert"],
     )
     payload.update({"inputDir": str(input_dir), "outputDir": str(output_dir), "requestPath": str(request_path)})
     return envelope("inference.batch", "Batch conversion started; completion is recorded in logPath", payload)
@@ -1413,7 +1592,8 @@ def realtime_start(body: dict):
     log_path = DATA_DIR / "logs" / f"realtime-{task_suffix}.log"
     payload = launch_task(
         "realtime", [[sys.executable, str(REALTIME_WORKER), str(request_path)]],
-        log_path, {"RVC_WORKER": "1"},
+        log_path, {"RVC_WORKER": "1", "RVC_CUDA_GRAPH": "0",
+                   **_inference_memory_env(_low_memory_plan(inference_memory_plan()))},
     )
     # Only drop the previous session's status once the new worker is launched,
     # so a rejected 409 (session already running) keeps the old status intact.

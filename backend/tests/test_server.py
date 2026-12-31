@@ -325,6 +325,72 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(server._cuda_oom_messages("Training epoch: 2 [10%]", 8))
         self.assertEqual(server._cuda_oom_messages(log, 1)["suggestedBatchSize"], 1)
 
+    def test_inference_memory_is_fully_automatic_from_free_vram(self):
+        # Real Windows failure: RTX 3080 (10 GiB) conversion died with
+        # CUDA out of memory because CUDA Graphs kept about 6 GiB in
+        # private pools and the default chunk was 60 s. The user must
+        # not tune anything: graphs/chunks come from measured VRAM.
+        card = {"gpuModel": "NVIDIA GeForce RTX 3080", "vramTotalGiB": 10.0,
+                "vramFreeGiB": 9.0, "computeCapability": "8.6", "source": "test"}
+        plan = server.inference_memory_plan(card)
+        self.assertFalse(plan["cudaGraph"])
+        self.assertLessEqual(plan["xCenter"], 30)
+        self.assertIn("Detected automatically", plan["messageEn"])
+        self.assertIn("خودکار", plan["messageFa"])
+        env = server._inference_memory_env(plan)
+        self.assertEqual(env["RVC_CUDA_GRAPH"], "0")
+        self.assertIn("expandable_segments:True", env["PYTORCH_CUDA_ALLOC_CONF"])
+        low = server._low_memory_plan(plan)
+        self.assertFalse(low["cudaGraph"])
+        self.assertLess(low["xCenter"], plan["xCenter"])
+        large = dict(card, gpuModel="RTX Large", vramTotalGiB=24.0, vramFreeGiB=22.0)
+        self.assertTrue(server.inference_memory_plan(large)["cudaGraph"])
+        fallback = server.inference_memory_plan(None)
+        self.assertFalse(fallback["cudaGraph"])
+        self.assertTrue(fallback["lowMemory"])
+
+    def test_conversion_oom_retries_low_memory_and_reads_clearly(self):
+        log = ("Traceback (most recent call last):\n"
+               "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate "
+               "278.00 MiB. GPU 0 has a total capacity of 10.00 GiB\n")
+        messages = server._conversion_oom_messages(log)
+        self.assertEqual(messages["errorKind"], "cuda_oom")
+        self.assertIn("nothing for you to tune", messages["messageEn"])
+        self.assertIn("خودکار", messages["messageFa"])
+        self.assertNotIn("Traceback", server._readable_task_log_tail(log, messages))
+        self.assertIsNone(server._conversion_oom_messages("converting ok"))
+        # Single conversion retries once automatically in low-memory mode.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "in.wav"
+            source.write_bytes(b"wav")
+            params = self.voice(inputAudioPath=str(source), outputDir=str(root / "out"))
+            calls = {"convert": 0, "plans": []}
+
+            def flaky_convert(vc, sid, idx, p, i, o):
+                calls["convert"] += 1
+                if calls["convert"] == 1:
+                    raise RuntimeError("CUDA out of memory")
+                o.write_bytes(b"out")
+                return "ok"
+
+            def fake_prepare(p, plan=None):
+                calls["plans"].append(plan)
+                return object(), 0, ""
+
+            card = {"gpuModel": "NVIDIA GeForce RTX 3080", "vramTotalGiB": 10.0,
+                    "vramFreeGiB": 9.0, "computeCapability": "8.6", "source": "test"}
+            with mock.patch.object(server, "require_dependencies", lambda *a: None), \
+                 mock.patch.object(server, "_gpu_memory_info", return_value=card), \
+                 mock.patch.object(server, "_prepare_vc", fake_prepare), \
+                 mock.patch.object(server, "_convert_one", flaky_convert), \
+                 mock.patch.object(server, "_release_cuda_cache", lambda: None):
+                result = server.single_conversion(params)
+            self.assertEqual(calls["convert"], 2)
+            self.assertFalse(calls["plans"][0]["cudaGraph"])
+            self.assertLess(calls["plans"][1]["xCenter"], calls["plans"][0]["xCenter"])
+            self.assertTrue(Path(result["outputPath"]).is_file())
+
     def test_popen_never_uses_shell_and_uses_engine_cwd(self):
         process = mock.Mock()
         with mock.patch.object(server.subprocess, "Popen", return_value=process) as popen:
