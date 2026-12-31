@@ -296,13 +296,81 @@ export const rvcBackendBridge = {
     dispatch('config.save', '/api/config', params, 'PUT'),
 };
 
+// Fetching a finished output used to be a single fetch: if the backend was
+// momentarily busy or restarting (its URL/token change on restart), the
+// webview's raw "Failed to fetch" reached the user. Retry with a fresh
+// connection each time and explain the real cause when it still fails.
+export async function fetchAudioBlob(path: string): Promise<Blob> {
+  const isFa = getGlobalLocaleSnapshot() === 'fa';
+  const attempts = 6;
+  let lastCause = '';
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const connection = await readyConnection();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      let response: Response;
+      let blob: Blob | null = null;
+      try {
+        response = await fetch(`${connection.url}/api/audio?path=${encodeURIComponent(path)}`, {
+          headers: connection.token ? {'X-RVC-Token': connection.token} : {},
+          signal: controller.signal,
+        });
+        if (response.ok) blob = await response.blob();
+      } finally {
+        clearTimeout(timer);
+      }
+      if (response.ok && blob) {
+        if (blob.size > 0) return blob;
+        lastCause = isFa ? 'فایل خروجی خالی برگشت.' : 'The output file came back empty.';
+      } else {
+        const data = await response.json().catch(() => null);
+        const detail = typeof data?.detail === 'string' ? data.detail : '';
+        if (![401, 408, 429].includes(response.status) && response.status < 500) {
+          throw new Error(
+            isFa
+              ? `فایل صوتی خوانده نشد (HTTP ${response.status})${detail ? `: ${detail}` : ''} مسیر فایل را بررسی کنید و اگر تبدیل تازه تمام شده، یک بار دیگر پخش یا دانلود را بزنید.`
+              : `The audio file could not be read (HTTP ${response.status})${detail ? `: ${detail}` : ''} Check the file path, and if conversion just finished, press play or download once more.`,
+          );
+        }
+        lastCause = `HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
+      }
+    } catch (error) {
+      if (error instanceof Error && /HTTP 4(00|03|04|15)|backend stopped|متوقف شده/.test(error.message)) throw error;
+      lastCause = error instanceof Error ? error.message : String(error);
+      if (/failed to fetch|networkerror|load failed/i.test(lastCause)) {
+        lastCause = isFa
+          ? 'Backend لحظه‌ای پاسخ نداد (ممکن است در حال راه‌اندازی دوباره باشد).'
+          : 'The backend did not answer for a moment (it may be restarting).';
+      }
+    }
+    if (attempt < attempts) {
+      await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+    }
+  }
+  throw new Error(
+    isFa
+      ? `دریافت فایل صوتی پس از ${attempts} تلاش خودکار نشد. علت: ${lastCause} چند ثانیه صبر کنید و دوباره پخش یا دانلود را بزنید؛ اگر باز هم نشد، logs/backend.log در پوشه‌ی داده را بررسی کنید. فایل تبدیل‌شده روی دیسک سالم است و از همان مسیر هم قابل بازکردن است.`
+      : `Fetching the audio file failed after ${attempts} automatic attempts. Cause: ${lastCause} Wait a few seconds and press play or download again; if it still fails, check logs/backend.log in the data folder. The converted file itself is safe on disk at the shown path.`,
+  );
+}
+
 export async function audioObjectUrl(path: string): Promise<string> {
-  const connection = await readyConnection();
-  const response = await fetch(`${connection.url}/api/audio?path=${encodeURIComponent(path)}`, {
-    headers: connection.token ? {'X-RVC-Token': connection.token} : {},
-  });
-  if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
-  return URL.createObjectURL(await response.blob());
+  return URL.createObjectURL(await fetchAudioBlob(path));
+}
+
+export async function downloadAudioFile(path: string): Promise<string> {
+  const blob = await fetchAudioBlob(path);
+  const fileName = path.split(/[\\/]/).filter(Boolean).pop() || 'converted-audio.wav';
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return fileName;
 }
 
 export function formatSystemSummaryLine(profile: SystemProfile): string {
