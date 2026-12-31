@@ -78,6 +78,25 @@ async fn restart_backend(app: AppHandle) -> Result<BackendInfo, String> {
 /// Stops any running backend and starts a new one. The state lock is never held
 /// across the slow bootstrap, so `backend_info` keeps answering.
 fn start_backend(app: &AppHandle) -> Result<BackendInfo, String> {
+    // First run: nothing heavy may be downloaded or installed before the
+    // user has chosen where it lives. The old flow auto-started the
+    // bootstrap into the default app-data folder on C: the moment the app
+    // opened, so picking E: afterwards (in the installer or in Settings)
+    // still left the runtime, engine and dependency installs on C:.
+    // Until a location is recorded in settings.json the backend simply
+    // does not start and the UI asks for the choice first.
+    if !cfg!(debug_assertions) && recorded_data_dir(app).is_none() {
+        let state = app.state::<Mutex<BackendState>>();
+        let mut state = state
+            .lock()
+            .map_err(|_| "Backend state lock is poisoned".to_string())?;
+        state.info = BackendInfo {
+            status: "awaiting-storage-choice".into(),
+            error: "Choose where PeDitX RVC Studio stores its runtime, engine, models and downloads before anything is installed.".into(),
+            ..BackendInfo::default()
+        };
+        return Ok(state.info.clone());
+    }
     let state = app.state::<Mutex<BackendState>>();
     let lock = || {
         state
@@ -222,6 +241,14 @@ fn try_start_backend(app: &AppHandle) -> Result<(Child, BackendInfo), String> {
             .env("RVC_API_TOKEN", &info.token)
             .env("RVC_API_PORT", port.to_string())
             .env("RVC_DATA_DIR", &data_dir)
+            // The pre-choice default folder: the backend remaps any stale
+            // absolute config roots that still point under it (written
+            // before the user picked another drive) onto the chosen folder,
+            // so models/downloads never silently keep going to C:.
+            .env(
+                "RVC_LEGACY_DATA_DIR",
+                app_data(app).unwrap_or_else(|_| data_dir.clone()),
+            )
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_clone);
@@ -298,21 +325,97 @@ fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Could not locate app data directory: {error}"))
 }
 
+fn read_settings(app: &AppHandle) -> serde_json::Value {
+    let Ok(dir) = app_data(app) else {
+        return serde_json::json!({});
+    };
+    fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(|value: &serde_json::Value| value.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn write_settings(app: &AppHandle, value: &serde_json::Value) -> Result<(), String> {
+    let dir = app_data(app)?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create the settings directory: {error}"))?;
+    fs::write(dir.join("settings.json"), value.to_string())
+        .map_err(|error| format!("Could not save settings.json: {error}"))
+}
+
+/// The location the user explicitly chose, if any. `None` means first run:
+/// no heavy download/install may happen until the choice is recorded.
+fn recorded_data_dir_from(settings: &serde_json::Value) -> Option<PathBuf> {
+    let dir = settings.get("dataDir")?.as_str()?;
+    let path = PathBuf::from(dir.trim());
+    path.is_absolute().then_some(path)
+}
+
+fn recorded_data_dir(app: &AppHandle) -> Option<PathBuf> {
+    recorded_data_dir_from(&read_settings(app))
+}
+
 fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    // settings.json (kept in the original app-data dir) may point the whole
-    // data tree — runtime, engine, models, outputs — at another drive.
-    let settings = app_data(app)?.join("settings.json");
-    if let Ok(text) = fs::read_to_string(&settings) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(dir) = value.get("dataDir").and_then(|entry| entry.as_str()) {
-                let path = PathBuf::from(dir);
-                if path.is_absolute() {
-                    return Ok(path);
-                }
-            }
-        }
+    // settings.json (kept in the original app-data dir, the only small file
+    // that stays there) points the whole data tree — runtime, engine,
+    // models, outputs, caches, temp — at the drive the user chose.
+    match recorded_data_dir(app) {
+        Some(path) => Ok(path),
+        None => app_data(app),
     }
-    Ok(app_data(app)?)
+}
+
+/// Heavy leftovers in the pre-choice default folder (C: app-data).
+fn legacy_heavy_data_present(legacy_dir: &Path) -> bool {
+    ["python-runtime", "engine", "config.json", "pending-torch-swap"]
+        .iter()
+        .any(|name| legacy_dir.join(name).exists())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageState {
+    /// False on first run: the UI must ask before anything installs.
+    chosen: bool,
+    current_dir: String,
+    default_dir: String,
+    legacy_dir: String,
+    legacy_present: bool,
+    /// A chosen folder exists but heavy data still sits in the old default
+    /// folder and the user has neither migrated nor dismissed the offer.
+    legacy_migration_pending: bool,
+}
+
+#[tauri::command]
+fn get_storage_state(app: AppHandle) -> Result<StorageState, String> {
+    let settings = read_settings(&app);
+    let recorded = recorded_data_dir_from(&settings);
+    let default_dir = app_data(&app)?;
+    let current_dir = recorded.clone().unwrap_or_else(|| default_dir.clone());
+    let legacy_present = legacy_heavy_data_present(&default_dir);
+    let migration_decided = matches!(
+        settings.get("legacyMigration").and_then(|v| v.as_str()),
+        Some("done") | Some("dismissed")
+    );
+    Ok(StorageState {
+        chosen: recorded.is_some(),
+        current_dir: current_dir.to_string_lossy().into_owned(),
+        default_dir: default_dir.to_string_lossy().into_owned(),
+        legacy_dir: default_dir.to_string_lossy().into_owned(),
+        legacy_present,
+        legacy_migration_pending: recorded.is_some()
+            && current_dir != default_dir
+            && legacy_present
+            && !migration_decided,
+    })
+}
+
+#[tauri::command]
+fn dismiss_legacy_migration(app: AppHandle) -> Result<(), String> {
+    let mut settings = read_settings(&app);
+    settings["legacyMigration"] = serde_json::json!("dismissed");
+    write_settings(&app, &settings)
 }
 
 #[tauri::command]
@@ -323,15 +426,79 @@ fn get_data_dir(app: AppHandle) -> Result<String, String> {
 /// Copy (never move/delete) the existing data tree to the newly chosen
 /// location, skipping files already there, and rewrite config roots that
 /// pointed under the old location so nothing silently keeps using C:.
+/// Rewrite every string in a config document that points under `old_dir`
+/// so it points under `new_dir` instead. JSON-aware and separator/case
+/// tolerant: the old plain-text replace missed roots stored with forward
+/// slashes or different drive-letter casing, which silently kept models
+/// and downloads on the old drive after a move.
+fn rewrite_config_paths(text: &str, old_dir: &Path, new_dir: &Path) -> Option<String> {
+    fn remap(value: &str, old: &str, new: &str) -> Option<String> {
+        let normalized = value.replace('\\', "/");
+        let old_norm = old.replace('\\', "/").trim_end_matches('/').to_string();
+        let lower = normalized.to_lowercase();
+        let old_lower = old_norm.to_lowercase();
+        if lower == old_lower {
+            return Some(new.to_string());
+        }
+        if lower.starts_with(&format!("{old_lower}/")) {
+            let rest = &normalized[old_norm.len()..];
+            return Some(format!("{}{}", new.trim_end_matches(['\\', '/']), rest.replace('/', "\\")));
+        }
+        None
+    }
+    fn walk(value: &mut serde_json::Value, old: &str, new: &str, changed: &mut bool) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Some(mapped) = remap(text, old, new) {
+                    *text = mapped;
+                    *changed = true;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, old, new, changed);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values_mut() {
+                    walk(item, old, new, changed);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut changed = false;
+    walk(
+        &mut value,
+        &old_dir.to_string_lossy(),
+        &new_dir.to_string_lossy(),
+        &mut changed,
+    );
+    changed.then(|| serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string()))
+}
+
 fn migrate_data_tree(old_dir: &Path, new_dir: &Path) -> Result<String, String> {
-    fn walk(source: &Path, dest: &Path, copied: &mut u64, skipped: &mut u64, bytes: &mut u64) {
+    fn walk(
+        source: &Path,
+        dest: &Path,
+        root: bool,
+        copied: &mut u64,
+        skipped: &mut u64,
+        bytes: &mut u64,
+    ) {
         let Ok(entries) = fs::read_dir(source) else { return };
         for entry in entries.flatten() {
+            // settings.json belongs to the shell's pointer file in the
+            // default folder; copying it into the data tree only confuses.
+            if root && entry.file_name() == "settings.json" {
+                continue;
+            }
             let from = entry.path();
             let to = dest.join(entry.file_name());
             if from.is_dir() {
                 let _ = fs::create_dir_all(&to);
-                walk(&from, &to, copied, skipped, bytes);
+                walk(&from, &to, false, copied, skipped, bytes);
             } else if to.exists() {
                 *skipped += 1;
             } else {
@@ -349,22 +516,13 @@ fn migrate_data_tree(old_dir: &Path, new_dir: &Path) -> Result<String, String> {
         }
     }
     let (mut copied, mut skipped, mut bytes) = (0u64, 0u64, 0u64);
-    walk(old_dir, new_dir, &mut copied, &mut skipped, &mut bytes);
+    walk(old_dir, new_dir, true, &mut copied, &mut skipped, &mut bytes);
     // Rewrite absolute roots in the copied config.json that pointed under
     // the old location (weightRoot etc. would otherwise keep models on C:).
     let config_path = new_dir.join("config.json");
     if let Ok(text) = fs::read_to_string(&config_path) {
-        let old_text = old_dir.to_string_lossy().replace('\\', "\\\\");
-        let new_text = new_dir.to_string_lossy().replace('\\', "\\\\");
-        if text.contains(&old_text) {
-            let _ = fs::write(&config_path, text.replace(&old_text, &new_text));
-        }
-        let old_fwd = old_dir.to_string_lossy().replace('\\', "/");
-        if let Ok(text) = fs::read_to_string(&config_path) {
-            if text.contains(&old_fwd) {
-                let new_fwd = new_dir.to_string_lossy().replace('\\', "/");
-                let _ = fs::write(&config_path, text.replace(&old_fwd, &new_fwd));
-            }
+        if let Some(rewritten) = rewrite_config_paths(&text, old_dir, new_dir) {
+            let _ = fs::write(&config_path, rewritten);
         }
     }
     Ok(format!(
@@ -375,8 +533,16 @@ fn migrate_data_tree(old_dir: &Path, new_dir: &Path) -> Result<String, String> {
     ))
 }
 
+// async + spawn_blocking: copying gigabytes must not freeze the window,
+// and the copy must happen with the backend stopped (see below).
 #[tauri::command]
-fn set_data_dir(app: AppHandle, path: String, move_existing: bool) -> Result<String, String> {
+async fn set_data_dir(app: AppHandle, path: String, move_existing: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || set_data_dir_blocking(&app, &path, move_existing))
+        .await
+        .map_err(|error| format!("Changing the data location failed: {error}"))?
+}
+
+fn set_data_dir_blocking(app: &AppHandle, path: &str, move_existing: bool) -> Result<String, String> {
     let path = PathBuf::from(path.trim());
     if !path.is_absolute() {
         return Err("Please choose an absolute folder path".to_string());
@@ -385,21 +551,55 @@ fn set_data_dir(app: AppHandle, path: String, move_existing: bool) -> Result<Str
     let probe = path.join(".peditx-write-test");
     fs::write(&probe, b"ok").map_err(|error| format!("Folder is not writable: {error}"))?;
     let _ = fs::remove_file(&probe);
-    let old_dir = resolve_data_dir(&app)?;
-    let mut report = String::new();
-    if move_existing && old_dir != path && old_dir.is_dir() {
-        report = migrate_data_tree(&old_dir, &path)?;
+
+    // Stop the backend BEFORE copying: the old flow copied while the
+    // backend was running from the old folder, so its locked runtime DLLs
+    // and open files were silently skipped, and a bootstrap still in
+    // flight kept installing into the old (C:) folder after the switch.
+    {
+        let state = app.state::<Mutex<BackendState>>();
+        let mut state = state
+            .lock()
+            .map_err(|_| "Backend state lock is poisoned".to_string())?;
+        if state.busy {
+            return Err(
+                "The backend is still starting up (runtime download/install in progress). \
+                 Wait for it to finish, then change the data location."
+                    .to_string(),
+            );
+        }
+        stop_backend(&mut state)?;
     }
-    let settings_dir = app_data(&app)?;
-    fs::create_dir_all(&settings_dir)
-        .map_err(|error| format!("Could not create the settings directory: {error}"))?;
-    let body = serde_json::json!({"dataDir": path.to_string_lossy()}).to_string();
-    fs::write(settings_dir.join("settings.json"), body)
-        .map_err(|error| format!("Could not save settings.json: {error}"))?;
-    if report.is_empty() {
+
+    let old_dir = resolve_data_dir(app)?;
+    let legacy_dir = app_data(app)?;
+    let mut reports: Vec<String> = Vec::new();
+    if move_existing {
+        // Sources: the folder in use, plus the pre-choice default folder
+        // when heavy data still sits there (the migration offer). Copying
+        // skips files already present, so accepting the offer after E: was
+        // already chosen fills in what never made it over.
+        let mut sources: Vec<PathBuf> = Vec::new();
+        if old_dir != path && old_dir.is_dir() {
+            sources.push(old_dir.clone());
+        }
+        if legacy_dir != path && legacy_dir != old_dir && legacy_heavy_data_present(&legacy_dir) {
+            sources.push(legacy_dir.clone());
+        }
+        for source in sources {
+            reports.push(migrate_data_tree(&source, &path)?);
+        }
+    }
+    let mut settings = read_settings(app);
+    settings["dataDir"] = serde_json::json!(path.to_string_lossy());
+    if move_existing || path == legacy_dir {
+        settings["legacyMigration"] = serde_json::json!("done");
+    }
+    write_settings(app, &settings)?;
+    if reports.is_empty() {
         Ok(path.to_string_lossy().into_owned())
     } else {
-        Ok(format!("{}|{report}", path.to_string_lossy()))
+        Ok(format!("{}|{}", path.to_string_lossy(), reports.join("; ")))
     }
 }
 
@@ -479,6 +679,10 @@ fn apply_isolated_python_env(command: &mut Command, home: &Path) {
         "PYTHONEXECUTABLE",
         "VIRTUAL_ENV",
         "__PYVENV_LAUNCHER__",
+        // A stray PIP_TARGET/PIP_PREFIX in the user's environment would
+        // redirect every install away from the chosen folder.
+        "PIP_TARGET",
+        "PIP_PREFIX",
     ] {
         command.env_remove(key);
     }
@@ -500,10 +704,24 @@ fn apply_isolated_python_env(command: &mut Command, home: &Path) {
             ("NUMBA_CACHE_DIR", data_dir.join("cache").join("numba")),
             ("MPLCONFIGDIR", data_dir.join("cache").join("matplotlib")),
             ("XDG_CACHE_HOME", data_dir.join("cache")),
+            ("CUDA_CACHE_PATH", data_dir.join("cache").join("cuda")),
+            ("TORCHINDUCTOR_CACHE_DIR", data_dir.join("cache").join("torchinductor")),
+            ("TRITON_CACHE_DIR", data_dir.join("cache").join("triton")),
+            ("HF_DATASETS_CACHE", data_dir.join("cache").join("huggingface").join("datasets")),
+            ("TRANSFORMERS_CACHE", data_dir.join("cache").join("huggingface").join("transformers")),
+            ("MODELSCOPE_CACHE", data_dir.join("cache").join("modelscope")),
         ] {
             let _ = fs::create_dir_all(&path);
             command.env(key, &path);
         }
+        // Point pip at our own (empty) config inside the chosen folder so
+        // a pip.ini in the Windows profile cannot redirect cache/target
+        // back to C:.
+        let pip_ini = data_dir.join("cache").join("pip.ini");
+        if !pip_ini.exists() {
+            let _ = fs::write(&pip_ini, "");
+        }
+        command.env("PIP_CONFIG_FILE", &pip_ini);
     }
 }
 
@@ -558,9 +776,11 @@ fn apply_pending_torch_swap(data_dir: &Path, python: &Path, log_path: &Path) {
     if fs::create_dir_all(&backup).is_err() {
         return;
     }
-    // Entries to replace: everything staged, plus stale torch/torchaudio
-    // dist-info (and nvidia payloads when swapping back to CPU) that the
-    // staged build does not carry.
+    // Entries to replace: everything staged, plus stale dist-info of any
+    // staged distribution (torch, torchaudio, numpy, ...) and nvidia
+    // payloads when swapping back to CPU. Without this, a repaired numpy
+    // 1.x landed beside the old numpy-2.x dist-info and version checks
+    // kept reporting 2.x forever — the repair error loop.
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&staged_site) {
         for entry in entries.flatten() {
@@ -568,11 +788,21 @@ fn apply_pending_torch_swap(data_dir: &Path, python: &Path, log_path: &Path) {
         }
     }
     let staged_names = names.clone();
+    let staged_distributions: Vec<String> = staged_names
+        .iter()
+        .filter(|name| name.ends_with(".dist-info"))
+        .filter_map(|name| name.split('-').next().map(|dist| dist.to_lowercase()))
+        .collect();
     if let Ok(entries) = fs::read_dir(&site) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let stale = (name.starts_with("torch-") || name.starts_with("torchaudio-"))
-                && name.ends_with(".dist-info")
+            let stale_dist_info = name.ends_with(".dist-info")
+                && name
+                    .split('-')
+                    .next()
+                    .map(|dist| staged_distributions.contains(&dist.to_lowercase()))
+                    .unwrap_or(false);
+            let stale = stale_dist_info
                 || (name.starts_with("nvidia") && !staged_names.iter().any(|n| n == &name));
             if stale && !names.contains(&name) {
                 names.push(name);
@@ -981,6 +1211,14 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path)
         ));
     }
     let requirements_arg = requirements.to_string_lossy().into_owned();
+    // Explicit cache dir under the chosen data folder (home is
+    // <data>/python-runtime/python): pip config must not send the wheel
+    // cache back to the Windows profile on C:.
+    let cache_arg = home
+        .parent()
+        .and_then(|parent| parent.parent())
+        .map(|data_dir| data_dir.join("cache").join("pip").to_string_lossy().into_owned())
+        .unwrap_or_default();
     // --break-system-packages: this runtime is owned by the app, and some
     // standalone builds carry PEP 668's externally-managed marker, which
     // would otherwise refuse every install into it.
@@ -998,6 +1236,8 @@ fn bootstrap_python_packages(python: &Path, backend_dir: &Path, log_path: &Path)
             "120",
             "--retries",
             "5",
+            "--cache-dir",
+            &cache_arg,
             "-r",
             &requirements_arg,
         ],
@@ -1095,7 +1335,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![backend_info, restart_backend, get_data_dir, set_data_dir, open_path])
+        .invoke_handler(tauri::generate_handler![backend_info, restart_backend, get_data_dir, set_data_dir, get_storage_state, dismiss_legacy_migration, open_path])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX RVC Studio");
 
@@ -1151,6 +1391,41 @@ mod tests {
     }
 
     #[test]
+    fn no_recorded_location_means_first_run() {
+        assert!(recorded_data_dir_from(&serde_json::json!({})).is_none());
+        assert!(recorded_data_dir_from(&serde_json::json!({"dataDir": "relative"})).is_none());
+        let absolute = if cfg!(windows) { "E:\\rvc-data" } else { "/data/rvc" };
+        let chosen = recorded_data_dir_from(&serde_json::json!({"dataDir": absolute}));
+        assert_eq!(chosen, Some(PathBuf::from(absolute)));
+    }
+
+    #[test]
+    fn config_rewrite_remaps_old_drive_roots_any_separator_or_case() {
+        let text = serde_json::json!({
+            "weightRoot": "c:/Users/PeDra/AppData/Roaming/ir.peditx.rvcstudio/engine/assets/weights",
+            "downloadRoot": "C:\\Users\\PeDra\\AppData\\Roaming\\ir.peditx.rvcstudio\\downloads",
+            "recordingsRoot": "E:\\PeDitX-Voice",
+            "language": "fa_IR"
+        })
+        .to_string();
+        let rewritten = rewrite_config_paths(
+            &text,
+            Path::new("C:\\Users\\PeDra\\AppData\\Roaming\\ir.peditx.rvcstudio"),
+            Path::new("E:\\PeDitX-RVC-Data"),
+        )
+        .expect("roots under the old folder must be rewritten");
+        let value: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            value["weightRoot"],
+            "E:\\PeDitX-RVC-Data\\engine\\assets\\weights"
+        );
+        assert_eq!(value["downloadRoot"], "E:\\PeDitX-RVC-Data\\downloads");
+        // A root the user pointed elsewhere on purpose is untouched.
+        assert_eq!(value["recordingsRoot"], "E:\\PeDitX-Voice");
+        assert_eq!(value["language"], "fa_IR");
+    }
+
+    #[test]
     fn pending_torch_swap_replaces_live_build_and_clears_marker() {
         let data = temp_runtime("torch-swap");
         let home = data.join("python-runtime").join("python");
@@ -1162,11 +1437,17 @@ mod tests {
         fs::create_dir_all(site.join("torch")).unwrap();
         fs::write(site.join("torch").join("__init__.py"), b"cpu").unwrap();
         fs::create_dir_all(site.join("torch-2.4.1+cpu.dist-info")).unwrap();
+        fs::create_dir_all(site.join("numpy")).unwrap();
+        fs::write(site.join("numpy").join("__init__.py"), b"numpy2").unwrap();
+        fs::create_dir_all(site.join("numpy-2.5.5.dist-info")).unwrap();
         let staging = data.join("pending-torch-swap");
         let staged = staging.join("site-packages");
         fs::create_dir_all(staged.join("torch")).unwrap();
         fs::write(staged.join("torch").join("__init__.py"), b"cuda").unwrap();
         fs::create_dir_all(staged.join("torch-2.4.1+cu124.dist-info")).unwrap();
+        fs::create_dir_all(staged.join("numpy")).unwrap();
+        fs::write(staged.join("numpy").join("__init__.py"), b"numpy1").unwrap();
+        fs::create_dir_all(staged.join("numpy-1.26.4.dist-info")).unwrap();
         fs::write(
             data.join("pending-torch-swap.json"),
             serde_json::json!({
@@ -1189,6 +1470,14 @@ mod tests {
         );
         assert!(site.join("torch-2.4.1+cu124.dist-info").is_dir());
         assert!(!site.join("torch-2.4.1+cpu.dist-info").exists());
+        // Repaired numpy 1.x replaces 2.x and its stale dist-info is gone,
+        // so version checks go green instead of looping on 2.5.5.
+        assert_eq!(
+            fs::read(site.join("numpy").join("__init__.py")).unwrap(),
+            b"numpy1"
+        );
+        assert!(site.join("numpy-1.26.4.dist-info").is_dir());
+        assert!(!site.join("numpy-2.5.5.dist-info").exists());
         assert!(!data.join("pending-torch-swap.json").exists());
         let _ = fs::remove_dir_all(&data);
     }

@@ -9,6 +9,7 @@ import {
   Square,
 } from 'lucide-react';
 import {
+  DatasetInspection,
   DatasetPrepParams,
   FeatureExtractionParams,
   IndexBuildParams,
@@ -18,8 +19,10 @@ import {
   ModelInventoryEntry,
   PretrainedVariant,
   RvcSampleRate,
+  TrainingMemoryPlan,
   TrainingMode,
   RvcVersion,
+  VoiceProfile,
   VoiceProjectSummary,
 } from '../../types/rvc';
 import {PRETRAINED_WEIGHT_OPTIONS, RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
@@ -38,6 +41,7 @@ import {useI18n} from '../../i18n/translations';
 import {RVC_VERSIONS_FA, SAMPLE_RATES_FA} from '../../i18n/catalogFa';
 
 interface TrainingPipelineViewProps {
+  voiceProfile?: VoiceProfile | null;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
   initialExpName?: string;
   initialDatasetDir?: string;
@@ -47,12 +51,12 @@ interface TrainingPipelineViewProps {
 
 type TrainingStageTab = 'dataset' | 'features' | 'train' | 'index';
 
-export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
+export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpName, initialDatasetDir, handoffNonce, onUseClone}: TrainingPipelineViewProps) {
   const {locale, tr} = useI18n();
   const [stage, setStage] = useState<TrainingStageTab>('dataset');
 
   const [project, setProject] = useState<'singing' | 'speaking'>('singing');
-  const [expName, setExpName] = useState('PeDitX-Singing');
+  const [expName, setExpName] = useState(voiceProfile?.singingExpName ?? 'my-voice-singing');
   const [voiceProjects, setVoiceProjects] = useState<VoiceProjectSummary[]>([]);
   const [recordingsRoot, setRecordingsRoot] = useState('');
   const [sampleRate, setSampleRate] = useState<RvcSampleRate>('40k');
@@ -78,6 +82,11 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const [totalEpoch, setTotalEpoch] = useState(200);
   const [saveEveryEpoch, setSaveEveryEpoch] = useState(25);
   const [batchSize, setBatchSize] = useState(8);
+  // Memory settings are detected automatically from real free VRAM;
+  // manual batch/cache/half values live under Advanced only.
+  const [memoryMode, setMemoryMode] = useState<'auto' | 'manual'>('auto');
+  const [halfPrecision, setHalfPrecision] = useState(true);
+  const [memoryPlan, setMemoryPlan] = useState<TrainingMemoryPlan | null>(null);
   const [speakerId, setSpeakerId] = useState(0);
   const [cacheDataInGpu, setCacheDataInGpu] = useState(false);
   const [saveOnlyLatest, setSaveOnlyLatest] = useState(true);
@@ -103,6 +112,9 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   const [buildIndexAfterTraining, setBuildIndexAfterTraining] = useState(true);
   const [customFeatureDir, setCustomFeatureDir] = useState('');
   const [indices, setIndices] = useState<IndexFileEntry[]>([]);
+  const [datasetInspection, setDatasetInspection] = useState<DatasetInspection | null>(null);
+  const [datasetInspecting, setDatasetInspecting] = useState(false);
+  const [datasetInspectionError, setDatasetInspectionError] = useState('');
 
   const task = useTask(`train:${expName}`);
 
@@ -141,7 +153,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   };
 
   const refreshVoiceProjects = async () => {
-    const res = await rvcBackendBridge.listRecordings();
+    const res = await rvcBackendBridge.listRecordings(voiceProfile?.id ?? '');
     const payload = res.payloadPreview as
       | {projects?: VoiceProjectSummary[]; recordingsRoot?: string}
       | undefined;
@@ -152,10 +164,56 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
   };
 
   useEffect(() => {
+    let active = true;
+    void rvcBackendBridge.trainingMemoryPlan(sampleRate, version, gpus).then((res) => {
+      if (!active || !res.accepted || !res.payloadPreview) return;
+      setMemoryPlan(res.payloadPreview);
+      if (memoryMode === 'auto') {
+        setBatchSize(res.payloadPreview.batchSize);
+        setCacheDataInGpu(res.payloadPreview.cacheDataInGpu);
+        setHalfPrecision(res.payloadPreview.halfPrecision);
+      }
+    });
+    return () => { active = false; };
+  }, [sampleRate, version, gpus, memoryMode]);
+
+  useEffect(() => {
     void refreshVoiceProjects();
     void handleScanInventory(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A manually chosen folder is checked before anything starts: the user
+  // sees how many usable audio files and how much measured duration the
+  // backend found, or the readable empty-dataset reason.
+  useEffect(() => {
+    const trainsetDir = dataset.trainsetDir.trim();
+    if (!trainsetDir) {
+      setDatasetInspection(null);
+      setDatasetInspecting(false);
+      setDatasetInspectionError('');
+      return;
+    }
+    let active = true;
+    setDatasetInspecting(true);
+    const timer = window.setTimeout(() => {
+      void rvcBackendBridge.inspectTrainingDataset(trainsetDir, trainingMode).then((res) => {
+        if (!active) return;
+        setDatasetInspecting(false);
+        if (res.accepted && res.payloadPreview) {
+          setDatasetInspection(res.payloadPreview);
+          setDatasetInspectionError('');
+        } else {
+          setDatasetInspection(null);
+          setDatasetInspectionError(res.summary);
+        }
+      });
+    }, 500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [dataset.trainsetDir, trainingMode]);
 
   const selectedBaseModel = models.find((model) => model.filePath === baseModelPath);
   const baseMismatch = Boolean(
@@ -228,7 +286,10 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
     onBridgeReceipt(res);
   };
 
-  const handleStartTraining = async (modeOverride?: '' | 'resume' | 'fresh') => {
+  const handleStartTraining = async (
+    modeOverride?: '' | 'resume' | 'fresh',
+    memoryOverride?: {batchSize: number; cacheDataInGpu: boolean; halfPrecision: boolean},
+  ) => {
     const chosenResumeMode = modeOverride ?? resumeMode;
     const res = await rvcBackendBridge.startTraining({
       expName,
@@ -238,8 +299,10 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
       speakerId,
       totalEpoch,
       saveEveryEpoch,
-      batchSize,
-      cacheDataInGpu,
+      batchSize: memoryOverride?.batchSize ?? batchSize,
+      cacheDataInGpu: memoryOverride?.cacheDataInGpu ?? cacheDataInGpu,
+      memoryMode: memoryOverride ? 'manual' : memoryMode,
+      halfPrecision: memoryOverride?.halfPrecision ?? halfPrecision,
       saveOnlyLatest,
       saveEveryWeights,
       pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
@@ -272,6 +335,8 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
       saveEveryEpoch,
       batchSize,
       cacheDataInGpu,
+      memoryMode,
+      halfPrecision,
       saveOnlyLatest,
       saveEveryWeights,
       pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
@@ -314,14 +379,24 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
     ? ['Natural','Low Register','Mid Register','High Register','Sustained Notes','Vibrato','Melisma & Runs','Falsetto','Chest Voice','Head Voice','Belt','Soft Singing','Breathiness','Vocal Fry','Rap','Emotional','Rock / Metal']
     : ['Natural Speech','Narration','Documentary','Storytelling','Commercial','Neutral Dubbing','Emotional Dubbing','Angry','Sad','Happy','Whispering','Shouting','Deep Voice','Soft Voice','Character Voices','Laughing','Crying','Breathing'];
   const fmtMin = (seconds?: number) => `${Math.round((seconds ?? 0) / 60)} ${tr('min','دقیقه')}`;
+  const fmtDuration = (seconds: number) => {
+    const rounded = Math.round(seconds);
+    if (rounded < 60) return `${rounded} ${tr('sec','ثانیه')}`;
+    const minutes = Math.floor(rounded / 60);
+    const rest = rounded % 60;
+    return rest
+      ? `${minutes} ${tr('min','دقیقه')} ${rest} ${tr('sec','ثانیه')}`
+      : `${minutes} ${tr('min','دقیقه')}`;
+  };
+  const datasetBlocked = datasetInspecting || Boolean(datasetInspection && !datasetInspection.ready);
   const selectVoiceProject = (next: 'singing' | 'speaking') => {
     setProject(next);
-    setExpName(next === 'singing' ? 'PeDitX-Singing' : 'PeDitX-Speaking');
+    setExpName(next === 'singing' ? (voiceProfile?.singingExpName ?? 'my-voice-singing') : (voiceProfile?.speakingExpName ?? 'my-voice-speaking'));
     setDataset((d) => ({...d, trainsetDir: ''}));
     setResumeMode('');
   };
   const buildDataset = async () => {
-    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true);
+    const res = await rvcBackendBridge.sendRecordingsToDataset(expName, '', project, true, voiceProfile?.id ?? '');
     onBridgeReceipt(res);
     const payload = res.payloadPreview as {datasetDir?: string} | undefined;
     if (res.accepted && payload?.datasetDir) {
@@ -334,8 +409,10 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
      detail: `${fmtMin(activeVoiceProject?.totalSeconds)} / ${tr('30-45 useful min','۳۰ تا ۴۵ دقیقه‌ی مفید')}`},
     {label: tr('2. Approved takes','۲. برداشت‌های تأییدشده'), done: (activeVoiceProject?.selectedSeconds ?? 0) > 0,
      detail: fmtMin(activeVoiceProject?.selectedSeconds)},
-    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: Boolean(dataset.trainsetDir),
-     detail: dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
+    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: datasetInspection?.ready ?? false,
+     detail: datasetInspection?.ready
+       ? `${datasetInspection.fileCount} ${tr('audio files','فایل صوتی')} · ${fmtDuration(datasetInspection.totalSeconds)}`
+       : dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
     {label: tr('4. Preprocess (slice/resample)','۴. آماده‌سازی (برش/نمونه‌برداری)'), done: task?.state === 'succeeded' ? true : null,
      detail: task?.progress?.stageLabel ?? tr('Runs in one-click training','در آموزش یک‌کلیکه اجرا می‌شود')},
     {label: tr('5. Pitch (AstraF0) + HuBERT features','۵. گام (AstraF0) + ویژگی HuBERT'), done: task?.state === 'succeeded' ? true : null,
@@ -375,13 +452,13 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
               className={`text-start rounded-xl border p-4 space-y-1 ${project === id ? 'border-[#DC4433] ring-1 ring-[#DC4433]' : 'border-zinc-200 dark:border-[#26262D]'}`}>
               <span className="block text-base font-bold">
                 {id === 'singing'
-                  ? tr('🎤 PeDitX Singing — singing (priority)','🎤 PeDitX خوانندگی — خوانندگی (اولویت‌دار)')
-                  : tr('🗣 PeDitX Speaking — speech & dubbing','🗣 PeDitX گفتار — صحبت و دوبله')}
+                  ? tr(`🎤 ${voiceProfile?.name ?? 'My Voice'} — Singing (priority)`,`🎤 ${voiceProfile?.name ?? 'صدای من'} — خوانندگی (اولویت‌دار)`)
+                  : tr(`🗣 ${voiceProfile?.name ?? 'My Voice'} — Speaking & dubbing`,`🗣 ${voiceProfile?.name ?? 'صدای من'} — گفتار و دوبله`)}
               </span>
               <span className="block text-xs text-zinc-500 dark:text-zinc-400">
                 {id === 'singing'
-                  ? tr('All singing categories -> ONE dataset -> PeDitX-Singing.pth + Index','همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← PeDitX-Singing.pth + ایندکس')
-                  : tr('All speaking categories -> ONE dataset -> PeDitX-Speaking.pth + Index','همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← PeDitX-Speaking.pth + ایندکس')}
+                  ? tr(`All singing categories -> ONE dataset -> ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + Index`,`همه‌ی دسته‌های خوانندگی ← یک دیتاست واحد ← ${voiceProfile?.singingExpName ?? 'my-voice-singing'}.pth + ایندکس`)
+                  : tr(`All speaking categories -> ONE dataset -> ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + Index`,`همه‌ی دسته‌های گفتار ← یک دیتاست واحد ← ${voiceProfile?.speakingExpName ?? 'my-voice-speaking'}.pth + ایندکس`)}
               </span>
               <span className="block text-xs font-semibold">
                 {tr('Recorded','ضبط‌شده')}: {fmtMin(voiceProjects.find((v) => v.id === id)?.totalSeconds)}
@@ -423,7 +500,7 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
         <div className="space-y-1.5 text-xs">
           <h2 className="text-sm font-semibold">{tr('Training folders','پوشه‌های آموزش')}</h2>
           {[
-            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
+            [tr('01 Original recordings','۰۱ ضبط‌های اصل'), recordingsRoot ? `${recordingsRoot}\\profiles\\${voiceProfile?.id ?? ''}\\${project}` : tr('waiting for backend…','در انتظار بک‌اند…')],
             [tr('02 Approved takes','۰۲ برداشت‌های تأییدشده'), tr('selected takes in the recording studio','برداشت‌های انتخاب‌شده در استودیو ضبط')],
             [tr('03 Training dataset (one combined)','۰۳ دیتاست آموزش (یک دیتاست واحد)'), dataset.trainsetDir || `datasets/${expName}`],
             [tr('04 Trained model','۰۴ مدل آموزش‌دیده'), `assets/weights/${expName}_e*.pth + Index`],
@@ -565,8 +642,9 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
           <div className="flex gap-2">
             <button
               type="button"
+              disabled={datasetBlocked}
               onClick={() => void handleOneClick()}
-              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] disabled:cursor-not-allowed disabled:opacity-50 text-white text-xs font-semibold"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{tr('One-click training', 'آموزش یک‌کلیکه')}</span>
@@ -610,6 +688,27 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
           {tr('Job Status & Log', 'وضعیت و گزارش کار')}
         </h2>
         <TaskStatus task={task} />
+        {task?.state === 'failed' && task.errorKind === 'cuda_oom' && task.suggestedBatchSize ? (
+          <button
+            type="button"
+            onClick={() => {
+              const suggested = task.suggestedBatchSize ?? 1;
+              setMemoryMode('manual');
+              setBatchSize(suggested);
+              setCacheDataInGpu(false);
+              setHalfPrecision(true);
+              void handleStartTraining(undefined, {
+                batchSize: suggested, cacheDataInGpu: false, halfPrecision: true,
+              });
+            }}
+            className="mt-3 h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+          >
+            {tr(
+              `Retry automatically with batch size ${task.suggestedBatchSize}`,
+              `تلاش دوباره‌ی خودکار با اندازه‌ی دسته‌ی ${task.suggestedBatchSize}`,
+            )}
+          </button>
+        ) : null}
       </div>
 
       {stage === 'dataset' && (
@@ -639,6 +738,28 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
                 if (path) setDataset((d) => ({...d, trainsetDir: path}));
               }}
             />
+
+            {dataset.trainsetDir.trim() ? (
+              <div
+                aria-live="polite"
+                className={`rounded-md border px-3 py-2 text-[11px] leading-relaxed ${
+                  datasetInspection?.ready
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                }`}
+              >
+                {datasetInspecting
+                  ? tr('Checking this dataset folder…', 'در حال بررسی این پوشه‌ی دیتاست…')
+                  : datasetInspection?.ready
+                    ? tr(
+                        `Found ${datasetInspection.fileCount} usable audio file(s) · ${datasetInspection.unknownDurationCount ? 'at least ' : ''}${fmtDuration(datasetInspection.totalSeconds)} measured${datasetInspection.unknownDurationCount ? ` (${datasetInspection.unknownDurationCount} duration(s) could not be measured)` : ''}.`,
+                        `${datasetInspection.fileCount} فایل صوتی قابل استفاده پیدا شد · ${datasetInspection.unknownDurationCount ? 'دست‌کم ' : ''}${fmtDuration(datasetInspection.totalSeconds)} اندازه‌گیری‌شده${datasetInspection.unknownDurationCount ? ` (مدت ${datasetInspection.unknownDurationCount} فایل قابل اندازه‌گیری نبود)` : ''}.`
+                      )
+                    : datasetInspection
+                      ? (locale === 'fa' ? datasetInspection.messageFa : datasetInspection.messageEn)
+                      : datasetInspectionError}
+              </div>
+            ) : null}
 
             <SliderParameter
               id="ds-cpu-proc"
@@ -704,8 +825,9 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
 
             <button
               type="button"
+              disabled={datasetBlocked}
               onClick={handleProcessData}
-              className="w-full h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors"
+              className="w-full h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] disabled:cursor-not-allowed disabled:opacity-50 text-white text-xs font-semibold transition-colors"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{tr('Process Dataset', 'پردازش دیتاست')}</span>
@@ -837,18 +959,25 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <SliderParameter
-                id="tr-batch-size"
-                label={tr('Batch Size per GPU', 'اندازه دسته (Batch) به ازای GPU')}
-                value={batchSize}
-                min={1}
-                max={64}
-                step={1}
-                defaultValue={8}
-                onChange={setBatchSize}
-              />
+            <div className="rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 p-3 space-y-1">
+              <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                {tr('GPU memory: detected automatically', 'حافظه‌ی گرافیک: شناسایی خودکار')}
+              </p>
+              <p className="text-[11px] leading-relaxed text-emerald-700 dark:text-emerald-300">
+                {memoryPlan
+                  ? (locale === 'fa' ? memoryPlan.messageFa : memoryPlan.messageEn)
+                  : tr('Measuring your graphics card…', 'در حال اندازه‌گیری کارت گرافیک شما…')}
+              </p>
+              {memoryPlan ? (
+                <p dir="ltr" className="font-mono text-[11px] text-emerald-800 dark:text-emerald-200">
+                  batch={memoryMode === 'auto' ? memoryPlan.batchSize : batchSize}
+                  {' · '}cache={String(memoryMode === 'auto' ? memoryPlan.cacheDataInGpu : cacheDataInGpu)}
+                  {' · '}half={String(memoryMode === 'auto' ? memoryPlan.halfPrecision : halfPrecision)}
+                </p>
+              ) : null}
+            </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label
                   htmlFor="tr-speaker-id"
@@ -997,17 +1126,59 @@ export function TrainingPipelineView({onBridgeReceipt, initialExpName, initialDa
               )}
             </div>
 
+            <details className="rounded-md border border-zinc-200 dark:border-[#242429] p-3">
+              <summary className="cursor-pointer text-xs font-semibold">
+                {tr('Advanced: manual GPU memory settings', 'پیشرفته: تنظیمات دستی حافظه‌ی گرافیک')}
+              </summary>
+              <div className="pt-3 space-y-4">
+                <ToggleParameter
+                  id="tr-memory-manual"
+                  label={tr('Set memory values manually', 'تنظیم دستی مقادیر حافظه')}
+                  description={tr(
+                    'Off is recommended: batch size, GPU cache and half precision are detected from real free VRAM.',
+                    'خاموش توصیه می‌شود: اندازه‌ی دسته، ذخیره در حافظه‌ی گرافیک و دقت نیمه از VRAM آزاد واقعی شناسایی می‌شوند.'
+                  )}
+                  checked={memoryMode === 'manual'}
+                  onChange={(checked) => setMemoryMode(checked ? 'manual' : 'auto')}
+                />
+                {memoryMode === 'manual' ? (
+                  <>
+                    <SliderParameter
+                      id="tr-batch-size"
+                      label={tr('Batch Size per GPU', 'اندازه دسته (Batch) به ازای GPU')}
+                      value={batchSize}
+                      min={1}
+                      max={64}
+                      step={1}
+                      defaultValue={memoryPlan?.batchSize ?? 8}
+                      onChange={setBatchSize}
+                    />
+                    <ToggleParameter
+                      id="tr-cache-gpu"
+                      label={tr('Cache Training Set in GPU VRAM', 'ذخیره دیتاست در حافظه گرافیک (VRAM)')}
+                      description={tr(
+                        'Speeds up small datasets by preloading wavs to VRAM; can cause out-of-memory on smaller cards.',
+                        'با بارگذاری پیش‌دستانه در VRAM دیتاست‌های کوتاه را سریع‌تر می‌کند؛ روی کارت‌های کوچک‌تر می‌تواند حافظه را پر کند.'
+                      )}
+                      checked={cacheDataInGpu}
+                      onChange={setCacheDataInGpu}
+                    />
+                    <ToggleParameter
+                      id="tr-half-precision"
+                      label={tr('Half precision (FP16)', 'دقت نیمه (FP16)')}
+                      description={tr(
+                        'Uses less VRAM on CUDA cards; keep on unless training becomes unstable.',
+                        'روی کارت‌های CUDA حافظه‌ی کمتری مصرف می‌کند؛ مگر هنگام ناپایداری آموزش روشن بماند.'
+                      )}
+                      checked={halfPrecision}
+                      onChange={setHalfPrecision}
+                    />
+                  </>
+                ) : null}
+              </div>
+            </details>
+
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] divide-y divide-zinc-100 dark:divide-[#1E1E24]">
-              <ToggleParameter
-                id="tr-cache-gpu"
-                label={tr('Cache Training Set in GPU VRAM', 'ذخیره دیتاست در حافظه گرافیک (VRAM)')}
-                description={tr(
-                  'Speeds up small datasets (<10 min) by preloading wavs to VRAM.',
-                  'سرعت آموزش دیتاست‌های کوتاه (کمتر از ۱۰ دقیقه) را با بارگذاری پیش‌دستانه در VRAM افزایش می‌دهد.'
-                )}
-                checked={cacheDataInGpu}
-                onChange={setCacheDataInGpu}
-              />
               <ToggleParameter
                 id="tr-save-latest"
                 label={tr('Save Only Latest Checkpoint (G/D)', 'ذخیره تنها آخرین چک‌پوینت (G/D)')}

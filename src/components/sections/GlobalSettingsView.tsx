@@ -37,6 +37,7 @@ export function GlobalSettingsView({
     indexRoot: 'logs',
     downloadRoot: '',
     recordingsRoot: '',
+    assetsRoot: '',
     ffmpegBinaryPath: 'ffmpeg',
     language: locale === 'fa' ? 'fa_IR' : 'en_US',
   });
@@ -50,7 +51,7 @@ export function GlobalSettingsView({
       if (!mounted || !res.accepted) return;
       const payload = res.payloadPreview as GlobalConfigParams & {config?: GlobalConfigParams};
       const loaded = payload.config ?? payload;
-      if (loaded?.device) setConfig(loaded);
+      if (loaded?.device) setConfig((current) => ({...current, ...loaded}));
     });
     void getDataDir().then((dir) => {
       if (mounted) setDataDirState(dir);
@@ -92,6 +93,14 @@ export function GlobalSettingsView({
         ),
       );
     } catch (error) {
+      // The shell stops the backend before copying so no locked runtime
+      // files are skipped; if the change failed, bring the backend back
+      // on the previous location instead of leaving the app dead.
+      try {
+        await restartBackend();
+      } catch {
+        /* backend may still be waiting for a first-run choice */
+      }
       onBridgeReceipt(
         storageReceipt(
           false,
@@ -344,6 +353,24 @@ export function GlobalSettingsView({
               {tr(
                 'Changing it here only points new recordings at the new folder; existing takes are not moved. In the Recording Studio you can change the folder and explicitly choose to move existing takes there too.',
                 'تغییر اینجا فقط ضبط‌های تازه را به پوشه‌ی جدید می‌برد و ضبط‌های قبلی منتقل نمی‌شوند. در استودیو ضبط می‌توانی پوشه را عوض کنی و صریحاً انتخاب کنی ضبط‌های قبلی هم منتقل شوند.'
+              )}
+            </p>
+
+            <PathInputField
+              id="cfg-assets-root"
+              label={tr('Official RVC Assets Folder (assets_root)', 'پوشه‌ی assets پکیج رسمی RVC (assets_root)')}
+              value={config.assetsRoot ?? ''}
+              placeholder="E:\AI\RVC-Standalone\assets"
+              onChange={(v) => setConfig((c) => ({...c, assetsRoot: v}))}
+              onBrowseRequest={async () => {
+                const path = await pickFolder();
+                if (path) setConfig((c) => ({...c, assetsRoot: path}));
+              }}
+            />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {tr(
+                'Point this at the assets folder of an existing official RVC package: its pretrained weights, HuBERT, voice models, indices and PyMSS weights are recognised and used in place, with no copying and no re-download. The package root or its pretrained folder work too (Model Workshop > Use existing RVC assets).',
+                'این را به پوشه‌ی assets یک پکیج رسمی موجود RVC اشاره بده: وزن‌های آماده، HuBERT، مدل‌های صدا، ایندکس‌ها و وزن‌های PyMSS آن درجا شناخته و استفاده می‌شوند، بدون کپی و بدون دانلود دوباره. ریشه‌ی پکیج یا پوشه‌ی pretrained آن هم کار می‌کند (کارگاه مدل > استفاده از assets موجود RVC).'
               )}
             </p>
 

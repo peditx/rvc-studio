@@ -25,7 +25,8 @@ export function useTask(key: string): TaskInfo | undefined {
 }
 
 export function TaskStatus({task}: {task: TaskInfo | undefined}) {
-  const {tr} = useI18n();
+  const {locale, tr} = useI18n();
+  const taskMessage = locale === 'fa' ? task?.messageFa : task?.messageEn;
   const labels = {
     running: tr('Running…', 'در حال اجرا…'),
     succeeded: tr('Finished', 'پایان یافت'),
@@ -37,6 +38,11 @@ export function TaskStatus({task}: {task: TaskInfo | undefined}) {
       <p className={`text-xs font-medium ${task?.state === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-zinc-700 dark:text-zinc-300'}`}>
         {task ? labels[task.state] : tr('No job has run yet', 'هنوز کاری اجرا نشده است')}
       </p>
+      {taskMessage ? (
+        <p className="rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-[11px] leading-relaxed text-red-700 dark:text-red-300">
+          {taskMessage}
+        </p>
+      ) : null}
       {task?.progress && (task.progress.stageLabel || task.progress.epoch != null || task.progress.percent != null) ? (
         <div className="space-y-1">
           <p className="text-[11px] text-zinc-600 dark:text-zinc-400">

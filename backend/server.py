@@ -48,7 +48,10 @@ def sanitize_python_env(environ=None):
     env = os.environ if environ is None else environ
     env["PYTHONHOME"] = sys.prefix
     for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
-                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+                "PYTHONEXECUTABLE", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
+                # A stray PIP_TARGET/PIP_PREFIX would redirect installs
+                # away from the folder the user chose.
+                "PIP_TARGET", "PIP_PREFIX"):
         env.pop(key, None)
     env["PYTHONNOUSERSITE"] = "1"
     return env
@@ -64,17 +67,55 @@ DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser(
 # Hugging Face / torch / numba / matplotlib caches do the same. Pin them
 # all under DATA_DIR so child processes (pip, training, conversion)
 # inherit the chosen drive.
-for _env_key, _env_path in (
-        ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
-        ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
-        ("TMPDIR", DATA_DIR / "tmp"),
-        ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
-        ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
-        ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
-        ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
-        ("XDG_CACHE_HOME", DATA_DIR / "cache")):
-    _env_path.mkdir(parents=True, exist_ok=True)
-    os.environ[_env_key] = str(_env_path)
+def pin_heavy_paths_to_chosen_folder(environ=None):
+    """Re-pin every heavy cache/temp/profile path under DATA_DIR.
+
+    Called at import and again whenever a child environment is built, so
+    a stale inherited value (or a DATA_DIR changed after import) can
+    never send pip/HF/torch caches back to the Windows profile on C:.
+    """
+    env = os.environ if environ is None else environ
+    for key, path in (
+            ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
+            ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
+            ("TMPDIR", DATA_DIR / "tmp"),
+            ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
+            ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
+            ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
+            ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
+            ("XDG_CACHE_HOME", DATA_DIR / "cache"),
+            ("CUDA_CACHE_PATH", DATA_DIR / "cache" / "cuda"),
+            ("TORCHINDUCTOR_CACHE_DIR", DATA_DIR / "cache" / "torchinductor"),
+            ("TRITON_CACHE_DIR", DATA_DIR / "cache" / "triton"),
+            ("HF_DATASETS_CACHE", DATA_DIR / "cache" / "huggingface" / "datasets"),
+            ("TRANSFORMERS_CACHE", DATA_DIR / "cache" / "huggingface" / "transformers"),
+            ("MODELSCOPE_CACHE", DATA_DIR / "cache" / "modelscope"),
+            ("HOME", DATA_DIR / "home"),
+            ("USERPROFILE", DATA_DIR / "home"),
+            ("APPDATA", DATA_DIR / "home" / "AppData" / "Roaming"),
+            ("LOCALAPPDATA", DATA_DIR / "home" / "AppData" / "Local"),
+            ("XDG_CONFIG_HOME", DATA_DIR / "home" / ".config"),
+            ("XDG_DATA_HOME", DATA_DIR / "home" / ".local" / "share")):
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
+    # Our own empty pip config inside the chosen folder: a pip.ini in the
+    # Windows profile must not redirect pip's cache/target back to C:.
+    pip_ini = DATA_DIR / "cache" / "pip.ini"
+    pip_ini.parent.mkdir(parents=True, exist_ok=True)
+    if not pip_ini.exists():
+        pip_ini.write_text("", encoding="utf-8")
+    env["PIP_CONFIG_FILE"] = str(pip_ini)
+    for key in ("PIP_TARGET", "PIP_PREFIX"):
+        env.pop(key, None)
+    return env
+
+
+pin_heavy_paths_to_chosen_folder()
+# The pre-choice default folder (C: app-data), handed over by the shell so
+# stale absolute config roots written before the user picked another drive
+# can be remapped onto the chosen folder at load (see load_config).
+LEGACY_DATA_DIR = Path(os.getenv("RVC_LEGACY_DATA_DIR", "")).expanduser() \
+    if os.getenv("RVC_LEGACY_DATA_DIR") else None
 ENGINE_DIR = ((DATA_DIR / "engine") if PRODUCTION else UPSTREAM_DIR).resolve()
 CONFIG_PATH = DATA_DIR / "config.json"
 API_TOKEN = os.getenv("RVC_API_TOKEN", "")
@@ -126,7 +167,11 @@ if PRODUCTION and os.getenv("RVC_WORKER") != "1":
         ENGINE_DIR,
         dirs_exist_ok=True,
         copy_function=_copy_newer,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".model-downloads"),
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".model-downloads",
+            # Asset folders may be junctions to the user's official RVC
+            # package; never copy upstream placeholders through them.
+            "hubert_base", "pretrained", "pretrained_v2", "weights",
+            "indices", "pymss_weights", "uvr5_weights"),
     )
 
 if not ENGINE_DIR.is_dir():
@@ -166,6 +211,10 @@ def default_config():
         # Empty means DATA_DIR/recordings; the user may point samples and
         # recordings at any folder (see /api/recordings/root).
         "recordingsRoot": "",
+        # Folder of an existing official RVC package's assets/ tree,
+        # registered in place (never copied): pretrained[_v2],
+        # hubert_base, weights, indices, pymss_weights, uvr5_weights.
+        "assetsRoot": "",
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
     }
 
@@ -173,7 +222,7 @@ def default_config():
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
     "weightRoot": str, "weightUvr5Root": str, "indexRoot": str,
-    "downloadRoot": str, "recordingsRoot": str,
+    "downloadRoot": str, "recordingsRoot": str, "assetsRoot": str,
     "ffmpegBinaryPath": str, "language": str,
 }
 
@@ -205,6 +254,32 @@ def parse_body(schema, value):
     return value
 
 
+def _remap_legacy_path(value):
+    """Map a path under the old default folder onto the chosen folder.
+
+    Config roots (weightRoot, downloadRoot, ...) were stored as absolute
+    paths under the C: app-data folder before the user picked another
+    drive. If such a config is carried over without a migration rewrite,
+    every model download would silently keep going to C: even though the
+    data folder is on E:. Only paths under the legacy folder move; a root
+    the user pointed elsewhere on purpose is untouched.
+    """
+    if not value or LEGACY_DATA_DIR is None:
+        return value
+    legacy = str(LEGACY_DATA_DIR).replace("\\", "/").rstrip("/")
+    if not legacy or legacy.replace("/", os.sep) == str(DATA_DIR):
+        return value
+    normalized = str(value).replace("\\", "/")
+    # Windows paths are case-insensitive and may be stored with either
+    # separator or drive-letter casing.
+    if normalized.casefold() == legacy.casefold():
+        return str(DATA_DIR)
+    if normalized.casefold().startswith(legacy.casefold() + "/"):
+        rest = normalized[len(legacy):].lstrip("/")
+        return str(DATA_DIR / Path(*rest.split("/"))) if rest else str(DATA_DIR)
+    return value
+
+
 def load_config(path=None):
     result = default_config()
     config_path = Path(path or CONFIG_PATH)
@@ -227,7 +302,109 @@ def load_config(path=None):
             raise ValueError("Config contains unknown fields or is not an object")
         parse_body({key: CONFIG_SCHEMA[key] for key in saved}, saved)
         result.update(saved)
+        healed = False
+        for key in ("weightRoot", "weightUvr5Root", "indexRoot",
+                    "downloadRoot", "recordingsRoot", "assetsRoot",
+                    "ffmpegBinaryPath"):
+            remapped = _remap_legacy_path(result.get(key, ""))
+            if remapped != result.get(key, ""):
+                result[key] = remapped
+                healed = True
+        if healed and config_path == CONFIG_PATH:
+            # Persist the healed roots so the old drive is not consulted
+            # again on the next start.
+            try:
+                temporary = config_path.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                os.replace(temporary, config_path)
+                LOGGER.info(
+                    "Config roots that pointed at the old data folder %s "
+                    "were remapped onto %s", LEGACY_DATA_DIR, DATA_DIR)
+            except OSError:
+                pass
     return result
+
+
+ASSETS_SUBDIRS = ("pretrained", "pretrained_v2", "hubert_base", "weights",
+                  "indices", "pymss_weights", "uvr5_weights", "rmvpe")
+
+
+def external_assets_root():
+    """The registered official-RVC assets folder, or None.
+
+    Stored values may point at the assets folder itself, at the package
+    root containing it, or at one known subfolder (pretrained, weights,
+    ...); all normalise to the assets folder so every consumer agrees.
+    """
+    raw = str(CONFIG.get("assetsRoot") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = DATA_DIR / path
+    path = path.resolve()
+    if path.name.lower() in ASSETS_SUBDIRS:
+        path = path.parent
+    elif (path / "assets").is_dir() and not any(
+            (path / name).is_dir() for name in ASSETS_SUBDIRS):
+        path = path / "assets"
+    return path
+
+
+def _link_hubert_assets():
+    """Point the engine's fixed assets/hubert_base at the registered copy.
+
+    Upstream loads HuBERT from that fixed folder, so an external
+    hubert_base is used in place through a junction/symlink instead of
+    copying ~200 MB. Returns a short status string; never deletes user
+    files (an incomplete engine folder is renamed aside, not removed).
+    """
+    root = external_assets_root()
+    if root is None:
+        return ""
+    source = root / "hubert_base"
+    names = ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+    if not all((source / name).is_file() for name in names):
+        return ""
+    link = ENGINE_DIR / "assets" / "hubert_base"
+    try:
+        if link.resolve() == source.resolve():
+            return "linked"
+    except OSError:
+        pass
+    if all((link / name).is_file() for name in names) and not link.is_symlink():
+        return "already present in the engine folder"
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or os.path.islink(link):
+            link.unlink()
+        elif link.is_dir():
+            leftovers = [item for item in link.iterdir()
+                         if item.name not in {".gitkeep", ".keep"}]
+            if leftovers:
+                aside = link.with_name(
+                    "hubert_base.incomplete-" + time.strftime("%Y%m%d%H%M%S"))
+                link.rename(aside)
+            else:
+                shutil.rmtree(link)
+        elif link.exists():
+            return f"could not link HuBERT: {link} is a file, not a folder"
+        try:
+            link.symlink_to(source, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            # Directory junctions need no admin rights on Windows.
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(source)],
+                           check=True, capture_output=True, text=True)
+        LOGGER.info("HuBERT linked in place: %s -> %s", link, source)
+        return "linked"
+    except Exception as error:
+        LOGGER.warning("Could not link external HuBERT %s: %s", source, error)
+        return f"could not link HuBERT ({error}); the files are recognised " \
+               "but the engine folder could not be pointed at them"
 
 
 def apply_config(value):
@@ -235,6 +412,10 @@ def apply_config(value):
     os.environ["weight_pymss_root"] = value["weightUvr5Root"]
     os.environ["index_root"] = value["indexRoot"]
     os.environ["outside_index_root"] = str(ENGINE_DIR / "assets/indices")
+    assets_root = external_assets_root()
+    os.environ["assets_root"] = str(assets_root) if assets_root else ""
+    if assets_root:
+        _link_hubert_assets()
     binary = Path(value["ffmpegBinaryPath"]).expanduser()
     extra_paths = [str(DATA_DIR / "bin")]
     if binary.parent != Path("."):
@@ -420,12 +601,14 @@ PREPROCESS_SCHEMA = {
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
     "trainingMode": str,
 }
+DATASET_INSPECT_SCHEMA = {"trainsetDir": str, "trainingMode": str}
 EXTRACT_SCHEMA = {
     "expName": str, "version": str, "ifF0": bool, "gpuIndices": str,
 }
 TRAIN_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "speakerId": int,
     "totalEpoch": int, "saveEveryEpoch": int, "batchSize": int, "cacheDataInGpu": bool,
+    "memoryMode": str, "halfPrecision": bool,
     "saveOnlyLatest": bool, "saveEveryWeights": bool, "pretrainedGPath": str,
     "pretrainedDPath": str, "gpus": str,
     # Clone-voice path: a downloaded voice model as the training base,
@@ -436,13 +619,15 @@ TRAIN_SCHEMA = {
 }
 INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str,
                 "trainingMode": str}
+MEMORY_PLAN_SCHEMA = {"sampleRate": str, "version": str, "gpus": str}
 # One-click training: every stage's fields in one request; the chain runs
 # preprocess -> extract -> train -> index in one cancellable task.
 ONE_CLICK_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
     "gpuIndices": str, "speakerId": int, "totalEpoch": int, "saveEveryEpoch": int,
-    "batchSize": int, "cacheDataInGpu": bool, "saveOnlyLatest": bool,
+    "batchSize": int, "cacheDataInGpu": bool, "memoryMode": str,
+    "halfPrecision": bool, "saveOnlyLatest": bool,
     "saveEveryWeights": bool, "pretrainedGPath": str, "pretrainedDPath": str,
     "gpus": str, "baseModelPath": str, "resumeMode": str, "trainingMode": str,
     "indexAlgorithm": str,
@@ -503,8 +688,100 @@ TASK_RESULTS = {}
 TASKS_LOCK = threading.RLock()
 
 
+def _zero_preprocess_success_messages(log_text):
+    """Readable bilingual explanation for upstream's Success: 0 outcome.
+
+    Upstream preprocess exits non-zero when it wrote no slices, but the
+    raw log only says Success: 0 / Failed: 0. That usually means the
+    chosen folder had no usable audio directly inside it (or only
+    unreadable/silent files), so translate it instead of leaving the
+    user with an ambiguous Failed job.
+    """
+    if not re.search(r"(?:Success|成功|موفقیت)\s*[:：]\s*0(?:\D|$)", log_text or ""):
+        return None
+    return {
+        "messageEn": (
+            "Dataset preprocessing produced no usable slices (Success: 0). "
+            "The dataset folder may be empty, contain audio only in subfolders, "
+            "or contain unreadable or silent files. Build the dataset from "
+            "approved takes, or choose the folder that directly contains the "
+            "usable audio, then try again."
+        ),
+        "messageFa": (
+            "آماده‌سازی دیتاست هیچ برش قابل استفاده‌ای نساخت (Success: 0). "
+            "ممکن است پوشه‌ی دیتاست خالی باشد، فایل‌های صوتی فقط در زیرپوشه‌ها "
+            "باشند، یا فایل‌ها خوانا نباشند یا سکوت باشند. دیتاست را از "
+            "برداشت‌های تأییدشده بسازید یا پوشه‌ای را انتخاب کنید که فایل‌های "
+            "صوتی قابل استفاده مستقیم داخل آن هستند، بعد دوباره تلاش کنید."
+        ),
+    }
+
+
+def _cuda_oom_messages(log_text, batch_size=None):
+    """Readable bilingual CUDA OOM explanation with a concrete retry size.
+
+    Training used to die in epoch 1 with a raw torch traceback when the
+    fixed default batch did not fit the card. The user should never have
+    to guess a batch size: memory settings are auto-detected from real
+    VRAM, and if a run still runs out, the retry size is computed here.
+    """
+    text = log_text or ""
+    if not re.search(r"CUDA error: out of memory|CUDA out of memory|OutOfMemoryError", text, re.I):
+        return None
+    try:
+        current = int(batch_size) if batch_size else None
+    except (TypeError, ValueError):
+        current = None
+    if current is None:
+        match = re.search(r"['\"]-bs['\"]\s*,\s*['\"](\d+)['\"]|batch_size['\"]?\s*[:=]\s*(\d+)", text)
+        if match:
+            current = int(match.group(1) or match.group(2))
+    suggested = max(1, current // 2) if current and current > 1 else 1
+    current_label_en = f" with batch size {current}" if current else ""
+    current_label_fa = f" با اندازه‌ی دسته‌ی {current}" if current else ""
+    return {
+        "errorKind": "cuda_oom",
+        "currentBatchSize": current,
+        "suggestedBatchSize": suggested,
+        "messageEn": (
+            f"Training ran out of GPU memory (CUDA out of memory){current_label_en}. "
+            f"Retry with batch size {suggested}, GPU dataset cache off and half precision on; "
+            "the retry button below applies that automatically. Memory settings are normally "
+            "detected automatically from your card's real free VRAM, so you do not need to guess."
+        ),
+        "messageFa": (
+            f"حافظه‌ی کارت گرافیک هنگام آموزش پر شد (CUDA out of memory){current_label_fa}. "
+            f"با اندازه‌ی دسته‌ی {suggested}، ذخیره‌ی دیتاست در حافظه‌ی گرافیک خاموش و دقت نیمه روشن "
+            "دوباره تلاش کنید؛ دکمه‌ی تلاش دوباره در پایین همین را خودکار اعمال می‌کند. تنظیمات حافظه "
+            "معمولاً خودکار از VRAM آزاد واقعی کارت شما شناسایی می‌شوند و نیازی به حدس‌زدن نیست."
+        ),
+    }
+
+
+def _readable_task_log_tail(log_text, messages):
+    """Log tail for the UI without the raw traceback of a translated error."""
+    if not messages:
+        return (log_text or "")[-4000:]
+    kept = []
+    skipping = False
+    for line in (log_text or "").splitlines():
+        if line.startswith("Traceback (most recent call last)"):
+            skipping = True
+            continue
+        if skipping:
+            if line.startswith(("RuntimeError:", "torch.", "CUDA kernel errors",
+                                 "For debugging", "Compile with")):
+                continue
+            if line.startswith((" ", "\t")) or re.match(r"^\s*\^+\s*$", line):
+                continue
+            skipping = False
+        kept.append(line)
+    return "\n".join(kept)[-4000:]
+
+
+
 def _popen(command, log_handle, extra_env=None):
-    environment = os.environ.copy()
+    environment = pin_heavy_paths_to_chosen_folder(os.environ.copy())
     environment.update(extra_env or {})
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
     # SAFEPATH keeps the script's folder off sys.path: train/train.py would shadow the `train` package.
@@ -551,6 +828,20 @@ def _run_task(key, task):
         # train.py exits 0 even when its worker process crashed.
         if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
             state = "failed"
+        task_messages = {}
+        if key.startswith("train:") and not task["cancelled"]:
+            metadata = task.get("metadata") or {}
+            task_messages = (
+                _cuda_oom_messages(output, metadata.get("batchSize"))
+                or _zero_preprocess_success_messages(output) or {}
+            )
+            if task_messages:
+                state = "failed"
+                if task_messages["messageEn"] not in output:
+                    log_handle.write(
+                        f"\n{task_messages['messageEn']}\n{task_messages['messageFa']}\n".encode())
+                    log_handle.flush()
+                    output = _log_tail(task["logPath"])
         outputs = []
         if state == "succeeded" and not task["cancelled"] and task.get("onComplete"):
             try:
@@ -567,10 +858,17 @@ def _run_task(key, task):
                 TASKS.pop(key, None)
                 TASK_RESULTS[key] = {
                     "state": "cancelled" if task["cancelled"] else state, "exitCode": return_code,
-                    "logPath": str(task["logPath"]), "logTail": output[-4000:],
+                    "logPath": str(task["logPath"]),
+                    "logTail": _readable_task_log_tail(output, task_messages),
                     "outputs": outputs,
                     "progress": _task_progress(output),
                     "result": _task_result(output),
+                    "messageEn": task_messages.get("messageEn", ""),
+                    "messageFa": task_messages.get("messageFa", ""),
+                    "errorKind": task_messages.get("errorKind", ""),
+                    "currentBatchSize": task_messages.get("currentBatchSize"),
+                    "suggestedBatchSize": task_messages.get("suggestedBatchSize"),
+                    "trainingMemory": (task.get("metadata") or {}).get("trainingMemory"),
                 }
 
 
@@ -638,7 +936,7 @@ def _task_progress(log_text):
     return progress
 
 
-def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stages=None):
+def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stages=None, metadata=None):
     if not commands or any(not isinstance(command, list) for command in commands):
         raise ValueError("commands must be a non-empty list of argv lists")
     # The engine scripts append to preprocess.log etc. themselves, so the captured output needs its own file.
@@ -657,6 +955,7 @@ def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stage
             "process": process, "commands": commands, "log": log_handle,
             "cancelled": False, "env": extra_env, "logPath": log_path,
             "onComplete": on_complete, "stages": stages or [],
+            "metadata": metadata or {},
         }
         TASKS[key] = task
         thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
@@ -1515,12 +1814,16 @@ def _resolve_training_base(params, exp_dir):
     }
 
 
-def _sync_training_outputs(exp_name=None):
+def _sync_training_outputs(exp_name=None, require_index=False):
     """Copy finished clone weights/index into the user's chosen folders.
 
-    Upstream training writes small weights to assets/weights and indices to
-    assets/indices; when weightRoot/indexRoot are custom the clone must still
-    land where the user chose and where conversion looks.
+    Upstream train_index.py writes the real index inside the experiment
+    folder (logs/<exp>/added_IVF..._<exp>_v2.index) and only hard-links it
+    into assets/indices as <exp>_added_IVF...index. That link is not
+    guaranteed (it silently stays in logs/ when linking fails), so the
+    experiment folder is a first-class source here: the index is copied
+    into assets/indices, the chosen weight folder and the chosen index
+    folder, and every copy is verified on disk afterwards.
     """
     copied = []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
@@ -1528,26 +1831,55 @@ def _sync_training_outputs(exp_name=None):
     engine_weights = ENGINE_DIR / "assets/weights"
     engine_indices = ENGINE_DIR / "assets/indices"
     weight_pattern = f"{exp_name}_e*_s*.pth" if exp_name else "*_e*_s*.pth"
-    index_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
     jobs = []
     if engine_weights.is_dir():
         jobs += [(path, weight_root / path.name)
                  for path in sorted(engine_weights.glob(weight_pattern))
                  if re.search(r"_e\d+_s\d+\.pth$", path.name)]
+    # Index sources: the linked copy in assets/indices and the real file
+    # upstream wrote in the experiment folder.
+    index_sources = {}
+    linked_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
     if engine_indices.is_dir():
-        for path in sorted(engine_indices.glob(index_pattern)):
-            jobs.append((path, weight_root / path.name))
-            if index_root != weight_root:
-                jobs.append((path, index_root / path.name))
+        for path in sorted(engine_indices.glob(linked_pattern)):
+            index_sources[path.name] = path
+    logs_root = ENGINE_DIR / "logs"
+    exp_dirs = ([logs_root / exp_name] if exp_name else
+                sorted(path for path in logs_root.iterdir() if path.is_dir())
+                if logs_root.is_dir() else [])
+    for exp_dir in exp_dirs:
+        if not exp_dir.is_dir():
+            continue
+        for path in sorted(exp_dir.glob("added_*.index")):
+            name = path.name if path.name.startswith(f"{exp_dir.name}_") \
+                else f"{exp_dir.name}_{path.name}"
+            index_sources.setdefault(name, path)
+    if require_index and not index_sources:
+        raise RuntimeError(
+            "Index build finished but no .index file was found in the "
+            f"experiment folder or {engine_indices}. ایندکس ساخته شد ولی "
+            "فایل .index در پوشه‌ی آزمایش یا پوشه‌ی ایندکس پیدا نشد؛ "
+            "دوباره ساخت ایندکس را اجرا کنید.")
+    for name, source in sorted(index_sources.items()):
+        for folder in (engine_indices, weight_root, index_root):
+            jobs.append((source, folder / name))
+    seen_targets = set()
     for source, target in jobs:
-        if source.resolve() == target.resolve():
+        if target in seen_targets:
             continue
-        if target.is_file() and target.stat().st_size == source.stat().st_size \
-                and target.stat().st_mtime >= source.stat().st_mtime:
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        copied.append(str(target))
+        seen_targets.add(target)
+        if source.resolve() != target.resolve() and not (
+                target.is_file() and target.stat().st_size == source.stat().st_size
+                and target.stat().st_mtime >= source.stat().st_mtime):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            copied.append(str(target))
+        if not target.is_file() or target.stat().st_size != source.stat().st_size \
+                or target.stat().st_size == 0:
+            raise RuntimeError(
+                f"Training output could not be placed at {target}. "
+                f"خروجی آموزش در {target} قرار نگرفت؛ فضای دیسک و "
+                "دسترسی پوشه‌ی انتخابی را بررسی کنید.")
     if copied:
         LOGGER.info("Synced training outputs to user folders: %s", copied)
     return copied
@@ -1626,6 +1958,182 @@ def build_multispeaker_manifest(root):
     }
 
 
+def _dataset_inspection(path, mode, files, *, nested_audio_count=0,
+                        ignored_file_count=0, empty_audio_count=0,
+                        message_en="", message_fa=""):
+    durations = [_recording_duration_seconds(path) for path in files]
+    known_durations = [duration for duration in durations
+                       if duration is not None and duration > 0]
+    total_seconds = round(sum(known_durations), 1)
+    ready = bool(files)
+    if ready and not message_en:
+        message_en = (
+            f"Dataset ready: {len(files)} usable audio file(s), "
+            f"{total_seconds:.1f} seconds measured."
+        )
+        message_fa = (
+            f"دیتاست آماده است: {len(files)} فایل صوتی قابل استفاده، "
+            f"{total_seconds:.1f} ثانیه اندازه‌گیری‌شده."
+        )
+    return {
+        "trainsetDir": str(path),
+        "trainingMode": mode,
+        "ready": ready,
+        "fileCount": len(files),
+        "totalSeconds": total_seconds,
+        "durationKnownCount": len(known_durations),
+        "unknownDurationCount": len(files) - len(known_durations),
+        "nestedAudioCount": nested_audio_count,
+        "ignoredFileCount": ignored_file_count,
+        "emptyAudioCount": empty_audio_count,
+        "messageEn": message_en,
+        "messageFa": message_fa,
+    }
+
+
+def inspect_training_dataset(value, training_mode="single"):
+    """Count the audio preprocessing would actually consume.
+
+    Single-speaker upstream preprocess reads only files directly inside
+    the chosen folder; it does not recurse. Checking that exact set up
+    front turns an empty/nested manual folder into a readable message
+    before a job starts, instead of a Success: 0 failure afterwards.
+    """
+    mode = str(training_mode or "single").strip()
+    if mode not in {"single", "multi"}:
+        raise HTTPException(400, "trainingMode must be 'single' or 'multi'")
+    if not str(value or "").strip():
+        return _dataset_inspection(
+            value or "", mode, [],
+            message_en=(
+                "Dataset is empty: no dataset folder is selected. Build the "
+                "dataset from approved takes, or choose the folder that "
+                "directly contains the usable audio."
+            ),
+            message_fa=(
+                "دیتاست خالی است: هیچ پوشه‌ی دیتاستی انتخاب نشده است. دیتاست "
+                "را از برداشت‌های تأییدشده بسازید یا پوشه‌ای را انتخاب کنید "
+                "که فایل‌های صوتی قابل استفاده مستقیم داخل آن هستند."
+            ),
+        )
+    try:
+        root = existing_dir(value)
+    except HTTPException:
+        return _dataset_inspection(
+            value, mode, [],
+            message_en=(
+                f"Dataset folder was not found: {value}. Build the dataset "
+                "from approved takes, or choose an existing folder that "
+                "directly contains the usable audio."
+            ),
+            message_fa=(
+                f"پوشه‌ی دیتاست پیدا نشد: {value}. دیتاست را از برداشت‌های "
+                "تأییدشده بسازید یا پوشه‌ی موجودی را انتخاب کنید که فایل‌های "
+                "صوتی قابل استفاده مستقیم داخل آن هستند."
+            ),
+        )
+
+    if mode == "multi":
+        try:
+            manifest = build_multispeaker_manifest(root)
+        except HTTPException as error:
+            try:
+                found = [path for path in sorted(root.rglob("*"))
+                         if path.is_file() and path.stat().st_size > 0
+                         and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS]
+            except OSError:
+                found = []
+            return _dataset_inspection(
+                root, mode, [],
+                nested_audio_count=len(found),
+                message_en=(
+                    f"Dataset is not ready: {error.detail} Build the dataset "
+                    "from approved takes, or choose a folder with one "
+                    "Name_ID_Repeat subfolder per speaker containing audio."
+                ),
+                message_fa=(
+                    "دیتاست آماده نیست: برای آموزش چندگوینده هر گوینده باید یک "
+                    "زیرپوشه به شکل Name_ID_Repeat داشته باشد و فایل صوتی داخل "
+                    "آن باشد. دیتاست را از برداشت‌های تأییدشده بسازید یا "
+                    "پوشه‌ی درست را انتخاب کنید."
+                ),
+            )
+        files = [Path(entry["path"]) for entry in manifest["entries"]]
+        return _dataset_inspection(root, mode, files)
+
+    usable, ignored_count, empty_count = [], 0, 0
+    for path in sorted(root.iterdir()):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in MANIFEST_AUDIO_EXTENSIONS:
+            ignored_count += 1
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if not size:
+            empty_count += 1
+            continue
+        duration = _recording_duration_seconds(path)
+        if duration is not None and duration <= 0:
+            empty_count += 1
+            continue
+        usable.append(path)
+    try:
+        nested_count = sum(
+            1 for path in root.rglob("*")
+            if path.is_file() and path.parent != root
+            and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS
+            and path.stat().st_size > 0
+        )
+    except OSError:
+        nested_count = 0
+    if usable:
+        return _dataset_inspection(
+            root, mode, usable, nested_audio_count=nested_count,
+            ignored_file_count=ignored_count, empty_audio_count=empty_count)
+    if nested_count:
+        message_en = (
+            f"Dataset is empty for preprocessing: no usable audio files are "
+            f"directly in {root}; {nested_count} audio file(s) are in "
+            "subfolders, which single-speaker preprocessing does not read. "
+            "Build the dataset from approved takes, or choose the inner "
+            "folder that directly contains the audio."
+        )
+        message_fa = (
+            f"دیتاست برای آماده‌سازی خالی است: هیچ فایل صوتی قابل استفاده‌ای "
+            f"مستقیم داخل {root} نیست؛ {nested_count} فایل صوتی در زیرپوشه‌ها "
+            "هستند و آماده‌سازی تک‌گوینده آن‌ها را نمی‌خواند. دیتاست را از "
+            "برداشت‌های تأییدشده بسازید یا پوشه‌ی داخلی‌ای را انتخاب کنید که "
+            "فایل‌های صوتی مستقیم داخل آن هستند."
+        )
+    else:
+        message_en = (
+            f"Dataset is empty: no usable audio files were found directly "
+            f"in {root}. Build the dataset from approved takes, or choose "
+            "the folder that directly contains the usable audio."
+        )
+        message_fa = (
+            f"دیتاست خالی است: هیچ فایل صوتی قابل استفاده‌ای مستقیم داخل "
+            f"{root} پیدا نشد. دیتاست را از برداشت‌های تأییدشده بسازید یا "
+            "پوشه‌ای را انتخاب کنید که فایل‌های صوتی قابل استفاده مستقیم "
+            "داخل آن هستند."
+        )
+    return _dataset_inspection(
+        root, mode, [], nested_audio_count=nested_count,
+        ignored_file_count=ignored_count, empty_audio_count=empty_count,
+        message_en=message_en, message_fa=message_fa)
+
+
+def require_usable_training_dataset(value, training_mode="single"):
+    summary = inspect_training_dataset(value, training_mode)
+    if not summary["ready"]:
+        raise HTTPException(
+            409, f"{summary['messageEn']}\n{summary['messageFa']}")
+    return summary
+
+
 def _load_multispeaker_manifest(exp_dir):
     path = Path(exp_dir) / "multispeaker_manifest.json"
     if not path.is_file():
@@ -1689,6 +2197,11 @@ def preprocess_command(params):
     if not params["normalizeLoudness"]:
         raise HTTPException(400, "normalizeLoudness=false is unsupported: upstream preprocess always normalizes slices")
     trainset = existing_dir(params["trainsetDir"])
+    # Validate the exact audio set before creating experiment folders or
+    # launching upstream: an empty manual folder must fail here with a
+    # readable bilingual message, not later as Success: 0.
+    params["_datasetSummary"] = require_usable_training_dataset(
+        trainset, _training_mode(params))
     exp_dir = ENGINE_DIR / "logs" / exp_name
     exp_dir.mkdir(parents=True, exist_ok=True)
     if _training_mode(params) == "multi":
@@ -1868,13 +2381,184 @@ def _training_paths(exp_dir, version, if_f0, speaker_id=0, manifest=None):
     return lines, mute
 
 
+
+def _gpu_memory_info(gpu_index=0):
+    """Real total/free VRAM for one card, from torch or nvidia-smi.
+
+    Free VRAM is what decides whether a batch fits, so the automatic
+    training-memory plan is built on it, never on a fixed default.
+    Returns None when no CUDA card can be measured.
+    """
+    try:
+        import torch
+        if torch.cuda.is_available() and gpu_index < torch.cuda.device_count():
+            free, total = torch.cuda.mem_get_info(gpu_index)
+            properties = torch.cuda.get_device_properties(gpu_index)
+            return {
+                "gpuModel": torch.cuda.get_device_name(gpu_index),
+                "vramTotalGiB": round(total / 1024**3, 2),
+                "vramFreeGiB": round(free / 1024**3, 2),
+                "computeCapability": f"{properties.major}.{properties.minor}",
+                "source": "torch.cuda",
+            }
+    except Exception:
+        pass
+    if shutil.which("nvidia-smi"):
+        try:
+            result = subprocess.run(
+                ["nvidia-smi",
+                 f"--id={gpu_index}",
+                 "--query-gpu=name,memory.total,memory.free,compute_cap",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, check=False)
+            if result.returncode == 0 and result.stdout.strip():
+                name, total_mib, free_mib, capability = [
+                    part.strip() for part in result.stdout.strip().splitlines()[0].split(",")]
+                return {
+                    "gpuModel": name,
+                    "vramTotalGiB": round(float(total_mib) / 1024, 2),
+                    "vramFreeGiB": round(float(free_mib) / 1024, 2),
+                    "computeCapability": capability,
+                    "source": "nvidia-smi",
+                }
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def _auto_batch_size(free_gib, sample_rate="40k", version="v2"):
+    """Conservative batch that fits the measured free VRAM.
+
+    The old fixed default of 8 died with CUDA OOM in epoch 1 on a card
+    it did not fit. These tiers leave headroom for the generator and
+    discriminator, optimizer state and fragmentation; a slightly small
+    batch only trains a little slower, an OOM trains not at all.
+    """
+    if free_gib is None:
+        return 2
+    if free_gib < 4:
+        batch = 1
+    elif free_gib < 6:
+        batch = 2
+    elif free_gib < 8:
+        batch = 3
+    elif free_gib < 10:
+        batch = 4
+    elif free_gib < 12:
+        batch = 6
+    elif free_gib < 16:
+        batch = 8
+    elif free_gib < 24:
+        batch = 12
+    else:
+        batch = 16
+    if sample_rate == "48k":
+        batch = max(1, int(batch * 0.75))
+    elif sample_rate == "32k":
+        batch = int(batch * 1.25)
+    if version == "v1":
+        batch = int(batch * 1.25)
+    return max(1, min(32, batch))
+
+
+def training_memory_plan(sample_rate="40k", version="v2", gpus="", exp_dir=None):
+    """Automatic training-memory settings from the card's real VRAM.
+
+    Batch size, GPU dataset cache and half precision are detected, not
+    guessed by the user; manual values exist only as an advanced option.
+    """
+    indices = gpu_list(gpus, "gpus") if gpus else []
+    gpu_index = int(indices[0]) if indices else 0
+    info = _gpu_memory_info(gpu_index)
+    if info is None:
+        plan = {
+            "mode": "auto", "batchSize": 2, "cacheDataInGpu": False,
+            "halfPrecision": False, "gpuModel": "CPU / no CUDA GPU measured",
+            "vramTotalGiB": None, "vramFreeGiB": None,
+            "computeCapability": "", "source": "fallback",
+        }
+        plan["messageEn"] = (
+            "No CUDA GPU memory could be measured, so a safe CPU plan is used: "
+            "batch size 2, GPU dataset cache off, half precision off.")
+        plan["messageFa"] = (
+            "حافظه‌ی کارت گرافیک CUDA قابل اندازه‌گیری نبود، پس برنامه‌ی امن پردازنده "
+            "استفاده می‌شود: اندازه‌ی دسته ۲، ذخیره‌ی دیتاست در حافظه‌ی گرافیک خاموش، دقت نیمه خاموش.")
+        return plan
+    free = info["vramFreeGiB"]
+    batch = _auto_batch_size(free, sample_rate, version)
+    try:
+        capability = float(info["computeCapability"])
+    except (TypeError, ValueError):
+        capability = 0
+    half = capability >= 6.0 or capability == 0
+    # Caching the dataset in VRAM only pays when there is clearly room
+    # after the model; on smaller cards it is exactly what tips a run
+    # into OOM, so it stays off unless free VRAM and dataset size allow.
+    cache = False
+    if exp_dir is not None and free >= 16:
+        gt_dir = Path(exp_dir) / "0_gt_wavs"
+        try:
+            dataset_bytes = sum(path.stat().st_size for path in gt_dir.glob("*.wav"))
+        except OSError:
+            dataset_bytes = 0
+        cache = 0 < dataset_bytes <= free * 1024**3 * 0.08
+    plan = {
+        "mode": "auto", "batchSize": batch, "cacheDataInGpu": cache,
+        "halfPrecision": half, **info,
+    }
+    cache_en = "on" if cache else "off"
+    cache_fa = "روشن" if cache else "خاموش"
+    half_en = "on" if half else "off"
+    half_fa = "روشن" if half else "خاموش"
+    plan["messageEn"] = (
+        f"Detected automatically from {info['gpuModel']}: {free:.1f} GiB free of "
+        f"{info['vramTotalGiB']:.1f} GiB VRAM, so batch size {batch}, GPU dataset "
+        f"cache {cache_en} and half precision {half_en} were chosen to fit this card. "
+        "You do not need to guess; manual values are under Advanced.")
+    plan["messageFa"] = (
+        f"خودکار از {info['gpuModel']} شناسایی شد: {free:.1f} گیگابایت از "
+        f"{info['vramTotalGiB']:.1f} گیگابایت VRAM آزاد است، پس اندازه‌ی دسته {batch}، "
+        f"ذخیره‌ی دیتاست در حافظه‌ی گرافیک {cache_fa} و دقت نیمه {half_fa} انتخاب شد تا "
+        "روی همین کارت جا شود. نیازی به حدس‌زدن نیست؛ مقادیر دستی در بخش پیشرفته‌اند.")
+    return plan
+
+
+def _resolve_training_memory(params, exp_dir=None):
+    """Apply auto (default) or advanced-manual memory settings in place."""
+    mode = str(params.get("memoryMode") or "auto").strip().lower()
+    if mode not in {"auto", "manual"}:
+        raise HTTPException(400, "memoryMode must be 'auto' or 'manual'")
+    params["memoryMode"] = mode
+    if mode == "manual":
+        if not 1 <= int(params.get("batchSize") or 0) <= 64:
+            raise HTTPException(400, "batchSize must be between 1 and 64")
+        params["cacheDataInGpu"] = bool(params.get("cacheDataInGpu"))
+        params["halfPrecision"] = bool(params.get("halfPrecision", True))
+        plan = {
+            "mode": "manual", "batchSize": int(params["batchSize"]),
+            "cacheDataInGpu": params["cacheDataInGpu"],
+            "halfPrecision": params["halfPrecision"],
+            "messageEn": "Advanced manual memory settings are in use.",
+            "messageFa": "تنظیمات دستی پیشرفته‌ی حافظه در حال استفاده است.",
+        }
+    else:
+        plan = training_memory_plan(
+            params.get("sampleRate", "40k"), params.get("version", "v2"),
+            params.get("gpus", ""), exp_dir)
+        params["batchSize"] = plan["batchSize"]
+        params["cacheDataInGpu"] = plan["cacheDataInGpu"]
+        params["halfPrecision"] = plan["halfPrecision"]
+    params["_trainingMemory"] = plan
+    return plan
+
+
 def prepare_training(params):
     exp_name = valid_name(params["expName"], "expName")
     if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
         raise HTTPException(400, "Unsupported sampleRate or version")
     if not 0 <= params["speakerId"] <= 109 or not 1 <= params["totalEpoch"] <= 1200:
         raise HTTPException(400, "speakerId must be 0..109 and totalEpoch must be 1..1200")
-    if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or params["batchSize"] < 1:
+    if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or not 1 <= params["batchSize"] <= 64:
         raise HTTPException(400, "Invalid saveEveryEpoch or batchSize")
     gpu_list(params["gpus"], "gpus")
     mode = _training_mode(params)
@@ -1924,6 +2608,11 @@ def prepare_training(params):
         training_config.setdefault("model", {})["spk_embed_dim"] = \
             template.get("model", {}).get("spk_embed_dim", 109)
     training_config["adapter"] = stamp
+    # Half precision is part of the automatic memory plan (or the advanced
+    # manual choice); upstream reads it as train.fp16_run.
+    training_config.setdefault("train", {})["fp16_run"] = bool(params.get("halfPrecision", True))
+    training_config["train"]["batch_size"] = int(params["batchSize"])
+    training_config["training_is_half"] = bool(params.get("halfPrecision", True))
     config_path.write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
     return exp_dir
 
@@ -1960,6 +2649,9 @@ def training_commands(params):
     else:
         generator, discriminator, info = _resolve_training_base(params, exp_dir)
         params["_cloneBase"] = info
+    # Memory settings are detected from real free VRAM by default; the
+    # user never has to guess a batch size that fits their card.
+    _resolve_training_memory(params, exp_dir)
     prepare_training(params)
     if checkpoints and resume_mode == "fresh":
         archive = _archive_training_checkpoints(exp_dir, checkpoints)
@@ -1997,14 +2689,27 @@ def training_command(params):
     return training_commands(params)[0]
 
 
+@app.post("/api/training/dataset-inspect")
+def training_dataset_inspect(body: dict):
+    params = parse_body(DATASET_INSPECT_SCHEMA, body)
+    summary = inspect_training_dataset(
+        params["trainsetDir"], params["trainingMode"])
+    return envelope("train.dataset_inspect", summary["messageEn"], summary)
+
+
 @app.post("/api/training/preprocess")
 def training_preprocess(body: dict):
     params = parse_body(PREPROCESS_SCHEMA, body)
+    # Dependency gate first: a missing toolkit must be reported as such,
+    # not masked by a dataset complaint.
     # preprocess.py imports scipy.signal and librosa at module load.
     require_dependencies("dataset preprocessing", ["training-toolkit", "librosa-soundfile"])
+    summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     command = preprocess_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
     payload = launch_task(f"train:{params['expName']}", [command], log_path, stages=["preprocess"])
+    payload["dataset"] = summary
     return envelope("train.preprocess", "Dataset preprocessing started", payload)
 
 
@@ -2023,6 +2728,15 @@ def training_extract(body: dict):
     return envelope("train.extract", "F0/HuBERT feature extraction started", payload)
 
 
+@app.post("/api/training/memory-plan")
+def training_memory_plan_endpoint(body: dict):
+    params = parse_body(MEMORY_PLAN_SCHEMA, body)
+    if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported sampleRate or version")
+    plan = training_memory_plan(params["sampleRate"], params["version"], params["gpus"])
+    return envelope("train.memory_plan", plan["messageEn"], plan)
+
+
 @app.post("/api/training/start")
 def training_start(body: dict):
     params = parse_body(TRAIN_SCHEMA, body)
@@ -2037,9 +2751,13 @@ def training_start(body: dict):
     log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
     payload = launch_task(
         f"train:{params['expName']}", commands, log_path, {"RVC_CUDA_GRAPH": "0"},
-        on_complete=lambda: _sync_training_outputs(params["expName"]),
+        on_complete=lambda: _sync_training_outputs(
+            params["expName"], require_index=bool(params.get("buildIndexAfterTraining"))),
         stages=["train", "index"][:len(commands)],
+        metadata={"batchSize": params["batchSize"],
+                  "trainingMemory": params.get("_trainingMemory")},
     )
+    payload["trainingMemory"] = params.get("_trainingMemory", {})
     payload["cloneBase"] = params.get("_cloneBase", {})
     payload["commandCount"] = len(commands)
     return envelope("train.start", "Model training started", payload)
@@ -2049,7 +2767,7 @@ def _one_click_stage(label, index, total, commands):
     print(f"[stage {index}/{total} {label}]", flush=True)
     for command in commands:
         print(f"$ {command!r}", flush=True)
-        environment = os.environ.copy()
+        environment = pin_heavy_paths_to_chosen_folder(os.environ.copy())
         environment["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
         environment.update({"PYTHONSAFEPATH": "1", "PYTHONUTF8": "1",
@@ -2111,6 +2829,8 @@ def training_one_click(body: dict):
     if params["ifF0"]:
         required.append(ASTRAF0_DEPENDENCY_ID)
     require_dependencies("one-click training", required)
+    dataset_summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     # Fail fast on the choices that would otherwise surface after hours
     # of preprocessing: resume ambiguity and base-model mismatch.
     exp_dir = ENGINE_DIR / "logs" / exp_name
@@ -2134,6 +2854,7 @@ def training_one_click(body: dict):
     # Validate the dataset shape now (multi-speaker folders, readable
     # trainset) instead of inside the worker.
     preprocess_command(params)
+    memory_plan = _resolve_training_memory(params, exp_dir)
     ensure_dirs()
     task_suffix = uuid.uuid4().hex
     request_path = DATA_DIR / "tasks" / f"one-click-{task_suffix}.json"
@@ -2143,10 +2864,13 @@ def training_one_click(body: dict):
         f"train:{exp_name}",
         [[sys.executable, str(Path(__file__).resolve()), "--one-click-worker", str(request_path)]],
         log_path, {"RVC_WORKER": "1"},
-        on_complete=lambda: _sync_training_outputs(exp_name),
+        on_complete=lambda: _sync_training_outputs(exp_name, require_index=True),
         stages=["one-click"],
+        metadata={"batchSize": params["batchSize"], "trainingMemory": memory_plan},
     )
+    payload["trainingMemory"] = memory_plan
     payload["commandCount"] = 4
+    payload["dataset"] = dataset_summary
     return envelope("train.one_click",
                     "One-click training started (preprocess, extract, train, index); "
                     "stage and epoch progress arrive via /api/tasks", payload)
@@ -2234,7 +2958,7 @@ def training_index(body: dict):
         extra_env = None
     payload = launch_task(
         f"train:{exp_name}", [command], log_path, extra_env,
-        on_complete=lambda: _sync_training_outputs(exp_name), stages=["index"],
+        on_complete=lambda: _sync_training_outputs(exp_name, require_index=True), stages=["index"],
     )
     payload["featureDir"] = str(feature_dir)
     return envelope("train.index", f"{params['indexAlgorithm']} index build started", payload)
@@ -2303,6 +3027,13 @@ UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
 
 
 def pymss_root():
+    # A registered official package's pymss_weights are used in place;
+    # downloads then also land there, where the user chose to keep them.
+    root = external_assets_root()
+    if root is not None:
+        external = root / "pymss_weights"
+        if external.is_dir() and any(external.iterdir()):
+            return external.resolve()
     return (ENGINE_DIR / Path(CONFIG["weightUvr5Root"]).expanduser()).resolve()
 
 
@@ -2437,6 +3168,130 @@ def uvr5_download_model(body: dict):
     return envelope("uvr5.download_model", "PyMSS separation model downloaded and byte-verified", result)
 
 
+
+# Stem names the upstream adapter (tools/pymss_webui ModelSpec) expects in
+# the results dict. The model configs themselves do not always agree: the
+# BS Roformer 368/317 configs declare instruments ['Vocals', 'Instrumental']
+# with target_instrument 'Vocals' (capitalised), so PyMSS returns
+# {'Vocals': ..., 'Instrumental': ...} and the adapter's exact-match check
+# for {'vocals', 'instrumental'} fails with "Missing output stems:
+# instrumental, vocals" after a full inference run. The fix is to hand the
+# worker a staged copy of the config whose stem names are normalised to the
+# adapter's, linked beside the user's checkpoint (never edited in place).
+PYMSS_MODEL_STEMS = {
+    "vocals-bs-roformer-368": ("vocals", "instrumental"),
+    "vocals-bs-roformer-317": ("vocals", "other"),
+    "karaoke-mel-roformer-10.1956": ("karaoke", "other"),
+    "dereverb-less-aggressive-18.8050": ("noreverb", "reverb"),
+    "dereverb-anvuew-19.1729": ("noreverb", "reverb"),
+}
+_PYMSS_STEM_SYNONYMS = {
+    "vocals": "desired", "vocal": "desired", "karaoke": "desired",
+    "noreverb": "desired", "no_reverb": "desired", "dry": "desired",
+    "instrumental": "secondary", "instrument": "secondary",
+    "other": "secondary", "accompaniment": "secondary",
+    "reverb": "secondary", "off_vocal": "secondary",
+}
+
+
+def _normalize_pymss_config_text(text, desired, secondary):
+    """Rewrite stem names in a PyMSS config to the adapter's exact names.
+
+    Only the training.instruments entries and target_instrument value are
+    touched, and only when they are recognisable stem synonyms, so the
+    model's architecture settings stay byte-identical otherwise.
+    """
+    mapping = {"desired": desired, "secondary": secondary}
+    def renamed(value):
+        role = _PYMSS_STEM_SYNONYMS.get(value.strip().strip("'\"").lower())
+        return mapping[role] if role else value
+    lines, in_instruments = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("instruments:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            rest = stripped[len("instruments:"):].strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                items = [renamed(item) for item in rest[1:-1].split(",") if item.strip()]
+                lines.append(f"{indent}instruments: [{', '.join(items)}]")
+                in_instruments = False
+            else:
+                lines.append(line)
+                in_instruments = True
+            continue
+        if in_instruments and stripped.startswith("- "):
+            indent = line[:len(line) - len(line.lstrip())]
+            lines.append(f"{indent}- {renamed(stripped[2:])}")
+            continue
+        in_instruments = False
+        if stripped.startswith("target_instrument:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            value = stripped[len("target_instrument:"):].strip()
+            if value and value.lower() not in {"null", "none", "~"}:
+                lines.append(f"{indent}target_instrument: {renamed(value)}")
+                continue
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _pymss_staging_root(model_id):
+    """Stage the selected model with a stem-normalised config.
+
+    The checkpoint is linked (symlink, else hardlink, else copied only as a
+    last resort) into the app data folder; the user's own files, including
+    a registered official assets folder, are never modified.
+    """
+    desired, secondary = PYMSS_MODEL_STEMS[model_id]
+    source_root = pymss_root()
+    staging = DATA_DIR / "pymss-staging" / model_id
+    staging.mkdir(parents=True, exist_ok=True)
+    for _url, dest, _size in _pymss_entries([model_id]):
+        source = source_root / dest.name
+        target = staging / dest.name
+        if dest.suffix == ".yaml":
+            target.write_text(
+                _normalize_pymss_config_text(
+                    source.read_text(encoding="utf-8", errors="replace"),
+                    desired, secondary),
+                encoding="utf-8")
+            continue
+        try:
+            if target.resolve() == source.resolve():
+                continue
+        except OSError:
+            pass
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        try:
+            target.symlink_to(source)
+        except OSError:
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+    return staging
+
+
+def _separation_error_message(raw):
+    """Readable EN/FA separation failure, without upstream tracebacks."""
+    text = str(raw or "")
+    if "Missing output stems" in text or "缺少输出音轨" in text:
+        return ("Audio separation failed: the model did not return the "
+                "vocal and instrumental stems. Repair/download the "
+                "selected separation model, then try again. / "
+                "جداسازی ناموفق بود: مدل ستم وکال و موسیقی بی‌کلام را "
+                "برنگرداند. مدل جداسازی انتخابی را تعمیر یا دوباره "
+                "دانلود کنید و دوباره تلاش کنید.")
+    # Keep the last meaningful line; drop traceback frames and Chinese
+    # upstream i18n text the user cannot act on.
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.strip().startswith(("File ", "Traceback"))]
+    detail = lines[-1] if lines else "unknown error"
+    if any("\u4e00" <= char <= "\u9fff" for char in detail):
+        detail = "the separation engine reported an internal error (see logs/backend.log)"
+    return f"Audio separation failed: {detail} / جداسازی صدا ناموفق بود: {detail}"
+
+
 SEPARATION_STATE = {"state": "idle", "percent": None, "detail": "",
                     "results": [], "outputs": [], "pairs": [], "error": "", "processed": 0}
 SEPARATION_LOCK = threading.Lock()
@@ -2465,21 +3320,35 @@ def _run_separation(params, model_id):
                 SEPARATION_STATE["results"].append({
                     "path": str(event.get("path") or ""),
                     "ok": bool(event.get("ok")),
-                    "message": str(event.get("message") or ""),
+                    "message": (str(event.get("message") or "")
+                                if event.get("ok") else
+                                _separation_error_message(event.get("message"))),
                 })
     try:
         from tools import pymss_webui
         _apply_runtime_config(pymss_webui.config)
-        pymss_webui.weight_pymss_root = pymss_root()
+        staging_root = _pymss_staging_root(model_id)
+        pymss_webui.weight_pymss_root = staging_root
+        # The upstream worker is a subprocess that re-reads
+        # weight_pymss_root from the environment, so the staged root must
+        # be exported too, not only set on this process's module.
+        previous_root = os.environ.get("weight_pymss_root")
+        os.environ["weight_pymss_root"] = str(staging_root)
         spec = pymss_webui.resolve_model(model_id)
         events = []
         def collect(event):
             events.append(event)
             on_event(event)
-        messages = list(pymss_webui.pymss_separate(
-            model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
-            params["instrumentalOutputDir"], params["outputFormat"], collect,
-        ))
+        try:
+            messages = list(pymss_webui.pymss_separate(
+                model_id, params["inputDir"], params["vocalsOutputDir"], params["inputFiles"],
+                params["instrumentalOutputDir"], params["outputFormat"], collect,
+            ))
+        finally:
+            if previous_root is None:
+                os.environ.pop("weight_pymss_root", None)
+            else:
+                os.environ["weight_pymss_root"] = previous_root
         done = next((event for event in reversed(events) if event.get("event") == "done"), None)
         cancelled = any(event.get("event") == "cancelled" for event in events)
         busy_or_failed = [event for event in events if event.get("event") in {"fatal", "busy"}]
@@ -2488,7 +3357,8 @@ def _run_separation(params, model_id):
                 SEPARATION_STATE.update({"state": "cancelled", "detail": messages[-1] if messages else ""})
             return
         if done is None or done.get("failed") or busy_or_failed:
-            raise RuntimeError(messages[-1] if messages else "PyMSS separation failed")
+            raise RuntimeError(_separation_error_message(
+                messages[-1] if messages else "PyMSS separation failed"))
         input_paths = pymss_webui.collect_input_paths(params["inputDir"], params["inputFiles"])
         outputs = []
         pairs = []
@@ -2514,7 +3384,7 @@ def _run_separation(params, model_id):
         LOGGER.exception("Audio separation failed")
         with SEPARATION_LOCK:
             SEPARATION_STATE.update({"state": "failed",
-                                     "error": f"{type(error).__name__}: {error}"})
+                                     "error": _separation_error_message(error)})
 
 
 @app.post("/api/uvr5/separate")
@@ -2900,11 +3770,184 @@ def model_rename(body: dict):
                     {"modelPath": str(target), "previousPath": str(model_path)})
 
 
+
+def _assets_summary(root):
+    """What a registered assets folder actually provides, counted on disk."""
+    inventory = pretrained_inventory()
+    hubert_names = ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+    hubert_present = sum(1 for name in hubert_names
+                         if _file_looks_complete(root / "hubert_base" / name))
+    weights = _model_files(root / "weights") if (root / "weights").is_dir() else []
+    indices = (sorted((root / "indices").rglob("*.index"))
+               if (root / "indices").is_dir() else [])
+    pymss_ready = []
+    for model_id, entries in PYMSS_MODEL_DOWNLOADS.items():
+        if all(_file_looks_complete(root / "pymss_weights" / dest)
+               for _rel, dest, _size in entries):
+            pymss_ready.append(model_id)
+    uvr5_files = (sorted(path.name for path in (root / "uvr5_weights").iterdir()
+                         if path.is_file())
+                  if (root / "uvr5_weights").is_dir() else [])
+    return {
+        "assetsRoot": str(root),
+        "pretrainedPresent": inventory["presentCount"],
+        "pretrainedTotal": inventory["totalCount"],
+        "pretrainedVariants": inventory["variants"],
+        "hubertPresent": hubert_present, "hubertTotal": len(hubert_names),
+        "voiceModels": len(weights), "indices": len(indices),
+        "pymssReadyModels": pymss_ready,
+        "uvr5Files": uvr5_files,
+        # Legacy UVR5 .pth weights are recognised and reported, but the
+        # separation engine here is PyMSS; claiming they separate would
+        # be a fake green. pymss_weights in the same folder do work.
+        "uvr5Note": ("Legacy UVR5 weights found; this app separates with "
+                     "PyMSS, so use pymss_weights from the same folder."
+                     if uvr5_files else ""),
+    }
+
+
+def register_assets(paths):
+    """Register an existing official RVC assets tree for in-place use.
+
+    Accepts the assets folder, the package root containing it, a known
+    subfolder (pretrained, pretrained_v2, hubert_base, weights, indices,
+    pymss_weights, uvr5_weights), or pretrained .pth files inside a
+    pretrained/pretrained_v2 folder. Nothing is copied or downloaded.
+    Anything else is rejected with the reason and what to select instead.
+    """
+    if type(paths) is not list or not paths or not all(
+            type(item) is str and item.strip() for item in paths):
+        raise HTTPException(
+            400,
+            "Select your official RVC assets folder (or its pretrained / "
+            "pretrained_v2 folder, or pretrained .pth files inside one). / "
+            "پوشه‌ی assets پکیج رسمی RVC را انتخاب کن (یا پوشه‌ی pretrained / "
+            "pretrained_v2 آن، یا فایل‌های .pth وزن آماده داخل یکی از آن‌ها).")
+    roots, rejected = [], []
+    for raw in paths:
+        path = Path(raw.strip()).expanduser()
+        if not path.is_absolute():
+            path = (ENGINE_DIR / path)
+        path = path.resolve()
+        if path.is_file():
+            if not PRETRAINED_NAME.match(path.name):
+                rejected.append({
+                    "path": str(path),
+                    "reason": "not a standard pretrained weight name "
+                              "(expected e.g. D32k.pth or f0G40k.pth); "
+                              "voice models go through Import model"})
+                continue
+            if path.parent.name.lower() not in {"pretrained", "pretrained_v2"}:
+                rejected.append({
+                    "path": str(path),
+                    "reason": f"{path.name} exists in both v1 and v2, so its "
+                              "version cannot be told from the file alone; "
+                              "select the pretrained (v1) or pretrained_v2 "
+                              "(v2) folder, or the whole assets folder"})
+                continue
+            if not _file_looks_complete(path):
+                rejected.append({
+                    "path": str(path),
+                    "reason": "file looks incomplete/truncated (not a whole "
+                              "checkpoint archive); re-extract or re-download it"})
+                continue
+            roots.append(path.parent.parent)
+        elif path.is_dir():
+            if path.name.lower() in ASSETS_SUBDIRS:
+                roots.append(path.parent)
+            elif any((path / name).is_dir() for name in ASSETS_SUBDIRS):
+                roots.append(path)
+            elif (path / "assets").is_dir() and any(
+                    (path / "assets" / name).is_dir() for name in ASSETS_SUBDIRS):
+                roots.append(path / "assets")
+            else:
+                rejected.append({
+                    "path": str(path),
+                    "reason": "no RVC asset folders inside (expected "
+                              "pretrained, pretrained_v2, hubert_base, "
+                              "weights, indices or pymss_weights); select "
+                              "the assets folder of the official package"})
+        else:
+            rejected.append({"path": str(path), "reason": "path does not exist"})
+    unique = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    if not unique:
+        reasons = "; ".join(f"{item['path']}: {item['reason']}" for item in rejected)
+        raise HTTPException(
+            400,
+            "Nothing was registered. " + reasons +
+            " / چیزی ثبت نشد؛ پوشه‌ی assets پکیج رسمی RVC یا پوشه‌ی "
+            "pretrained/pretrained_v2 آن را انتخاب کن.")
+    if len(unique) > 1:
+        raise HTTPException(
+            400,
+            "The selection spans several assets folders "
+            f"({[str(root) for root in unique]}); register one official "
+            "package at a time so versions are never mixed.")
+    root = unique[0]
+    value = dict(CONFIG, assetsRoot=str(root))
+    # Older saved configs may lack newer keys; fill from defaults so the
+    # strict schema save cannot fail on a missing field.
+    for key, fallback in default_config().items():
+        value.setdefault(key, fallback)
+    save_config(value)
+    summary = _assets_summary(root)
+    summary["hubertLink"] = _link_hubert_assets()
+    summary["rejected"] = rejected
+    LOGGER.info(
+        "Official assets registered in place: %s (pretrained %d/%d, "
+        "hubert %d/%d, voice models %d, indices %d, pymss ready %s)",
+        root, summary["pretrainedPresent"], summary["pretrainedTotal"],
+        summary["hubertPresent"], summary["hubertTotal"],
+        summary["voiceModels"], summary["indices"],
+        summary["pymssReadyModels"])
+    return summary
+
+
+@app.post("/api/assets/register")
+def assets_register(body: dict):
+    params = parse_body({"paths": list}, body)
+    summary = register_assets(params["paths"])
+    return envelope(
+        "assets.register",
+        f"Official RVC assets recognised in place: pretrained "
+        f"{summary['pretrainedPresent']}/{summary['pretrainedTotal']}, "
+        f"HuBERT {summary['hubertPresent']}/{summary['hubertTotal']}, "
+        f"{summary['voiceModels']} voice models, {summary['indices']} indices",
+        summary)
+
+
+@app.get("/api/assets/status")
+def assets_status():
+    root = external_assets_root()
+    if root is None:
+        return envelope("assets.status", "No official assets folder registered",
+                        {"assetsRoot": "", "registered": False})
+    summary = _assets_summary(root)
+    summary["registered"] = True
+    return envelope("assets.status", "Official assets folder registered", summary)
+
+
 @app.post("/api/models/import")
 def model_import(body: dict):
     """Copy a local .pth (and optional .index) into the model root."""
     params = parse_body({"sourcePath": str, "name": str, "indexPath": str}, body)
     source = existing_file(params["sourcePath"], ".pth")
+    if PRETRAINED_NAME.match(source.name):
+        # A pretrained weight is not a voice model: copying it into the
+        # model root made it vanish (the model scan excludes pretrained
+        # names and pretrained recognition never looked there). Register
+        # its official assets folder in place instead, so all 24 variants
+        # and the dependency status recognise it immediately.
+        summary = register_assets([str(source)])
+        return envelope(
+            "ckpt.import",
+            f"Pretrained weights recognised in place "
+            f"({summary['pretrainedPresent']}/{summary['pretrainedTotal']} "
+            f"variants from {summary['assetsRoot']}); nothing was copied",
+            {"pretrained": True, "modelPath": str(source), **summary})
     name = valid_name(params["name"].strip() or source.stem, "model name")
     destination_dir = Path(CONFIG["weightRoot"]).expanduser().resolve() / name
     destination_dir.mkdir(parents=True, exist_ok=True)
@@ -3112,9 +4155,13 @@ def pretrained_inventory():
     """
     found = {}
     legacy_roots = _legacy_data_roots() if "_legacy_data_roots" in globals() else []
+    assets_root = external_assets_root()
     for version, relative in PRETRAINED_DIRS.items():
         roots = [ENGINE_DIR / relative] + [
             legacy / "engine" / relative for legacy in legacy_roots]
+        if assets_root is not None:
+            # Registered official package, used in place, never copied.
+            roots.append(assets_root / Path(relative).name)
         for root in roots:
             for path in _walk_limited(root, 3):
                 match = PRETRAINED_NAME.match(path.name)
@@ -3152,7 +4199,8 @@ def pretrained_inventory():
         "variants": variants, "presentCount": present, "totalCount": len(variants),
         "downloadable": "all 24 variants (v1/v2, F0/no-F0) from the official "
                         "lj1995/VoiceConversionWebUI repository; hand-placed "
-                        "files are recognised and never re-downloaded",
+                        "files and a registered official assets folder are "
+                        "recognised in place and never re-downloaded",
     }
 
 
@@ -3219,13 +4267,31 @@ def model_inventory():
     synced_outputs = _sync_training_outputs()
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
-    model_files = _model_files(weight_root)
+    # The engine's own weights folder is always scanned too: training
+    # writes the finished clone there first, and a custom/stale weightRoot
+    # must never make the user's own clone invisible in conversion.
+    model_roots = [weight_root]
+    engine_weights = (ENGINE_DIR / "assets/weights").resolve()
+    if engine_weights not in model_roots:
+        model_roots.append(engine_weights)
+    assets_root = external_assets_root()
+    if assets_root is not None and (assets_root / "weights").is_dir():
+        external_weights = (assets_root / "weights").resolve()
+        if external_weights not in model_roots:
+            model_roots.append(external_weights)
+    model_files = []
+    seen_models = set()
+    for root in model_roots:
+        for path in _model_files(root):
+            if path.resolve() not in seen_models:
+                seen_models.add(path.resolve())
+                model_files.append((path, root))
     per_folder = {}
-    for path in model_files:
+    for path, _root in model_files:
         per_folder[path.parent] = per_folder.get(path.parent, 0) + 1
-    for path in model_files:
-        relative = path.relative_to(weight_root)
-        if path.parent == weight_root:
+    for path, root in model_files:
+        relative = path.relative_to(root)
+        if path.parent == root:
             name = path.stem
         elif per_folder[path.parent] == 1:
             name = str(relative.parent)
@@ -3262,8 +4328,10 @@ def model_inventory():
             # honestly unknown instead of the model vanishing from the list.
             model["note"] = "Metadata unread: PyTorch Core is not installed (System & Dependencies)"
         except Exception as error:
+            # A model whose metadata cannot be read still exists; dropping
+            # it made the scanned list empty although the clone was there.
             errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
-            continue
+            model["note"] = f"Metadata unread: {type(error).__name__}: {error}"
         models.append(model)
     logs_root = ENGINE_DIR / "logs"
     for exp_dir in sorted(path for path in logs_root.iterdir() if path.is_dir()) if logs_root.is_dir() else []:
@@ -3300,7 +4368,10 @@ def model_inventory():
         except Exception as error:
             errors.append({"filePath": str(exp_dir), "error": f"{type(error).__name__}: {error}"})
     index_roots = []
-    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root):
+    extra_index_roots = []
+    if assets_root is not None:
+        extra_index_roots = [assets_root / "indices", assets_root / "weights"]
+    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root, *extra_index_roots):
         root = root.resolve()
         if root.is_dir() and root not in index_roots:
             index_roots.append(root)
@@ -3325,7 +4396,10 @@ def model_inventory():
             except Exception as error:
                 errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
                 continue
-            exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
+            added_match = re.search(r"added_(?:IVF\d+_Flat_nprobe_\d+|FlatL2)_(.+?)_v[12](?:_spkid\d+)?\.index$", path.name)
+            exp_name = (added_match.group(1) if added_match else
+                        path.name.split("_added_")[0] if "_added_" in path.name
+                        else path.parent.name)
             indices.append({
                 "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
                 "filePath": str(resolved), "expName": exp_name, "version": version,
@@ -3345,6 +4419,9 @@ def model_inventory():
         matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
         if matches:
             model["associatedIndexPath"] = matches[0]["filePath"]
+    # Newest clone first, so conversion can auto-select the fresh model.
+    models.sort(key=lambda item: Path(item["filePath"]).stat().st_mtime, reverse=True)
+    indices.sort(key=lambda item: Path(item["filePath"]).stat().st_mtime, reverse=True)
     pretrained = pretrained_inventory()
     LOGGER.info(
         "Model scan: %d models, %d checkpoints, %d indices, %d errors, "
@@ -3555,9 +4632,12 @@ def models_download_cancel(body: dict):
 
 
 def _command_version(binary):
-    executable = shutil.which(binary)
+    # The app's own FFmpeg install lives in DATA_DIR/bin and is not on PATH;
+    # check there first so a correctly installed pack is not reported missing.
+    bundled = DATA_DIR / "bin" / (f"{binary}.exe" if os.name == "nt" else binary)
+    executable = str(bundled) if bundled.is_file() else shutil.which(binary)
     if not executable:
-        return "Missing from PATH"
+        return "Missing (not installed in the app folder and not on PATH)"
     try:
         result = subprocess.run([executable, "-version"], capture_output=True, text=True, timeout=5, check=False)
         first_line = (result.stdout or result.stderr).splitlines()[0]
@@ -3568,17 +4648,56 @@ def _command_version(binary):
 
 def _ram_total():
     try:
+        if os.name == "nt":
+            # Windows has no os.sysconf; ask the OS directly. Without this
+            # the probe always reported RAM as "Unavailable" on the only
+            # platform this app targets.
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return "Unavailable"
+            return f"{status.ullTotalPhys / 1024**3:.1f} GiB"
         if hasattr(os, "sysconf"):
             value = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         else:
             return "Unavailable"
         return f"{value / 1024**3:.1f} GiB"
-    except (OSError, ValueError, AttributeError):
+    except Exception:
         return "Unavailable"
 
 
 def _cpu_info():
     model = platform.processor() or platform.machine()
+    if os.name == "nt":
+        # platform.processor() on Windows is a family string, not the CPU
+        # name; the registry carries the real ProcessorNameString.
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+            if name:
+                model = name
+        except Exception:
+            pass
     flags = []
     if Path("/proc/cpuinfo").is_file():
         text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
@@ -3615,6 +4734,37 @@ def _nvidia_smi_gpu():
     except ValueError:
         vram = "Unavailable"
     return {"gpuModel": name, "vramTotal": vram, "gpuDriverVersion": driver or "Unavailable"}
+
+
+def _windows_gpu_info():
+    """Physical GPU on Windows via CIM, for AMD/Intel cards and machines
+    where neither CUDA nor nvidia-smi answers. Returns None when unknown."""
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-CimInstance Win32_VideoController | "
+             "Select-Object -First 1 Name,AdapterRAM,DriverVersion | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=10, check=False)
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        data = json.loads(result.stdout)
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        name = str(data.get("Name") or "").strip()
+        if not name:
+            return None
+        lowered = name.lower()
+        vendor = ("nvidia" if "nvidia" in lowered else
+                  "amd" if ("amd" in lowered or "radeon" in lowered) else
+                  "intel" if "intel" in lowered else "unknown")
+        ram = data.get("AdapterRAM")
+        vram = f"{float(ram) / 1024**3:.1f} GiB" if isinstance(ram, (int, float)) and ram > 0 else "Unavailable"
+        return {"gpuVendor": vendor, "gpuModel": name, "vramTotal": vram,
+                "gpuDriverVersion": str(data.get("DriverVersion") or "Unavailable")}
+    except Exception:
+        return None
 
 
 def system_profile():
@@ -3656,7 +4806,7 @@ def system_profile():
             try:
                 import torch_directml
                 torch_directml.device(torch_directml.default_device())
-                profile.update({"gpuVendor": "unprobed", "gpuModel": "DirectML adapter", "vramTotal": "Unavailable", "acceleratorBackend": "directml", "acceleratorVersion": getattr(torch_directml, "__version__", "Unknown"), "acceleratorCompatibility": "DirectML device created successfully"})
+                profile.update({"gpuVendor": "unknown", "gpuModel": "DirectML adapter", "vramTotal": "Unavailable", "acceleratorBackend": "directml", "acceleratorVersion": getattr(torch_directml, "__version__", "Unknown"), "acceleratorCompatibility": "DirectML device created successfully"})
             except Exception:
                 pass
     except Exception as error:
@@ -3675,13 +4825,25 @@ def system_profile():
                 "NVIDIA GPU detected via nvidia-smi, but the installed PyTorch runtime has no CUDA support; "
                 "install the CUDA PyTorch wheel (GPU Acceleration) to enable GPU inference and training"
             )
-    inventory = pretrained_inventory()
-    v2_f0_present = sum(
-        1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
-    profile["pretrainedWeightsStatus"] = (
-        f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
-        f"(v2 F0: {v2_f0_present} / 6)"
-    )
+    if profile["gpuVendor"] == "none":
+        windows_gpu = _windows_gpu_info()
+        if windows_gpu is not None:
+            profile.update(windows_gpu)
+            if profile["acceleratorBackend"] == "cpu":
+                profile["acceleratorCompatibility"] = (
+                    "GPU detected, but the installed PyTorch runtime uses the CPU; "
+                    "install the CUDA wheel (NVIDIA) or DirectML runtime to use it"
+                )
+    try:
+        inventory = pretrained_inventory()
+        v2_f0_present = sum(
+            1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
+        profile["pretrainedWeightsStatus"] = (
+            f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+            f"(v2 F0: {v2_f0_present} / 6)"
+        )
+    except Exception as error:
+        profile["pretrainedWeightsStatus"] = f"Unavailable: {type(error).__name__}: {error}"
     profile["label"] = f"{platform.system()} · {profile['gpuModel']} · {profile['acceleratorBackend'].upper()}"
     return profile
 
@@ -3726,7 +4888,7 @@ MODULE_DEPENDENCIES = {
     # every conversion/realtime/extraction gate already requires.
     "pytorch-core": ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu", "numpy>=1.26.4,<2",
                      "numba>=0.60,<1", "threadpoolctl>=3.5,<4"],
-    "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"],
+    "cuda-pytorch-wheel": ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124", "numpy>=1.26.4,<2"],
     # The upstream py3.12 engine uses transformers for HuBERT; fairseq and
     # omegaconf are no longer imported. The id is kept for API compatibility.
     "fairseq-core": ["transformers>=4.49.0,<4.50"],
@@ -4436,10 +5598,43 @@ def _stage_torch_swap_result(dependency_id):
                 "replaced while its files are in use)")}}
 
 
+# PyTorch 2.4.1 in this runtime needs numpy 1.x. Several packs installed
+# after it (training toolkit, librosa/av, transformers, onnx, ...) resolve
+# against the newest numpy their metadata allows, and pip happily upgraded
+# numpy to 2.x, breaking verification and the engine. Every pip install
+# therefore carries this as a hard constraint, and a repair explicitly
+# reinstalls the correct numpy instead of leaving the user in an error loop.
+NUMPY_CONSTRAINT = "numpy>=1.26.4,<2"
+
+
+def _pip_constraints_path():
+    path = DATA_DIR / "cache" / "pip-constraints.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(NUMPY_CONSTRAINT + "\n", encoding="utf-8")
+    return path
+
+
+def _specs_with_numpy_guard(specs, installed_numpy, force=False):
+    """Add the correct numpy to the install when it is broken or repairing."""
+    specs = list(specs)
+    if any(spec.startswith("numpy") for spec in specs):
+        return specs
+    broken = bool(installed_numpy) and not _spec_satisfied(
+        installed_numpy, ">=1.26.4,<2")
+    if broken or force:
+        specs.append(NUMPY_CONSTRAINT)
+    return specs
+
+
 def _pip_command(dependency_id, opts, specs, force=False):
     command = [sys.executable, "-m", "pip", "install", "--no-input",
                "--disable-pip-version-check", "--break-system-packages",
-               "--timeout", "120", "--retries", "5"]
+               "--timeout", "120", "--retries", "5",
+               # Explicit: pip config in the Windows profile must not send
+               # the wheel cache back to C: when data lives elsewhere.
+               "--cache-dir", str(DATA_DIR / "cache" / "pip"),
+               # Hard constraint: no pack may upgrade numpy past 1.x.
+               "-c", str(_pip_constraints_path())]
     if force:
         command.append("--force-reinstall")
     # User-controlled index (their pip.ini mirror, an explicit URL or local
@@ -4465,7 +5660,9 @@ def _install_python_packages(dependency_id, event, force=False, options=None):
         raise HTTPException(501, "DirectML runtime is Windows-only")
     opts = _module_install_options(options)
     _ensure_pip()
-    specs = list(MODULE_DEPENDENCIES[dependency_id])
+    specs = _specs_with_numpy_guard(
+        MODULE_DEPENDENCIES[dependency_id],
+        _distribution_version("numpy"), force=force)
     if dependency_id in TORCH_DEPENDENCIES:
         target = TORCH_DEPENDENCIES[dependency_id]
         state = _torch_disk_state()
@@ -4691,12 +5888,26 @@ def verify_dependency(dependency_id, load=True):
     checks = {}
     if dependency_id == "hubert-base":
         # Same destination list the downloader writes to: download and
-        # verification can never point at different folders.
+        # verification can never point at different folders. A registered
+        # official assets folder's hubert_base counts in place too.
         destinations = [dest for _url, dest in _dependency_files("hubert-base")]
-        checks["files"] = _require_files(destinations)
-        for path in destinations:
-            if path.suffix == ".json":
-                json.loads(path.read_text(encoding="utf-8"))
+        candidates = [destinations]
+        root = external_assets_root()
+        if root is not None:
+            candidates.append([root / "hubert_base" / dest.name
+                               for dest in destinations])
+        last_error = None
+        for candidate in candidates:
+            try:
+                checks["files"] = _require_files(candidate)
+                for path in candidate:
+                    if path.suffix == ".json":
+                        json.loads(path.read_text(encoding="utf-8"))
+                break
+            except Exception as error:
+                last_error = error
+        else:
+            raise last_error
     elif dependency_id == ASTRAF0_DEPENDENCY_ID:
         path = astraf0_path()
         checks["astraf0"] = f"AstraF0 0.1.0 checkpoint ({ASTRAF0_SIZE} bytes)"
@@ -4719,8 +5930,10 @@ def verify_dependency(dependency_id, load=True):
         missing = [f"{v['version']}/{v['fileName']}" for v in wanted if not v["present"]]
         if missing:
             raise RuntimeError(
-                f"Missing pretrained files: {missing}; download this dependency or place "
-                "them by hand in assets/pretrained or assets/pretrained_v2/"
+                f"Missing pretrained files: {missing}; download this dependency, "
+                "place them by hand in assets/pretrained or assets/pretrained_v2/, "
+                "or register your official RVC assets folder in Model Workshop "
+                "(Use existing RVC assets) so they are recognised in place"
             )
         mute = ENGINE_DIR / "logs/mute"
         checks["files"] = _require_files([
@@ -4753,6 +5966,19 @@ def verify_dependency(dependency_id, load=True):
                     f"Package '{distribution}' is not installed (module '{name}' is a leftover)"
                 ) from None
             if not _spec_satisfied(version, spec):
+                if distribution == "numpy":
+                    raise RuntimeError(
+                        f"numpy {version} is installed, but this app needs "
+                        "numpy 1.x (>=1.26.4,<2) for its PyTorch 2.4.1 "
+                        "engine; another package upgraded it. Press Repair "
+                        "on this row: it reinstalls the correct numpy 1.x "
+                        "(restart the app afterwards if it asks). / "
+                        f"نسخه‌ی numpy نصب‌شده {version} است، ولی این برنامه "
+                        "برای موتور PyTorch 2.4.1 به numpy نسخه‌ی ۱ "
+                        "(>=1.26.4,<2) نیاز دارد و یک بسته‌ی دیگر آن را "
+                        "ارتقا داده است. دکمه‌ی تعمیر (Repair) همین ردیف را "
+                        "بزن: numpy درست را دوباره نصب می‌کند (اگر خواست، "
+                        "بعدش برنامه را دوباره راه‌اندازی کن).")
                 raise RuntimeError(
                     f"{distribution} {version} is installed but {spec} is required; "
                     "repair this dependency to reinstall it"
@@ -5047,9 +6273,8 @@ RECORDING_EXTENSIONS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
 # minutes. Progress is always computed from the real files on disk.
 VOICE_PROJECTS = {
     "singing": {
-        "expName": "PeDitX-Singing",
-        "titleEn": "PeDitX Singing",
-        "titleFa": "PeDitX خوانندگی",
+        "titleEn": "Singing",
+        "titleFa": "خوانندگی",
         "categories": [
             ("natural", "Natural Singing", "خوانندگی طبیعی"),
             ("low-register", "Low Register", "محدوده‌ی بم"),
@@ -5080,9 +6305,8 @@ VOICE_PROJECTS = {
         ],
     },
     "speaking": {
-        "expName": "PeDitX-Speaking",
-        "titleEn": "PeDitX Speaking",
-        "titleFa": "PeDitX گفتار و دوبله",
+        "titleEn": "Speaking",
+        "titleFa": "گفتار و دوبله",
         "categories": [
             ("natural-speech", "Natural Speech", "صحبت روزمره"),
             ("narration", "Narration", "نریشن"),
@@ -5115,6 +6339,275 @@ VOICE_PROJECTS = {
 VOICE_FULL_TARGET_MIN_SECONDS = 30 * 60
 VOICE_FULL_TARGET_MAX_SECONDS = 45 * 60
 
+# --- Voice profiles ---------------------------------------------------------
+# The app is for everyone, not one singer: each person (or studio client)
+# has a profile with its own Singing and Speaking projects, categories,
+# dataset and final models. Nothing is named after the app author.
+#   profiles.json (in DATA_DIR): [{id, name, slug, createdIso}], active id
+#   recordings: <recordingsRoot>/profiles/<profileId>/<project>/<category>/
+#   experiment/model names: <slug>-singing / <slug>-speaking
+# The slug is fixed at creation (ASCII, safe in engine paths); the display
+# name is free text (Persian welcome) and can be renamed any time. Hundreds
+# of profiles are just folders plus one small JSON list.
+def _profiles_path():
+    return DATA_DIR / "profiles.json"
+_PROFILES_LOCK = threading.RLock()
+
+
+def _profile_slug(name, taken):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
+    if not slug:
+        slug = "voice"
+    base = slug
+    suffix = 2
+    while slug in taken:
+        slug = f"{base}-{suffix}"
+        suffix += 1
+    return slug
+
+
+def _save_profiles(state):
+    path = _profiles_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _load_profiles_state():
+    path = _profiles_path()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if type(data) is dict and isinstance(data.get("profiles"), list) \
+                    and data["profiles"]:
+                return data
+        except (OSError, ValueError):
+            LOGGER.warning("Profiles file unreadable; rebuilding it")
+    return None
+
+
+def _migrate_legacy_recordings(profile):
+    """Move pre-profile takes into the first profile, losing nothing.
+
+    Legacy layout was recordings/<project>/<category>/ (plus unassigned
+    recordings/<category>/). Directories are renamed in place inside the
+    same recordings root and index keys follow; external registered takes
+    keep their files and only gain the profile tag.
+    """
+    root = recordings_root()
+    target_root = root / "profiles" / profile["id"]
+    index = _recordings_index()
+    moved = 0
+    if root.is_dir():
+        for project in VOICE_PROJECTS:
+            source = root / project
+            if source.is_dir():
+                target = target_root / project
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    for child in sorted(source.rglob("*")):
+                        if child.is_file():
+                            dest = target / child.relative_to(source)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            if not dest.exists():
+                                child.rename(dest)
+                                moved += 1
+                else:
+                    source.rename(target)
+                    moved += sum(1 for path in target.rglob("*") if path.is_file())
+        # Unassigned legacy category folders (not profiles/projects/index).
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name not in {"profiles", *VOICE_PROJECTS}:
+                target = target_root / child.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    child.rename(target)
+                    moved += sum(1 for path in target.rglob("*") if path.is_file())
+    # Index keys follow the moved files; every legacy entry belongs to the
+    # first profile.
+    root_text = str(root)
+    new_index = {}
+    for key, meta in index.items():
+        meta = dict(meta)
+        meta.setdefault("profileId", profile["id"])
+        new_key = key
+        for project in VOICE_PROJECTS:
+            old_prefix = str(root / project)
+            if key.startswith(old_prefix + os.sep):
+                new_key = str(target_root / project) + key[len(old_prefix):]
+                break
+        else:
+            if key.startswith(root_text + os.sep) \
+                    and not key.startswith(str(root / "profiles") + os.sep):
+                relative = key[len(root_text) + 1:]
+                if os.sep in relative:
+                    new_key = str(target_root / relative)
+        new_index[new_key] = meta
+    _save_recordings_index(new_index)
+    if moved:
+        LOGGER.info("Legacy recordings migrated into profile %s: %d files",
+                    profile["id"], moved)
+    return moved
+
+
+def _migrate_legacy_voice_names(profile):
+    """Rename legacy PeDitX-* dataset/experiment/model artifacts.
+
+    Best effort and never destructive: an artifact is renamed only when
+    the generic target does not exist yet; anything skipped stays where it
+    is and keeps working under its old name.
+    """
+    renamed = []
+    for project, legacy in (("singing", "PeDitX-Singing"),
+                            ("speaking", "PeDitX-Speaking")):
+        generic = f"{profile['slug']}-{project}"
+        pairs = [
+            (DATA_DIR / "datasets" / legacy, DATA_DIR / "datasets" / generic),
+            (ENGINE_DIR / "logs" / legacy, ENGINE_DIR / "logs" / generic),
+            (ENGINE_DIR / "assets" / "weights" / f"{legacy}.pth",
+             ENGINE_DIR / "assets" / "weights" / f"{generic}.pth"),
+        ]
+        weight_root = Path(CONFIG["weightRoot"]).expanduser()
+        if weight_root.is_absolute():
+            pairs.append((weight_root / f"{legacy}.pth",
+                          weight_root / f"{generic}.pth"))
+        for source, target in pairs:
+            try:
+                if source.exists() and not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    source.rename(target)
+                    renamed.append(f"{source} -> {target}")
+            except OSError as error:
+                LOGGER.warning("Legacy voice artifact not renamed %s: %s",
+                               source, error)
+        # Index files carry the experiment name as a prefix.
+        for folder in (ENGINE_DIR / "assets" / "indices",
+                       Path(CONFIG["indexRoot"]).expanduser()):
+            try:
+                if folder.is_dir():
+                    for path in sorted(folder.glob(f"{legacy}*.index")):
+                        target = folder / (generic + path.name[len(legacy):])
+                        if not target.exists():
+                            path.rename(target)
+                            renamed.append(f"{path} -> {target}")
+            except OSError as error:
+                LOGGER.warning("Legacy index not renamed in %s: %s", folder, error)
+    if renamed:
+        LOGGER.info("Legacy voice artifacts renamed: %s", "; ".join(renamed))
+    return renamed
+
+
+def ensure_profiles():
+    """Load profiles, creating + migrating the first one when needed."""
+    with _PROFILES_LOCK:
+        state = _load_profiles_state()
+        if state is not None:
+            ids = {item["id"] for item in state["profiles"]}
+            if state.get("activeProfileId") not in ids:
+                state["activeProfileId"] = state["profiles"][0]["id"]
+                _save_profiles(state)
+            return state
+        profile = {
+            "id": "profile-1",
+            "name": "My Voice",
+            "slug": _profile_slug("My Voice", set()),
+            "createdIso": utc_now(),
+        }
+        state = {"profiles": [profile], "activeProfileId": profile["id"]}
+        _save_profiles(state)
+        # Existing data (the author's included) becomes this profile's;
+        # the name is generic and renameable in the UI.
+        _migrate_legacy_recordings(profile)
+        _migrate_legacy_voice_names(profile)
+        return state
+
+
+def _profile_by_id(state, profile_id):
+    for profile in state["profiles"]:
+        if profile["id"] == profile_id:
+            return profile
+    return None
+
+
+def resolve_profile(profile_id=""):
+    state = ensure_profiles()
+    wanted = str(profile_id or "").strip() or state["activeProfileId"]
+    profile = _profile_by_id(state, wanted)
+    if profile is None:
+        raise HTTPException(400, f"Unknown voice profile: {wanted}")
+    return profile
+
+
+def profile_exp_name(profile, project):
+    return f"{profile['slug']}-{project}"
+
+
+def list_profiles():
+    state = ensure_profiles()
+    return {
+        "profiles": [
+            {**profile,
+             "singingExpName": profile_exp_name(profile, "singing"),
+             "speakingExpName": profile_exp_name(profile, "speaking")}
+            for profile in state["profiles"]
+        ],
+        "activeProfileId": state["activeProfileId"],
+    }
+
+
+def create_profile(body):
+    params = parse_body({"name": str}, body)
+    name = params["name"].strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "Profile name must be 1-80 characters")
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        taken = {item["slug"] for item in state["profiles"]}
+        numbers = [int(item["id"].split("-")[-1]) for item in state["profiles"]
+                   if item["id"].startswith("profile-")
+                   and item["id"].split("-")[-1].isdigit()]
+        profile = {
+            "id": f"profile-{max(numbers, default=0) + 1}",
+            "name": name,
+            "slug": _profile_slug(name, taken),
+            "createdIso": utc_now(),
+        }
+        state["profiles"].append(profile)
+        state["activeProfileId"] = profile["id"]
+        _save_profiles(state)
+    LOGGER.info("Voice profile created: %s (%s)", profile["name"], profile["id"])
+    return {**list_profiles(), "profile": profile}
+
+
+def rename_profile(body):
+    params = parse_body({"id": str, "name": str}, body)
+    name = params["name"].strip()
+    if not name or len(name) > 80:
+        raise HTTPException(400, "Profile name must be 1-80 characters")
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        profile = _profile_by_id(state, params["id"].strip())
+        if profile is None:
+            raise HTTPException(400, f"Unknown voice profile: {params['id']}")
+        # Display name only: slug/id (and therefore existing datasets and
+        # models) stay stable, so renaming never orphans trained work.
+        profile["name"] = name
+        _save_profiles(state)
+    return {**list_profiles(), "profile": profile}
+
+
+def set_active_profile(body):
+    params = parse_body({"id": str}, body)
+    with _PROFILES_LOCK:
+        state = ensure_profiles()
+        if _profile_by_id(state, params["id"].strip()) is None:
+            raise HTTPException(400, f"Unknown voice profile: {params['id']}")
+        state["activeProfileId"] = params["id"].strip()
+        _save_profiles(state)
+    return list_profiles()
+
 
 def valid_voice_project(value):
     project = str(value or "").strip().lower()
@@ -5133,8 +6626,24 @@ def _recording_project_of(path, meta):
         parts = path.relative_to(recordings_root()).parts
     except ValueError:
         return ""
+    # profiles/<id>/<project>/<category>/file
+    if len(parts) >= 4 and parts[0] == "profiles" and parts[2] in VOICE_PROJECTS:
+        return parts[2]
     if len(parts) >= 3 and parts[0] in VOICE_PROJECTS:
         return parts[0]
+    return ""
+
+
+def _recording_profile_of(path, meta):
+    profile_id = str(meta.get("profileId") or "").strip()
+    if profile_id:
+        return profile_id
+    try:
+        parts = path.relative_to(recordings_root()).parts
+    except ValueError:
+        return ""
+    if len(parts) >= 3 and parts[0] == "profiles":
+        return parts[1]
     return ""
 
 
@@ -5185,7 +6694,7 @@ def _recording_duration_seconds(path):
     return duration
 
 
-def _voice_projects_summary(recordings):
+def _voice_projects_summary(recordings, profile):
     summary = []
     for project_id, spec in VOICE_PROJECTS.items():
         mine = [item for item in recordings if item["project"] == project_id]
@@ -5209,8 +6718,9 @@ def _voice_projects_summary(recordings):
                 "done": seconds >= target,
             })
         summary.append({
-            "id": project_id, "expName": spec["expName"],
-            "titleEn": spec["titleEn"], "titleFa": spec["titleFa"],
+            "id": project_id, "expName": profile_exp_name(profile, project_id),
+            "titleEn": f"{profile['name']} — {spec['titleEn']}",
+            "titleFa": f"{profile['name']} — {spec['titleFa']}",
             "count": len(mine),
             "totalSeconds": round(sum(item["durationSeconds"] or 0 for item in mine), 1),
             "selectedSeconds": round(sum(
@@ -5278,7 +6788,9 @@ def valid_category(value):
 
 def save_recording(body):
     params = parse_body({"category": str, "tags": str, "format": str,
-                         "audioBase64": str, "project": str}, body)
+                         "audioBase64": str, "project": str,
+                         "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     project = valid_voice_project(params["project"])
     category = valid_category(params["category"])
     extension = "." + params["format"].strip().lower().lstrip(".")
@@ -5290,9 +6802,11 @@ def save_recording(body):
         raise HTTPException(400, "audioBase64 is not valid base64") from error
     if not audio or len(audio) > 100 * 1024 * 1024:
         raise HTTPException(400, "Recording is empty or larger than 100 MB")
-    # Template projects keep their own tree (recordings/singing/<category>)
-    # so a singing take can never silently land in the speaking dataset.
-    folder = recordings_root() / project / category if project else recordings_root() / category
+    # Each profile keeps its own tree
+    # (recordings/profiles/<id>/<project>/<category>) so one person's
+    # takes can never land in another profile's dataset.
+    base = recordings_root() / "profiles" / profile["id"]
+    folder = base / project / category if project else base / category
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = folder / f"take-{stamp}-{uuid.uuid4().hex[:6]}{extension}"
@@ -5300,16 +6814,19 @@ def save_recording(body):
     index = _recordings_index()
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index[str(path)] = {"category": category, "tags": tags, "selected": False,
-                        "project": project, "createdIso": utc_now()}
+                        "project": project, "profileId": profile["id"],
+                        "createdIso": utc_now()}
     _save_recordings_index(index)
-    LOGGER.info("Recording saved: %s (%d bytes, project %s, category %s)",
-                path, len(audio), project or "-", category)
+    LOGGER.info("Recording saved: %s (%d bytes, profile %s, project %s, category %s)",
+                path, len(audio), profile["id"], project or "-", category)
     return {"path": str(path), "category": category, "tags": tags,
-            "project": project, "sizeBytes": len(audio),
+            "project": project, "profileId": profile["id"],
+            "sizeBytes": len(audio),
             "durationSeconds": _recording_duration_seconds(path)}
 
 
-def list_recordings():
+def list_recordings(profile_id=""):
+    profile = resolve_profile(profile_id)
     index = _recordings_index()
     recordings = []
     root = recordings_root()
@@ -5321,6 +6838,7 @@ def list_recordings():
                     "path": str(path), "fileName": path.name,
                     "category": meta.get("category", path.parent.name),
                     "project": _recording_project_of(path, meta),
+                    "profileId": _recording_profile_of(path, meta),
                     "tags": meta.get("tags", []),
                     "selected": bool(meta.get("selected", False)),
                     "createdIso": meta.get("createdIso", ""),
@@ -5341,6 +6859,7 @@ def list_recordings():
             "path": str(path), "fileName": path.name,
             "category": meta.get("category", path.parent.name),
             "project": _recording_project_of(path, meta),
+            "profileId": _recording_profile_of(path, meta),
             "tags": meta.get("tags", []),
             "selected": bool(meta.get("selected", False)),
             "createdIso": meta.get("createdIso", ""),
@@ -5348,10 +6867,14 @@ def list_recordings():
             "durationSeconds": _recording_duration_seconds(path),
             "external": True,
         })
+    # One profile at a time: other people's takes never appear here.
+    recordings = [item for item in recordings
+                  if item["profileId"] == profile["id"]]
     categories = sorted({item["category"] for item in recordings})
     return {"recordings": recordings, "categories": categories,
             "selectedCount": sum(1 for item in recordings if item["selected"]),
-            "projects": _voice_projects_summary(recordings),
+            "projects": _voice_projects_summary(recordings, profile),
+            "profile": profile,
             "recordingsRoot": str(root)}
 
 
@@ -5394,7 +6917,9 @@ def update_recording(body):
     tags = [tag.strip() for tag in params["tags"].split(",") if tag.strip()]
     index = _recordings_index()
     meta = index.pop(str(path), {})
-    folder = recordings_root() / project / category if project else recordings_root() / category
+    profile = resolve_profile(_recording_profile_of(path, meta))
+    base = recordings_root() / "profiles" / profile["id"]
+    folder = base / project / category if project else base / category
     if meta.get("external"):
         # Registered in place: only the label changes, the file never moves.
         folder = path.parent
@@ -5405,12 +6930,13 @@ def update_recording(body):
             target = folder / f"{path.stem}-{uuid.uuid4().hex[:6]}{path.suffix}"
         path.rename(target)
         path = target
-    meta.update({"category": category, "tags": tags, "project": project})
+    meta.update({"category": category, "tags": tags, "project": project,
+                 "profileId": profile["id"]})
     meta.setdefault("selected", False)
     index[str(path)] = meta
     _save_recordings_index(index)
     return {"path": str(path), "category": category, "tags": tags,
-            "project": project}
+            "project": project, "profileId": profile["id"]}
 
 
 def send_recordings_to_dataset(body):
@@ -5421,14 +6947,15 @@ def send_recordings_to_dataset(body):
     both projects is refused instead of silently mixing them.
     """
     params = parse_body({"expName": str, "category": str, "project": str,
-                         "allProject": bool}, body)
+                         "allProject": bool, "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     project = valid_voice_project(params["project"])
     # Validation order is fixed: first the singing/speaking mix check,
     # then the experiment-name check, then the empty-selection check.
     # When singing and speaking takes are mixed, that is the real problem
     # the user must see, even if the experiment name is also invalid; and
     # an invalid experiment name is reported before an empty selection.
-    listing = list_recordings()["recordings"]
+    listing = list_recordings(profile["id"])["recordings"]
     if params["allProject"]:
         if not project:
             raise HTTPException(
@@ -5451,11 +6978,11 @@ def send_recordings_to_dataset(body):
         raise HTTPException(
             400,
             "Singing and speaking takes are selected together. They are two "
-            "separate models (PeDitX-Singing and PeDitX-Speaking) and must "
+            "separate models (Singing and Speaking) and must "
             "never share one dataset; send each project separately.")
     exp_raw = params["expName"].strip()
     if not exp_raw and project:
-        exp_raw = VOICE_PROJECTS[project]["expName"]
+        exp_raw = profile_exp_name(profile, project)
     try:
         exp_name = valid_name(exp_raw, "expName")
     except HTTPException:
@@ -5488,7 +7015,7 @@ def send_recordings_to_dataset(body):
         copied.append(str(target))
     LOGGER.info("Dataset %s: %d recordings copied to %s", exp_name, len(copied), dataset_dir)
     return {"expName": exp_name, "datasetDir": str(dataset_dir), "copied": copied,
-            "format": "wav", "project": project,
+            "format": "wav", "project": project, "profileId": profile["id"],
             "totalSeconds": round(sum(
                 item["durationSeconds"] or 0 for item in chosen), 1)}
 
@@ -5620,7 +7147,8 @@ def import_recordings(body):
     path. Every file is reported as imported or skipped with a reason.
     """
     params = parse_body({"paths": list, "project": str, "category": str,
-                         "mode": str}, body)
+                         "mode": str, "profileId": str}, body)
+    profile = resolve_profile(params["profileId"])
     fallback_project = valid_voice_project(params["project"])
     fallback_category = params["category"].strip()
     mode = params["mode"].strip().lower()
@@ -5669,13 +7197,14 @@ def import_recordings(body):
                 continue
             index[str(path)] = {"category": category, "tags": [],
                                 "selected": False, "project": project,
+                                "profileId": profile["id"],
                                 "external": True, "createdIso": utc_now()}
             imported.append({"source": str(path), "path": str(path),
                              "project": project, "category": category,
                              "mode": mode})
             continue
-        folder = (recordings_root() / project / category if project
-                  else recordings_root() / category)
+        base = recordings_root() / "profiles" / profile["id"]
+        folder = base / project / category if project else base / category
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / path.name
         if target.exists() and target.stat().st_size == path.stat().st_size:
@@ -5687,6 +7216,7 @@ def import_recordings(body):
         shutil.copy2(path, target)
         index[str(target)] = {"category": category, "tags": [],
                               "selected": False, "project": project,
+                              "profileId": profile["id"],
                               "createdIso": utc_now()}
         imported.append({"source": str(path), "path": str(target),
                          "project": project, "category": category,
@@ -5695,12 +7225,35 @@ def import_recordings(body):
     LOGGER.info("Recordings import (%s): %d imported, %d skipped",
                 mode, len(imported), len(skipped))
     return {"imported": imported, "skipped": skipped, "mode": mode,
+            "profileId": profile["id"],
             "recordingsRoot": str(recordings_root())}
 
 
+@app.get("/api/profiles")
+def profiles_list():
+    return envelope("profiles.list", "Voice profiles listed", list_profiles())
+
+
+@app.post("/api/profiles")
+def profiles_create(body: dict):
+    return envelope("profiles.create", "Voice profile created", create_profile(body))
+
+
+@app.post("/api/profiles/rename")
+def profiles_rename(body: dict):
+    return envelope("profiles.rename", "Voice profile renamed", rename_profile(body))
+
+
+@app.post("/api/profiles/active")
+def profiles_active(body: dict):
+    return envelope("profiles.active", "Active voice profile set",
+                    set_active_profile(body))
+
+
 @app.get("/api/recordings")
-def recordings_list():
-    return envelope("recordings.list", "Recordings listed", list_recordings())
+def recordings_list(profileId: str = ""):
+    return envelope("recordings.list", "Recordings listed",
+                    list_recordings(profileId))
 
 
 @app.post("/api/recordings")

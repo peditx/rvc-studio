@@ -95,3 +95,19 @@ input[type="range"].studio-slider::-moz-range-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(161, 161, 170, 0.4);
 }
+
+/* Native dropdowns must follow the app theme: without color-scheme the
+   opened option list renders white in dark mode. */
+.dark {
+  color-scheme: dark;
+}
+
+.dark select option {
+  background-color: #17171C;
+  color: #F4F4F5;
+}
+
+select option {
+  background-color: #FFFFFF;
+  color: #18181B;
+}

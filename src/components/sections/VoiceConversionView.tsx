@@ -212,9 +212,26 @@ export function VoiceConversionView({
   const handleRefreshModels = async () => {
     const res = await rvcBackendBridge.refreshModelInventory();
     const payload = res.payloadPreview as {models?: ModelInventoryEntry[]} | undefined;
-    if (res.accepted) setModels(payload?.models ?? []);
+    if (res.accepted) {
+      const found = payload?.models ?? [];
+      setModels(found);
+      // Auto-select the newest ready clone (model + its index) so the user
+      // never has to hunt for the files training just produced.
+      const ready = found.find((model) => model.associatedIndexPath) ?? found[0];
+      if (ready) {
+        setSingle((current) => current.modelPath ? current
+          : {...current, modelPath: ready.filePath, indexPath: ready.associatedIndexPath || current.indexPath});
+        setBatch((current) => current.modelPath ? current
+          : {...current, modelPath: ready.filePath, indexPath: ready.associatedIndexPath || current.indexPath});
+      }
+    }
     onBridgeReceipt(res);
   };
+
+  useEffect(() => {
+    void handleRefreshModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const result = singleTask?.result as {outputPath?: string} | undefined;

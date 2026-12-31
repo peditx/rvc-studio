@@ -2,6 +2,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {getGlobalLocaleSnapshot} from '../i18n/translations';
 import {
   BatchConversionParams,
+  DatasetInspection,
   DatasetPrepParams,
   DependencyProgressPayload,
   DependencyStatusMap,
@@ -18,6 +19,7 @@ import {
   RealtimeSessionStatus,
   SystemProfile,
   TaskInfo,
+  TrainingMemoryPlan,
   TrainingParams,
   Uvr5ModelStatus,
   Uvr5Params,
@@ -184,6 +186,8 @@ export const rvcBackendBridge = {
     dispatch('ckpt.rename', '/api/models/rename', {modelPath, newName}),
   importModel: (sourcePath: string, name: string, indexPath: string) =>
     dispatch('ckpt.import', '/api/models/import', {sourcePath, name, indexPath}),
+  registerAssets: (paths: string[]) =>
+    dispatch('assets.register', '/api/assets/register', {paths}),
   runSingleVoiceConversion: (params: VoiceConversionParams) =>
     dispatch('inference.single', '/api/inference/convert', params),
   runBatchVoiceConversion: (params: BatchConversionParams) =>
@@ -232,10 +236,18 @@ export const rvcBackendBridge = {
   runFinalMix: (params: FinalMixParams) => dispatch('mix.final', '/api/mix', params),
   cancelFinalMix: () => dispatch('mix.final.cancel', '/api/mix/cancel', {}),
 
+  inspectTrainingDataset: (trainsetDir: string, trainingMode: string) =>
+    dispatch<DatasetInspection>(
+      'train.dataset_inspect',
+      '/api/training/dataset-inspect',
+      {trainsetDir, trainingMode},
+    ),
   preprocessDataset: (params: DatasetPrepParams) =>
     dispatch('train.preprocess', '/api/training/preprocess', params),
   extractFeatures: (params: FeatureExtractionParams) =>
     dispatch('train.extract', '/api/training/extract', params),
+  trainingMemoryPlan: (sampleRate: string, version: string, gpus: string) =>
+    dispatch<TrainingMemoryPlan>('train.memory_plan', '/api/training/memory-plan', {sampleRate, version, gpus}),
   startTraining: (params: TrainingParams) =>
     dispatch('train.start', '/api/training/start', params),
   oneClickTraining: (params: OneClickTrainingParams) =>
@@ -254,21 +266,30 @@ export const rvcBackendBridge = {
   inspectModelMetadata: (modelPath: string) =>
     dispatch('ckpt.inspect', '/api/models/inspect', {modelPath}),
 
-  listRecordings: () => dispatch('recordings.list', '/api/recordings', undefined, 'GET'),
-  saveRecording: (category: string, tags: string, format: string, audioBase64: string, project: string) =>
-    dispatch('recordings.save', '/api/recordings', {category, tags, format, audioBase64, project}),
+  listProfiles: () => dispatch('profiles.list', '/api/profiles', undefined, 'GET'),
+  createProfile: (name: string) =>
+    dispatch('profiles.create', '/api/profiles', {name}),
+  renameProfile: (id: string, name: string) =>
+    dispatch('profiles.rename', '/api/profiles/rename', {id, name}),
+  setActiveProfile: (id: string) =>
+    dispatch('profiles.active', '/api/profiles/active', {id}),
+
+  listRecordings: (profileId = '') =>
+    dispatch('recordings.list', `/api/recordings?profileId=${encodeURIComponent(profileId)}`, undefined, 'GET'),
+  saveRecording: (category: string, tags: string, format: string, audioBase64: string, project: string, profileId = '') =>
+    dispatch('recordings.save', '/api/recordings', {category, tags, format, audioBase64, project, profileId}),
   selectRecording: (path: string, selected: boolean) =>
     dispatch('recordings.select', '/api/recordings/select', {path, selected}),
   deleteRecording: (path: string) =>
     dispatch('recordings.delete', '/api/recordings/delete', {path}),
   updateRecording: (path: string, category: string, tags: string, project: string) =>
     dispatch('recordings.update', '/api/recordings/update', {path, category, tags, project}),
-  sendRecordingsToDataset: (expName: string, category: string, project: string, allProject: boolean) =>
-    dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category, project, allProject}),
+  sendRecordingsToDataset: (expName: string, category: string, project: string, allProject: boolean, profileId = '') =>
+    dispatch('recordings.dataset', '/api/recordings/send-to-dataset', {expName, category, project, allProject, profileId}),
   changeRecordingsRoot: (path: string, moveExisting: boolean) =>
     dispatch('recordings.root', '/api/recordings/root', {path, moveExisting}),
-  importRecordings: (paths: string[], project: string, category: string, mode: string) =>
-    dispatch('recordings.import', '/api/recordings/import', {paths, project, category, mode}),
+  importRecordings: (paths: string[], project: string, category: string, mode: string, profileId = '') =>
+    dispatch('recordings.import', '/api/recordings/import', {paths, project, category, mode, profileId}),
 
   loadGlobalConfig: () => dispatch<GlobalConfigParams>('config.load', '/api/config', undefined, 'GET'),
   saveGlobalConfig: (params: GlobalConfigParams) =>

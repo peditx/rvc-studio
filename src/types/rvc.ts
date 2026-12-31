@@ -153,6 +153,21 @@ export interface Uvr5ModelStatus {
 
 export type TrainingMode = 'single' | 'multi';
 
+export interface DatasetInspection {
+  trainsetDir: string;
+  trainingMode: TrainingMode;
+  ready: boolean;
+  fileCount: number;
+  totalSeconds: number;
+  durationKnownCount: number;
+  unknownDurationCount: number;
+  nestedAudioCount: number;
+  ignoredFileCount: number;
+  emptyAudioCount: number;
+  messageEn: string;
+  messageFa: string;
+}
+
 export interface DatasetPrepParams {
   expName: string;
   sampleRate: RvcSampleRate;
@@ -172,6 +187,18 @@ export interface FeatureExtractionParams {
   gpuIndices: string;
 }
 
+export interface TrainingMemoryPlan {
+  mode: 'auto' | 'manual';
+  batchSize: number;
+  cacheDataInGpu: boolean;
+  halfPrecision: boolean;
+  gpuModel?: string;
+  vramTotalGiB?: number | null;
+  vramFreeGiB?: number | null;
+  messageEn: string;
+  messageFa: string;
+}
+
 export interface TrainingParams {
   expName: string;
   sampleRate: RvcSampleRate;
@@ -182,6 +209,8 @@ export interface TrainingParams {
   saveEveryEpoch: number;
   batchSize: number;
   cacheDataInGpu: boolean;
+  memoryMode: 'auto' | 'manual';
+  halfPrecision: boolean;
   saveOnlyLatest: boolean;
   saveEveryWeights: boolean;
   pretrainedGPath: string;
@@ -208,6 +237,8 @@ export interface OneClickTrainingParams {
   saveEveryEpoch: number;
   batchSize: number;
   cacheDataInGpu: boolean;
+  memoryMode: 'auto' | 'manual';
+  halfPrecision: boolean;
   saveOnlyLatest: boolean;
   saveEveryWeights: boolean;
   pretrainedGPath: string;
@@ -324,6 +355,7 @@ export interface GlobalConfigParams {
   indexRoot: string;
   downloadRoot: string;
   recordingsRoot: string;
+  assetsRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
 }
@@ -332,7 +364,7 @@ export interface GlobalConfigParams {
 
 export type OperatingSystem = 'windows' | 'unprobed';
 export type CpuArch = 'x86_64' | 'arm64' | 'unprobed';
-export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unprobed';
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unknown' | 'unprobed';
 export type AcceleratorBackend = 'cuda' | 'directml' | 'cpu' | 'unprobed';
 
 export interface SystemProfile {
@@ -451,6 +483,12 @@ export interface TaskInfo {
   outputs?: string[];
   progress?: TaskProgress;
   result?: Record<string, unknown> | null;
+  messageEn?: string;
+  messageFa?: string;
+  errorKind?: string;
+  currentBatchSize?: number | null;
+  suggestedBatchSize?: number | null;
+  trainingMemory?: TrainingMemoryPlan | null;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;
@@ -492,11 +530,21 @@ export interface DependencyRuntimeView {
   errorDetails?: string;
 }
 
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  slug: string;
+  createdIso: string;
+  singingExpName: string;
+  speakingExpName: string;
+}
+
 export interface RecordingEntry {
   path: string;
   fileName: string;
   category: string;
   project: string;
+  profileId: string;
   tags: string[];
   selected: boolean;
   createdIso: string;

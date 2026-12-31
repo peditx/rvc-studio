@@ -47,6 +47,9 @@ interface SystemDependenciesViewProps {
   activeProfile: SystemProfile;
   dependencyStatuses: import('../../types/rvc').DependencyStatusMap;
   onBridgeReceipt: (receipt: BridgeDispatchResult) => void;
+  probeState?: 'idle' | 'running' | 'done' | 'failed';
+  probeError?: string;
+  onProbe?: () => Promise<void> | void;
 }
 
 const FEATURE_FILTER_OPTIONS: Array<'All Features' | RvcFeatureTag> = [
@@ -66,6 +69,9 @@ export function SystemDependenciesView({
   activeProfile,
   dependencyStatuses,
   onBridgeReceipt,
+  probeState = 'idle',
+  probeError = '',
+  onProbe,
 }: SystemDependenciesViewProps) {
   const {locale, tr} = useI18n();
   const [selectedCategory, setSelectedCategory] = useState<'All' | DependencyCategory>('All');
@@ -157,6 +163,10 @@ export function SystemDependenciesView({
   }, [evaluatedDependencies]);
 
   const handleProbe = async () => {
+    if (onProbe) {
+      await onProbe();
+      return;
+    }
     const res = await rvcBackendBridge.probeSystemEnvironment();
     onBridgeReceipt(res);
   };
@@ -273,10 +283,15 @@ export function SystemDependenciesView({
           <button
             type="button"
             onClick={handleProbe}
-            className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            disabled={probeState === 'running'}
+            className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{tr('Run System Probe', 'اسکن سخت‌افزار سیستم')}</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${probeState === 'running' ? 'animate-spin' : ''}`} />
+            <span>
+              {probeState === 'running'
+                ? tr('Detecting hardware…', 'در حال شناسایی سخت‌افزار…')
+                : tr('Refresh System Probe', 'تازه‌کردن اسکن سخت‌افزار')}
+            </span>
           </button>
         }
       />
@@ -295,13 +310,38 @@ export function SystemDependenciesView({
             </div>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
               {tr(
-                'Dependency states below come from the local backend check of this machine. Run System Probe to refresh the hardware data.',
-                'وضعیت وابستگی‌های زیر از بررسی بک‌اند محلی همین دستگاه می‌آید. برای تازه‌کردن داده سخت‌افزار، اسکن سیستم را اجرا کنید.'
+                'Hardware is detected automatically when the app opens; dependency states below come from the local backend check of this machine.',
+                'سخت‌افزار هنگام بازشدن برنامه خودکار شناسایی می‌شود؛ وضعیت وابستگی‌های زیر از بررسی بک‌اند محلی همین دستگاه می‌آید.'
               )}
             </p>
           </div>
 
         </div>
+        {probeState === 'running' && (
+          <p role="status" className="text-xs text-zinc-600 dark:text-zinc-300">
+            {tr(
+              'Detecting CPU, RAM, GPU, accelerator, Python/PyTorch, FFmpeg and pretrained weights…',
+              'در حال شناسایی پردازنده، حافظه، کارت گرافیک، شتاب‌دهنده، پایتون/PyTorch، FFmpeg و وزن‌های آماده…'
+            )}
+          </p>
+        )}
+        {probeState === 'failed' && (
+          <div role="alert" className="rounded-md border border-red-500/50 bg-red-50 dark:bg-[#1d0f0f] p-3 text-xs space-y-2">
+            <p className="font-semibold text-red-800 dark:text-red-200">
+              {tr('Hardware detection failed', 'شناسایی سخت‌افزار ناموفق بود')}
+            </p>
+            <p dir="ltr" className="font-mono break-words text-red-700 dark:text-red-300">
+              {probeError || tr('The backend did not answer the system probe.', 'بک‌اند به اسکن سیستم پاسخ نداد.')}
+            </p>
+            <button
+              type="button"
+              onClick={handleProbe}
+              className="h-8 px-3 rounded-md border border-red-500/50 text-xs font-semibold text-red-800 dark:text-red-200"
+            >
+              {tr('Try again', 'دوباره تلاش کن')}
+            </button>
+          </div>
+        )}
       </div>
 
       <section aria-label={tr('Detected System Environment', 'محیط سخت‌افزاری سیستم')} className="space-y-3">
@@ -483,12 +523,19 @@ export function SystemDependenciesView({
           {installProgress && <p dir="ltr" className="text-[11px] font-mono text-zinc-600 dark:text-zinc-300">{installProgress}</p>}
         </div>
 
-        {!activeProfile.isProbed && (
+        {!activeProfile.isProbed && probeState !== 'failed' && (
         <Phase1ReadinessNote
-            message={tr(
-              'Run System Probe to inspect this machine. Dependency buttons call the local backend; unsupported runtime changes return an explicit error.',
-              'برای بررسی همین دستگاه، اسکن سیستم را اجرا کنید. دکمه‌های وابستگی Backend محلی را فراخوانی می‌کنند و تغییرات پشتیبانی‌نشده خطای صریح می‌دهند.'
-            )}
+            message={
+              probeState === 'running'
+                ? tr(
+                    'Detecting this machine automatically…',
+                    'این دستگاه به‌صورت خودکار در حال شناسایی است…'
+                  )
+                : tr(
+                    'Hardware detection starts automatically; if it does not finish, use Refresh System Probe above. Dependency buttons call the local backend; unsupported runtime changes return an explicit error.',
+                    'شناسایی سخت‌افزار خودکار شروع می‌شود؛ اگر تمام نشد، از «تازه‌کردن اسکن سخت‌افزار» در بالا استفاده کنید. دکمه‌های وابستگی Backend محلی را فراخوانی می‌کنند و تغییرات پشتیبانی‌نشده خطای صریح می‌دهند.'
+                  )
+            }
           />
         )}
       </>

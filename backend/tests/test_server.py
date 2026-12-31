@@ -73,10 +73,12 @@ import server
 class AdapterTests(unittest.TestCase):
     def setUp(self):
         self.old_engine = server.ENGINE_DIR
+        self.old_data_dir = server.DATA_DIR
         self.old_config = server.CONFIG.copy()
 
     def tearDown(self):
         server.ENGINE_DIR = self.old_engine
+        server.DATA_DIR = self.old_data_dir
         server.CONFIG = self.old_config
         server.apply_config(server.CONFIG)
 
@@ -165,6 +167,7 @@ class AdapterTests(unittest.TestCase):
             root = Path(temporary)
             trainset = root / "dataset"
             trainset.mkdir()
+            (trainset / "take.wav").write_bytes(b"wav")
             server.ENGINE_DIR = root / "engine"
             params = {
                 "expName": "voice", "sampleRate": "48k", "version": "v2", "ifF0": True,
@@ -178,6 +181,60 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("shell=True", " ".join(command))
             with self.assertRaises(server.HTTPException):
                 server.preprocess_command(dict(params, normalizeLoudness=False))
+
+    def test_empty_or_nested_dataset_fails_before_preprocess(self):
+        # Real Windows failure: E:\AI\Model\test had no top-level audio,
+        # upstream reported Pending: 0 / Success: 0 and the job failed
+        # ambiguously. The exact folder set is now checked up front.
+        import wave as wave_module
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            trainset = root / "test"
+            nested = trainset / "singing"
+            nested.mkdir(parents=True)
+            with wave_module.open(str(nested / "take.wav"), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(48000)
+                handle.writeframes(b"\x01\x00" * 48000)
+            summary = server.inspect_training_dataset(str(trainset), "single")
+            self.assertFalse(summary["ready"])
+            self.assertEqual(summary["fileCount"], 0)
+            self.assertEqual(summary["nestedAudioCount"], 1)
+            self.assertIn("Dataset is empty", summary["messageEn"])
+            self.assertIn("دیتاست برای آماده‌سازی خالی است", summary["messageFa"])
+            params = {
+                "expName": "my-voice-singing", "sampleRate": "40k",
+                "version": "v2", "ifF0": True, "trainsetDir": str(trainset),
+                "cpuProcesses": 8, "normalizeLoudness": True,
+                "maxSliceSeconds": 3.7, "trainingMode": "single",
+            }
+            with self.assertRaises(server.HTTPException) as caught:
+                server.preprocess_command(params)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("approved takes", caught.exception.detail)
+            self.assertIn("برداشت‌های تأییدشده", caught.exception.detail)
+            self.assertFalse((server.ENGINE_DIR / "logs/my-voice-singing").exists())
+
+            # The inner folder is the correct manual choice and reports
+            # its real file count and measured duration before starting.
+            ready = server.inspect_training_dataset(str(nested), "single")
+            self.assertTrue(ready["ready"])
+            self.assertEqual(ready["fileCount"], 1)
+            self.assertEqual(ready["totalSeconds"], 1.0)
+            self.assertEqual(ready["durationKnownCount"], 1)
+
+    def test_zero_preprocess_success_is_translated_readably(self):
+        log = ("[Data slicing] Started\n"
+               "[Data slicing] Pending: 0 | Processes: 1\n"
+               "[Data slicing] Worker completed | Success: 0 | Failed: 0\n"
+               "[Data slicing] Completed\n")
+        messages = server._zero_preprocess_success_messages(log)
+        self.assertIn("no usable slices (Success: 0)", messages["messageEn"])
+        self.assertIn("هیچ برش قابل استفاده‌ای نساخت", messages["messageFa"])
+        self.assertIsNone(server._zero_preprocess_success_messages(
+            "[Data slicing] Worker completed | Success: 2 | Failed: 0"))
 
     def test_feature_commands_use_astraf0_exp_dir_form(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -210,7 +267,8 @@ class AdapterTests(unittest.TestCase):
         params = {
             "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
             "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
-            "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+            "cacheDataInGpu": False, "memoryMode": "manual", "halfPrecision": True,
+            "saveOnlyLatest": True, "saveEveryWeights": True,
             "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
         }
         with mock.patch.object(server, "prepare_training", return_value=Path("/tmp/voice")):
@@ -221,6 +279,51 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(command[command.index("-c") + 1], "0")
         self.assertEqual(command[command.index("-l") + 1], "1")
         self.assertEqual(command[command.index("-g") + 1], "")
+
+    def test_training_memory_is_auto_detected_from_free_vram(self):
+        # Real Windows failure: fixed batch 8 died with CUDA OOM in epoch 1.
+        # The user must not guess: batch/cache/half come from measured VRAM.
+        small = {"gpuModel": "RTX Small", "vramTotalGiB": 8.0,
+                 "vramFreeGiB": 7.0, "computeCapability": "8.6", "source": "test"}
+        with mock.patch.object(server, "_gpu_memory_info", return_value=small):
+            plan = server.training_memory_plan("40k", "v2", "0")
+        self.assertEqual(plan["batchSize"], 3)
+        self.assertFalse(plan["cacheDataInGpu"])
+        self.assertTrue(plan["halfPrecision"])
+        self.assertIn("Detected automatically", plan["messageEn"])
+        self.assertIn("خودکار", plan["messageFa"])
+        large = dict(small, gpuModel="RTX Large", vramTotalGiB=24.0, vramFreeGiB=22.0)
+        with mock.patch.object(server, "_gpu_memory_info", return_value=large):
+            self.assertEqual(server.training_memory_plan("40k", "v2", "")["batchSize"], 12)
+            self.assertEqual(server.training_memory_plan("48k", "v2", "")["batchSize"], 9)
+        with mock.patch.object(server, "_gpu_memory_info", return_value=None):
+            cpu = server.training_memory_plan("40k", "v2", "")
+        self.assertEqual((cpu["batchSize"], cpu["cacheDataInGpu"], cpu["halfPrecision"]),
+                         (2, False, False))
+        # Auto mode overrides whatever stale manual values the UI sent.
+        params = {"sampleRate": "40k", "version": "v2", "gpus": "0",
+                  "batchSize": 8, "cacheDataInGpu": True, "halfPrecision": False,
+                  "memoryMode": "auto"}
+        with mock.patch.object(server, "_gpu_memory_info", return_value=small):
+            server._resolve_training_memory(params)
+        self.assertEqual((params["batchSize"], params["cacheDataInGpu"],
+                          params["halfPrecision"]), (3, False, True))
+
+    def test_cuda_oom_is_translated_with_retry_batch(self):
+        log = ("$ ['python', 'train/train.py', '-bs', '8']\n"
+               "Training epoch: 1 [0%]\n"
+               "Traceback (most recent call last):\n"
+               "  File \"train.py\", line 509, in train_and_evaluate\n"
+               "RuntimeError: CUDA error: out of memory\n")
+        messages = server._cuda_oom_messages(log, 8)
+        self.assertEqual(messages["errorKind"], "cuda_oom")
+        self.assertEqual(messages["suggestedBatchSize"], 4)
+        self.assertIn("Retry with batch size 4", messages["messageEn"])
+        self.assertIn("تلاش دوباره", messages["messageFa"])
+        tail = server._readable_task_log_tail(log, messages)
+        self.assertNotIn("Traceback", tail)
+        self.assertIsNone(server._cuda_oom_messages("Training epoch: 2 [10%]", 8))
+        self.assertEqual(server._cuda_oom_messages(log, 1)["suggestedBatchSize"], 1)
 
     def test_popen_never_uses_shell_and_uses_engine_cwd(self):
         process = mock.Mock()
@@ -402,9 +505,13 @@ class AdapterTests(unittest.TestCase):
         # not an unsupported id anymore.
         self.assertIn("cuda-pytorch-wheel", server.MODULE_DEPENDENCIES)
         self.assertNotIn("cuda-pytorch-wheel", server.UNSUPPORTED_DEPENDENCIES)
+        # The explicit numpy spec is part of the CUDA install on purpose:
+        # without it pip can pull numpy 2.x alongside torch 2.4.1 and break
+        # the runtime, so the pin must stay visible in the package list.
         self.assertEqual(
             server.MODULE_DEPENDENCIES["cuda-pytorch-wheel"],
-            ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124"])
+            ["torch==2.4.1+cu124", "torchaudio==2.4.1+cu124",
+             "numpy>=1.26.4,<2"])
         self.assertEqual(server.MODULE_INDEX_URLS["cuda-pytorch-wheel"], server.CUDA_TORCH_INDEX)
         # Module installs refuse to mutate the development interpreter (501),
         # regardless of the ambient environment.
@@ -529,6 +636,63 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(
                 gate_calls,
                 [("audio separation", ["pytorch-core", "librosa-soundfile"])])
+
+
+    def test_pymss_config_stems_are_normalised_for_the_adapter(self):
+        # Real BS Roformer 368 config: capitalised stems. PyMSS returns
+        # {'Vocals', 'Instrumental'} while the upstream adapter checks for
+        # {'vocals', 'instrumental'} exactly, which failed PeDram's song
+        # with "Missing output stems: instrumental, vocals".
+        config = (
+            "training:\n"
+            "  instruments:\n"
+            "  - Vocals\n"
+            "  - Instrumental\n"
+            "  target_instrument: Vocals\n"
+            "model:\n"
+            "  dim: 384\n")
+        normalised = server._normalize_pymss_config_text(
+            config, "vocals", "instrumental")
+        self.assertIn("- vocals", normalised)
+        self.assertIn("- instrumental", normalised)
+        self.assertIn("target_instrument: vocals", normalised)
+        self.assertIn("dim: 384", normalised)
+        # 317's adapter expects the secondary stem named "other".
+        normalised_317 = server._normalize_pymss_config_text(
+            config, "vocals", "other")
+        self.assertIn("- other", normalised_317)
+        # Inline list form is normalised too.
+        inline = server._normalize_pymss_config_text(
+            "training:\n  instruments: [Vocals, Instrumental]\n",
+            "vocals", "instrumental")
+        self.assertIn("instruments: [vocals, instrumental]", inline)
+        # Staging links the checkpoint and writes the normalised config
+        # without touching the user's files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(server, "ENGINE_DIR", root), \
+                 mock.patch.object(server, "DATA_DIR", root / "data"):
+                server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
+                weights = root / "assets/pymss_weights"
+                weights.mkdir(parents=True)
+                checkpoint = weights / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+                checkpoint.write_bytes(b"checkpoint")
+                config_path = weights / "model_bs_roformer_ep_368_sdr_12.9628.yaml"
+                config_path.write_text(config, encoding="utf-8")
+                staging = server._pymss_staging_root("vocals-bs-roformer-368")
+                staged_config = (staging / config_path.name).read_text(encoding="utf-8")
+                self.assertIn("- vocals", staged_config)
+                self.assertEqual(
+                    (staging / checkpoint.name).read_bytes(), b"checkpoint")
+                self.assertIn("Vocals", config_path.read_text(encoding="utf-8"))
+        # The failure message is readable in both languages, with no
+        # upstream traceback or Chinese text.
+        message = server._separation_error_message(
+            "Traceback (most recent call last):\n"
+            "RuntimeError: Missing output stems: instrumental, vocals")
+        self.assertIn("did not return the vocal and instrumental stems", message)
+        self.assertIn("جداسازی ناموفق بود", message)
+        self.assertNotIn("Traceback", message)
 
     def test_separation_gate_missing_selected_model_is_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -817,11 +981,43 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(profile["gpuDriverVersion"], "560.94")
         self.assertEqual(profile["acceleratorBackend"], "cpu")
         self.assertIn("CUDA PyTorch wheel", profile["acceleratorCompatibility"])
-        # Without nvidia-smi the probe must stay exactly as before (no GPU).
-        with mock.patch.object(server.shutil, "which", return_value=None):
+        # Without nvidia-smi and without a Windows CIM adapter the probe
+        # must stay exactly as before (no GPU). CIM is mocked too: on a
+        # Windows runner it would otherwise report the runner's adapter.
+        with mock.patch.object(server.shutil, "which", return_value=None), \
+             mock.patch.object(server, "_windows_gpu_info", return_value=None):
             plain = server.system_profile()
         self.assertEqual(plain["gpuVendor"], "none")
         self.assertEqual(plain["acceleratorBackend"], "cpu")
+        # Every hardware field the page renders is present and non-empty, so
+        # the automatic probe can fill the whole grid in one answer.
+        for field in ("osVersion", "cpuModel", "cpuCapabilities", "ramTotal",
+                      "gpuModel", "vramTotal", "acceleratorVersion",
+                      "pythonVersion", "pytorchVersion", "ffmpegStatus",
+                      "ffprobeStatus", "pretrainedWeightsStatus"):
+            self.assertTrue(str(profile[field]).strip(), field)
+        self.assertTrue(profile["isProbed"])
+
+    def test_probe_finds_bundled_ffmpeg_and_survives_pretrained_scan_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"fake")
+            done = mock.Mock(returncode=0, stdout="ffmpeg version 7.0\n", stderr="")
+            with mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+                 mock.patch.object(server.shutil, "which", return_value=None), \
+                 mock.patch.object(server.subprocess, "run", return_value=done) as run:
+                status = server._command_version("ffmpeg")
+            self.assertIn("ffmpeg version 7.0", status)
+            self.assertEqual(run.call_args[0][0][0], str(binary))
+        # A broken pretrained scan must not kill the whole hardware probe;
+        # the failure is reported in that field instead.
+        with mock.patch.object(server, "pretrained_inventory",
+                               side_effect=RuntimeError("scan exploded")), \
+             mock.patch.object(server.shutil, "which", return_value=None):
+            profile = server.system_profile()
+        self.assertTrue(profile["isProbed"])
+        self.assertIn("scan exploded", profile["pretrainedWeightsStatus"])
 
     def test_cuda_verify_uses_disk_metadata_and_flags_stale_module(self):
         stale = types.SimpleNamespace(__version__="2.4.1+cpu", version=types.SimpleNamespace(cuda=None))
@@ -862,6 +1058,17 @@ class AdapterTests(unittest.TestCase):
 
 
 class SyncRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.old_engine = server.ENGINE_DIR
+        self.old_data_dir = server.DATA_DIR
+        self.old_config = server.CONFIG.copy()
+
+    def tearDown(self):
+        server.ENGINE_DIR = self.old_engine
+        server.DATA_DIR = self.old_data_dir
+        server.CONFIG = self.old_config
+        server.apply_config(server.CONFIG)
+
     def voice(self, **changes):
         value = {
             "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav",
@@ -1267,6 +1474,107 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, 409)
             self.assertIn("pretrained-all", caught.exception.detail)
 
+    def test_register_official_assets_recognises_everything_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.default_config(),
+                                 weightRoot=str(root / "weights"))
+            assets = root / "RVC-Standalone" / "assets"
+            for folder in ("pretrained", "pretrained_v2"):
+                for f0 in ("f0", ""):
+                    for kind in ("G", "D"):
+                        for rate in ("32k", "40k", "48k"):
+                            self._write_zip(
+                                assets / folder / f"{f0}{kind}{rate}.pth")
+            hubert = assets / "hubert_base"
+            hubert.mkdir(parents=True)
+            (hubert / "config.json").write_text("{}", encoding="utf-8")
+            (hubert / "preprocessor_config.json").write_text(
+                "{}", encoding="utf-8")
+            (hubert / "pytorch_model.bin").write_bytes(b"weights")
+            self._write_zip(assets / "weights" / "singer.pth")
+            (assets / "indices").mkdir(parents=True)
+            (assets / "indices" / "singer_added.index").write_bytes(b"index")
+            pymss = assets / "pymss_weights"
+            pymss.mkdir(parents=True)
+            for _rel, dest, _size in server.PYMSS_MODEL_DOWNLOADS[
+                    "vocals-bs-roformer-368"]:
+                target = pymss / dest
+                if dest.endswith(".yaml"):
+                    target.write_text("model: {}\n", encoding="utf-8")
+                else:
+                    # A real PyMSS checkpoint is a zip archive; the
+                    # completeness check rightly rejects raw bytes as a
+                    # truncated download, so write an intact archive.
+                    self._write_zip(target)
+            (assets / "uvr5_weights").mkdir(parents=True)
+            (assets / "uvr5_weights" / "HP2_all_vocals.pth").write_bytes(b"old")
+            mute = server.ENGINE_DIR / "logs" / "mute"
+            for relative in ("0_gt_wavs/mute40k.wav", "3_feature768/mute.npy",
+                             "2a_f0/mute.wav.npy", "2b-f0nsf/mute.wav.npy"):
+                target = mute / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+            with mock.patch.object(server, "CONFIG_PATH", root / "config.json"):
+                # Selecting the pretrained folder, the assets folder and
+                # the package root all register the same tree in place.
+                summary = server.register_assets([str(assets / "pretrained")])
+                self.assertEqual(summary["assetsRoot"], str(assets.resolve()))
+                self.assertEqual(summary["pretrainedPresent"], 24)
+                self.assertEqual(summary["hubertPresent"], 3)
+                self.assertEqual(summary["voiceModels"], 1)
+                self.assertEqual(summary["indices"], 1)
+                self.assertIn("vocals-bs-roformer-368",
+                              summary["pymssReadyModels"])
+                self.assertEqual(summary["uvr5Files"], ["HP2_all_vocals.pth"])
+                # Dependency status goes green from the external files.
+                server.verify_dependency("pretrained-all", load=False)
+                server.verify_dependency("hubert-base", load=False)
+                models = server.uvr5_models()["payload"]["models"]
+                self.assertTrue(models["vocals-bs-roformer-368"]["ready"])
+                self.assertEqual(server.pymss_root(), pymss.resolve())
+                with mock.patch.object(
+                        server, "_torch_load",
+                        side_effect=ModuleNotFoundError("torch")):
+                    inventory = server.model_inventory()
+                self.assertIn("singer",
+                              [model["name"] for model in inventory["models"]])
+                self.assertEqual(inventory["pretrained"]["presentCount"], 24)
+                # Nothing was copied into the engine or model root.
+                self.assertFalse(
+                    (server.ENGINE_DIR / "assets/pretrained/D32k.pth").exists())
+                self.assertFalse((root / "weights" / "singer.pth").exists())
+
+    def test_pretrained_import_registers_instead_of_vanishing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.default_config(),
+                                 weightRoot=str(root / "weights"))
+            assets = root / "assets"
+            self._write_zip(assets / "pretrained" / "D32k.pth")
+            self._write_zip(assets / "pretrained_v2" / "f0G40k.pth")
+            with mock.patch.object(server, "CONFIG_PATH", root / "config.json"):
+                result = server.model_import(
+                    {"sourcePath": str(assets / "pretrained" / "D32k.pth"),
+                     "name": "", "indexPath": ""})
+                self.assertTrue(result["payload"]["pretrained"])
+                self.assertEqual(result["payload"]["pretrainedPresent"], 2)
+                self.assertFalse((root / "weights").exists())
+                # A bare pretrained file with no version folder, and a
+                # folder with no asset tree, are rejected readably.
+                loose = root / "loose" / "D32k.pth"
+                self._write_zip(loose)
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.register_assets([str(loose)])
+                self.assertIn("pretrained_v2", caught.exception.detail)
+                empty = root / "empty"
+                empty.mkdir()
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.register_assets([str(empty)])
+                self.assertIn("assets", caught.exception.detail)
+
     def test_heavy_endpoints_gate_missing_torch_readably(self):
         def fake_verify(dependency_id, load=True):
             if dependency_id == "pytorch-core":
@@ -1376,14 +1684,14 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "session-1", "tags": "warmup, clean", "format": "wav", "project": "",
+                    "category": "session-1", "tags": "warmup, clean", "format": "wav", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"RIFF-fake-wav").decode(),
                 })
                 listing = server.list_recordings()
                 self.assertEqual(listing["categories"], ["session-1"])
                 self.assertEqual(listing["recordings"][0]["tags"], ["warmup", "clean"])
                 server.select_recording({"path": saved["path"], "selected": True})
-                result = server.send_recordings_to_dataset({"expName": "my-voice", "category": "", "project": "", "allProject": False})
+                result = server.send_recordings_to_dataset({"expName": "my-voice", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertEqual(len(result["copied"]), 1)
                 self.assertTrue(Path(result["datasetDir"]).is_dir())
                 server.delete_recording({"path": saved["path"]})
@@ -1474,7 +1782,8 @@ class SyncRegressionTests(unittest.TestCase):
             params = {
                 "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
                 "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
-                "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+                "cacheDataInGpu": False, "memoryMode": "manual", "halfPrecision": True,
+            "saveOnlyLatest": True, "saveEveryWeights": True,
                 "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
                 "baseModelPath": "", "resumeMode": "", "buildIndexAfterTraining": True,
             }
@@ -1498,7 +1807,7 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "session-1", "tags": "", "format": "webm", "project": "",
+                    "category": "session-1", "tags": "", "format": "webm", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"webm-bytes").decode(),
                 })
                 server.select_recording({"path": saved["path"], "selected": True})
@@ -1507,7 +1816,7 @@ class SyncRegressionTests(unittest.TestCase):
                     return Path(target)
                 with mock.patch.object(server, "_convert_audio_to_wav", side_effect=fake_convert):
                     result = server.send_recordings_to_dataset(
-                        {"expName": "my-voice", "category": "", "project": "", "allProject": False})
+                        {"expName": "my-voice", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertTrue(result["copied"][0].endswith(".wav"))
                 self.assertEqual(result["format"], "wav")
                 with mock.patch.object(server, "_ffmpeg_executable", return_value=None):
@@ -1563,6 +1872,46 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertIn("my-voice_e200_s1000", models)
             self.assertTrue(models["my-voice_e200_s1000"]["associatedIndexPath"].endswith(".index"))
 
+
+    def test_index_left_in_experiment_folder_is_copied_and_verified(self):
+        # Upstream writes added_IVF..._<exp>_v2.index in logs/<exp> and only
+        # hard-links it into assets/indices; when that link is missing the
+        # chosen indices folder looked empty although the log said success.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "chosen" / "weights"
+            indices = root / "chosen" / "indices"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(indices))
+            exp_dir = server.ENGINE_DIR / "logs" / "my-voice-singing"
+            exp_dir.mkdir(parents=True)
+            (exp_dir / "added_IVF61_Flat_nprobe_1_my-voice-singing_v2.index").write_bytes(b"idx-data")
+            copied = server._sync_training_outputs("my-voice-singing", require_index=True)
+            name = "my-voice-singing_added_IVF61_Flat_nprobe_1_my-voice-singing_v2.index"
+            for folder in (server.ENGINE_DIR / "assets/indices", weights, indices):
+                target = folder / name
+                self.assertTrue(target.is_file(), target)
+                self.assertEqual(target.read_bytes(), b"idx-data")
+            self.assertTrue(copied)
+            with self.assertRaises(RuntimeError):
+                server._sync_training_outputs("no-such-exp", require_index=True)
+
+    def test_clone_in_engine_weights_is_scanned_even_with_custom_root(self):
+        # Training writes <exp>_e<epoch>_s<step>.pth into the engine weights
+        # folder; with a custom weightRoot the conversion scan must still
+        # list the user's own clone, even if its metadata cannot be read.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "elsewhere"),
+                                 indexRoot=str(root / "indices"))
+            engine_weights = server.ENGINE_DIR / "assets/weights"
+            engine_weights.mkdir(parents=True)
+            (engine_weights / "my-voice-singing_e200_s1000.pth").write_bytes(b"not-a-checkpoint")
+            with mock.patch.object(server, "_torch_load", side_effect=RuntimeError("bad zip")):
+                inventory = server.model_inventory()
+            names = [model["name"] for model in inventory["models"]]
+            self.assertIn("my-voice-singing_e200_s1000", names)
 
     def _write_checkpoint(self, path, with_pitch):
         import zipfile as zip_module
@@ -1757,6 +2106,7 @@ class SyncRegressionTests(unittest.TestCase):
                        "cpuProcesses": 1, "normalizeLoudness": True,
                        "maxSliceSeconds": 3.7, "speakerId": 0, "totalEpoch": 1,
                        "saveEveryEpoch": 1, "batchSize": 1, "cacheDataInGpu": False,
+                       "memoryMode": "auto", "halfPrecision": True,
                        "saveOnlyLatest": True, "saveEveryWeights": True,
                        "sampleRate": "40k"})
         with tempfile.TemporaryDirectory() as temporary:
@@ -1998,12 +2348,77 @@ class SyncRegressionTests(unittest.TestCase):
 
     def test_heavy_caches_and_temp_live_under_data_dir(self):
         import os
-        for key in ("PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME",
-                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR"):
-            value = os.environ.get(key, "")
+        # A stale inherited environment pointing at C: must be re-pinned
+        # under the chosen folder when a child environment is built.
+        stale = {key: "C:\\Users\\stale\\cache" for key in (
+            "PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME", "TORCH_HOME",
+            "NUMBA_CACHE_DIR", "MPLCONFIGDIR", "CUDA_CACHE_PATH",
+            "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "PIP_CONFIG_FILE",
+            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
+        stale["PIP_TARGET"] = "C:\\Users\\stale\\target"
+        stale["PIP_PREFIX"] = "C:\\Users\\stale\\prefix"
+        env = server.pin_heavy_paths_to_chosen_folder(dict(stale))
+        for key in stale:
+            if key in ("PIP_TARGET", "PIP_PREFIX"):
+                self.assertNotIn(key, env)
+                continue
+            value = env.get(key, "")
             self.assertTrue(
                 value.startswith(str(server.DATA_DIR)),
                 f"{key}={value} escapes the chosen data folder")
+
+    def test_stale_config_roots_on_old_drive_remap_to_chosen_folder(self):
+        # Config written while data lived in the C: app-data folder, then
+        # carried to the chosen E: folder without a migration rewrite:
+        # roots must follow the chosen folder, not keep downloading to C:.
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "old-app-data"
+            config_path = Path(tmp) / "config.json"
+            saved = server.default_config()
+            saved["weightRoot"] = str(legacy / "engine" / "assets" / "weights")
+            saved["downloadRoot"] = str(legacy / "downloads").replace("\\", "/")
+            saved["recordingsRoot"] = str(Path(tmp) / "my-samples")
+            config_path.write_text(json.dumps(saved), encoding="utf-8")
+            with mock.patch.object(server, "LEGACY_DATA_DIR", legacy):
+                loaded = server.load_config(config_path)
+            self.assertEqual(
+                loaded["weightRoot"],
+                str(server.DATA_DIR / "engine" / "assets" / "weights"))
+            self.assertEqual(
+                loaded["downloadRoot"], str(server.DATA_DIR / "downloads"))
+            # A root the user pointed elsewhere on purpose stays put.
+            self.assertEqual(
+                loaded["recordingsRoot"], str(Path(tmp) / "my-samples"))
+
+    def test_every_pip_install_constrains_numpy_below_2(self):
+        # A later pack (training toolkit/librosa/...) upgraded numpy to
+        # 2.5.5 and broke the torch 2.4.1 runtime. Every pip command must
+        # carry the numpy<2 constraint, and repair must reinstall numpy.
+        opts = {"localWheelPaths": [], "indexUrl": ""}
+        for dependency_id, specs in server.MODULE_DEPENDENCIES.items():
+            command = server._pip_command(dependency_id, opts, list(specs))
+            self.assertIn("-c", command, dependency_id)
+            constraints = Path(command[command.index("-c") + 1])
+            self.assertIn("numpy>=1.26.4,<2",
+                          constraints.read_text(encoding="utf-8"))
+        guarded = server._specs_with_numpy_guard(
+            ["scipy>=1.13.1,<2"], "2.5.5")
+        self.assertIn("numpy>=1.26.4,<2", guarded)
+        repaired = server._specs_with_numpy_guard(
+            ["transformers>=4.49.0,<4.50"], "1.26.4", force=True)
+        self.assertIn("numpy>=1.26.4,<2", repaired)
+        untouched = server._specs_with_numpy_guard(
+            ["sounddevice>=0.5.0,<1"], "1.26.4")
+        self.assertNotIn("numpy>=1.26.4,<2", untouched)
+
+    def test_pip_install_cache_dir_is_inside_chosen_folder(self):
+        opts = {"localWheelPaths": [], "indexUrl": ""}
+        command = server._pip_command("training-toolkit", opts, ["scipy"])
+        self.assertIn("--cache-dir", command)
+        cache_dir = command[command.index("--cache-dir") + 1]
+        self.assertTrue(
+            cache_dir.startswith(str(server.DATA_DIR)),
+            f"pip cache {cache_dir} escapes the chosen data folder")
 
     def test_disk_space_precheck_blocks_cuda_before_download(self):
         with mock.patch.object(server, "_free_disk_bytes",
@@ -2150,7 +2565,7 @@ class SyncRegressionTests(unittest.TestCase):
             server.DATA_DIR = Path(temporary)
             try:
                 saved = server.save_recording({
-                    "category": "جلسه‌ی اول", "tags": "آرام", "format": "wav", "project": "",
+                    "category": "جلسه‌ی اول", "tags": "آرام", "format": "wav", "project": "", "profileId": "",
                     "audioBase64": base64_module.b64encode(b"wav").decode()})
                 self.assertEqual(saved["category"], "جلسه‌ی اول")
                 updated = server.update_recording(
@@ -2159,7 +2574,7 @@ class SyncRegressionTests(unittest.TestCase):
                 self.assertEqual(updated["tags"], ["نهایی"])
                 with self.assertRaises(server.HTTPException) as caught:
                     server.send_recordings_to_dataset(
-                        {"expName": "آزمایش", "category": "", "project": "", "allProject": False})
+                        {"expName": "آزمایش", "category": "", "project": "", "allProject": False, "profileId": ""})
                 self.assertIn("ASCII", caught.exception.detail)
             finally:
                 server.DATA_DIR = old_data
@@ -2182,14 +2597,14 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 saved = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(30)})
                 self.assertIn("singing", Path(saved["path"]).parts)
                 self.assertAlmostEqual(saved["durationSeconds"], 30.0, places=1)
                 listing = server.list_recordings()
                 projects = {item["id"]: item for item in listing["projects"]}
-                self.assertEqual(projects["singing"]["expName"], "PeDitX-Singing")
-                self.assertEqual(projects["speaking"]["expName"], "PeDitX-Speaking")
+                self.assertEqual(projects["singing"]["expName"], "my-voice-singing")
+                self.assertEqual(projects["speaking"]["expName"], "my-voice-speaking")
                 self.assertEqual(len(projects["singing"]["categories"]), 17)
                 self.assertEqual(len(projects["speaking"]["categories"]), 18)
                 self.assertEqual(projects["singing"]["fullTargetMinSeconds"], 1800)
@@ -2201,7 +2616,7 @@ class SyncRegressionTests(unittest.TestCase):
                 with self.assertRaises(server.HTTPException):
                     server.save_recording({
                         "category": "natural", "tags": "", "format": "wav",
-                        "project": "mixed", "audioBase64": self._wav_base64(1)})
+                        "project": "mixed", "profileId": "", "audioBase64": self._wav_base64(1)})
             finally:
                 server.DATA_DIR = old_data
 
@@ -2212,34 +2627,107 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 singing = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(2)})
                 speaking = server.save_recording({
                     "category": "narration", "tags": "", "format": "wav",
-                    "project": "speaking",
+                    "project": "speaking", "profileId": "",
                     "audioBase64": self._wav_base64(3)})
                 for take in (singing, speaking):
                     server.select_recording({"path": take["path"], "selected": True})
                 with self.assertRaises(server.HTTPException) as caught:
                     server.send_recordings_to_dataset(
                         {"expName": "", "category": "", "project": "",
-                         "allProject": False})
+                         "allProject": False, "profileId": ""})
                 self.assertIn("never share one dataset", caught.exception.detail)
                 # Each project sends separately, with its default experiment
                 # name, and only its own takes land in the dataset.
                 result = server.send_recordings_to_dataset(
                     {"expName": "", "category": "", "project": "singing",
-                     "allProject": True})
-                self.assertEqual(result["expName"], "PeDitX-Singing")
+                     "allProject": True, "profileId": ""})
+                self.assertEqual(result["expName"], "my-voice-singing")
                 self.assertEqual(len(result["copied"]), 1)
                 self.assertAlmostEqual(result["totalSeconds"], 2.0, places=1)
                 result = server.send_recordings_to_dataset(
                     {"expName": "", "category": "", "project": "speaking",
-                     "allProject": False})
-                self.assertEqual(result["expName"], "PeDitX-Speaking")
+                     "allProject": False, "profileId": ""})
+                self.assertEqual(result["expName"], "my-voice-speaking")
                 self.assertEqual(len(result["copied"]), 1)
             finally:
                 server.DATA_DIR = old_data
+
+    def test_voice_profiles_are_isolated_and_renameable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data, old_config = server.DATA_DIR, server.CONFIG
+            server.DATA_DIR = Path(temporary)
+            server.CONFIG = server.default_config()
+            try:
+                first = server.list_profiles()
+                self.assertEqual(first["profiles"][0]["name"], "My Voice")
+                self.assertEqual(
+                    first["profiles"][0]["singingExpName"], "my-voice-singing")
+                mine = server.save_recording({
+                    "category": "natural", "tags": "", "format": "wav",
+                    "project": "singing", "profileId": "",
+                    "audioBase64": self._wav_base64(1)})
+                created = server.create_profile({"name": "Sara"})
+                sara = created["profile"]
+                self.assertEqual(sara["slug"], "sara")
+                self.assertEqual(created["activeProfileId"], sara["id"])
+                # Sara sees none of the first profile's takes.
+                self.assertEqual(server.list_recordings()["recordings"], [])
+                hers = server.save_recording({
+                    "category": "natural", "tags": "", "format": "wav",
+                    "project": "singing", "profileId": sara["id"],
+                    "audioBase64": self._wav_base64(1)})
+                self.assertIn(sara["id"], Path(hers["path"]).parts)
+                server.select_recording(
+                    {"path": hers["path"], "selected": True})
+                result = server.send_recordings_to_dataset(
+                    {"expName": "", "category": "", "project": "singing",
+                     "allProject": True, "profileId": sara["id"]})
+                self.assertEqual(result["expName"], "sara-singing")
+                self.assertEqual(len(result["copied"]), 1)
+                # Renaming changes the display name only; data stays put.
+                renamed = server.rename_profile(
+                    {"id": sara["id"], "name": "سارا"})
+                self.assertEqual(renamed["profile"]["name"], "سارا")
+                self.assertEqual(renamed["profile"]["slug"], "sara")
+                self.assertEqual(
+                    len(server.list_recordings(sara["id"])["recordings"]), 1)
+                self.assertEqual(
+                    len(server.list_recordings(
+                        first["activeProfileId"])["recordings"]), 1)
+                self.assertTrue(Path(mine["path"]).is_file())
+            finally:
+                server.DATA_DIR, server.CONFIG = old_data, old_config
+
+    def test_legacy_recordings_migrate_into_first_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            old_data, old_config = server.DATA_DIR, server.CONFIG
+            server.DATA_DIR = Path(temporary)
+            server.CONFIG = server.default_config()
+            try:
+                legacy = (Path(temporary) / "recordings" / "singing"
+                          / "natural")
+                legacy.mkdir(parents=True)
+                take = legacy / "old-take.wav"
+                import base64 as base64_module
+                take.write_bytes(base64_module.b64decode(self._wav_base64(1)))
+                index = {str(take): {"category": "natural", "tags": [],
+                                     "selected": True, "project": "singing"}}
+                (Path(temporary) / "recordings" / "index.json").write_text(
+                    json.dumps(index), encoding="utf-8")
+                listing = server.list_recordings()
+                self.assertEqual(len(listing["recordings"]), 1)
+                moved = Path(listing["recordings"][0]["path"])
+                self.assertTrue(moved.is_file())
+                self.assertIn("profiles", moved.parts)
+                self.assertTrue(listing["recordings"][0]["selected"])
+                self.assertEqual(
+                    listing["projects"][0]["expName"], "my-voice-singing")
+            finally:
+                server.DATA_DIR, server.CONFIG = old_data, old_config
 
     def test_recordings_root_change_move_or_leave(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2251,7 +2739,7 @@ class SyncRegressionTests(unittest.TestCase):
             try:
                 saved = server.save_recording({
                     "category": "natural", "tags": "", "format": "wav",
-                    "project": "singing",
+                    "project": "singing", "profileId": "",
                     "audioBase64": self._wav_base64(1)})
                 elsewhere = Path(temporary) / "samples"
                 result = server.change_recordings_root(
@@ -2266,7 +2754,7 @@ class SyncRegressionTests(unittest.TestCase):
                 back = Path(temporary) / "moved-samples"
                 server.save_recording({
                     "category": "narration", "tags": "", "format": "wav",
-                    "project": "speaking",
+                    "project": "speaking", "profileId": "",
                     "audioBase64": self._wav_base64(1)})
                 result = server.change_recordings_root(
                     {"path": str(back), "moveExisting": True})
@@ -2296,7 +2784,7 @@ class SyncRegressionTests(unittest.TestCase):
                 (tree / "notes.txt").write_text("not audio", encoding="utf-8")
                 result = server.import_recordings(
                     {"paths": [str(tree)], "project": "", "category": "",
-                     "mode": "copy"})
+                     "mode": "copy", "profileId": ""})
                 self.assertEqual(len(result["imported"]), 2)
                 self.assertEqual(len(result["skipped"]), 1)
                 self.assertIn("unsupported", result["skipped"][0]["reason"])
@@ -2309,14 +2797,15 @@ class SyncRegressionTests(unittest.TestCase):
                 self.assertTrue(low.is_file())
                 again = server.import_recordings(
                     {"paths": [str(tree)], "project": "", "category": "",
-                     "mode": "copy"})
+                     "mode": "copy", "profileId": ""})
                 self.assertEqual(len(again["imported"]), 0)
                 # Register mode scans in place without copying.
                 external = Path(temporary) / "elsewhere.wav"
                 external.write_bytes(wav)
                 result = server.import_recordings(
                     {"paths": [str(external)], "project": "speaking",
-                     "category": "natural-speech", "mode": "register"})
+                     "category": "natural-speech", "mode": "register",
+                     "profileId": ""})
                 self.assertEqual(len(result["imported"]), 1)
                 listing = server.list_recordings()["recordings"]
                 registered = [item for item in listing if item["external"]]
