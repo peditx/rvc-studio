@@ -109,7 +109,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 | **Clone-Voice Training** | Implemented (downloaded model as base with format adaptation, official discriminator pairing, explicit resume/fresh choice, WAV dataset handoff, automatic fresh index, outputs synced to the chosen model folder); a full clone run on real Windows hardware is not yet verified end-to-end |
 | **Model Training** | Implemented; hand-placed v1/v2 F0 and no-F0 pretrained weights in `assets/pretrained` / `assets/pretrained_v2` (including subfolders) and a registered official package's assets folder are recognised and reused in place, all 24 variants have an in-app downloader, and a full training run is not yet verified end-to-end |
 | **Model Inventory Scan** | Implemented (recursive `.pth` / `.index` detection, model folders paired with their same-folder index; files are identified even before PyTorch is installed, with metadata marked unknown) |
-| **System Probe** | Implemented (CPU/GPU/DirectML detection; NVIDIA cards detected via nvidia-smi even before CUDA is active) |
+| **System Probe** | Implemented (hardware is detected automatically when the app opens and after installs finish — CPU, RAM, GPU/VRAM, accelerator, Python/PyTorch, FFmpeg and pretrained weights; NVIDIA cards detected via nvidia-smi even before CUDA is active, other Windows GPUs via CIM; a probe failure is shown on the dependencies page with its cause) |
 | **GPU Acceleration (CUDA)** | Implemented (CUDA PyTorch wheel torch 2.4.1+cu124 from System & Dependencies; CPU runtime remains the fallback; a CPU/CUDA switch is staged and activated on restart, never uninstalled live); GPU verification pending |
 | **Config Persistence** | Implemented (JSON config with UI) |
 | **Audio Preview/Download** | Implemented (WAV • FLAC • MP3 • M4A) |
@@ -153,7 +153,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (105 tests)
+# Backend tests (106 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

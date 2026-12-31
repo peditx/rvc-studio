@@ -51,6 +51,10 @@ export default function App() {
     return 'en';
   });
   const [probedProfile, setProbedProfile] = useState<SystemProfile | null>(null);
+  const [probeState, setProbeState] = useState<'idle' | 'running' | 'done' | 'failed'>('idle');
+  const [probeError, setProbeError] = useState('');
+  const probeInFlightRef = useRef(false);
+  const autoProbeKeyRef = useRef('');
   const [dependencyStatuses, setDependencyStatuses] = useState<DependencyStatusMap>({});
   const [dependencyProgress, setDependencyProgress] = useState<DependencyProgressPayload | null>(null);
   const [dismissedProgressKey, setDismissedProgressKey] = useState('');
@@ -61,6 +65,7 @@ export default function App() {
   const [cloneSelection, setCloneSelection] = useState<{modelPath: string; indexPath: string; nonce: number} | null>(null);
   const [mixHandoff, setMixHandoff] = useState<{vocalPath?: string; instrumentalPath?: string; nonce: number} | null>(null);
   const [storageState, setStorageState] = useState<StorageState | null>(null);
+  const [storageChecked, setStorageChecked] = useState(false);
   const [storageBusy, setStorageBusy] = useState(false);
   const [storageError, setStorageError] = useState('');
   const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>([]);
@@ -133,6 +138,38 @@ export default function App() {
     }, 4200);
   };
 
+  // Hardware detection is automatic: it runs once the backend can answer
+  // (after the first-run storage choice, when there is one) and again after
+  // installs finish, so CPU/RAM/GPU/runtime fields never sit at "Pending
+  // probe" waiting for a button. A failure is kept in state and shown on
+  // the dependencies page instead of being swallowed.
+  const runSystemProbe = async (force = false) => {
+    if (probeInFlightRef.current) return;
+    if (!force && probedProfile?.isProbed) return;
+    probeInFlightRef.current = true;
+    setProbeState('running');
+    setProbeError('');
+    try {
+      const receipt = await rvcBackendBridge.probeSystemEnvironment();
+      handleBridgeReceipt(receipt);
+      const payload = receipt.payloadPreview as SystemProfile | undefined;
+      if (receipt.accepted && payload?.isProbed) {
+        setProbedProfile(payload);
+        setProbeState('done');
+      } else {
+        setProbeState('failed');
+        setProbeError(receipt.summary || 'System probe failed.');
+      }
+    } catch (error) {
+      setProbeState('failed');
+      setProbeError(error instanceof Error ? error.message : String(error));
+    } finally {
+      probeInFlightRef.current = false;
+    }
+  };
+  const runSystemProbeRef = useRef(runSystemProbe);
+  runSystemProbeRef.current = runSystemProbe;
+
   const refreshDependencyStatuses = async () => {
     const receipt = await rvcBackendBridge.dependencyStatuses();
     if (receipt.accepted && receipt.payloadPreview) {
@@ -159,7 +196,10 @@ export default function App() {
         payload.installAll.state === 'running' ||
         payload.installAll.state === 'cancelling' ||
         payload.active.length > 0;
-      if (wasInstallingRef.current && !running) void refreshDependencyStatuses();
+      if (wasInstallingRef.current && !running) {
+        void refreshDependencyStatuses();
+        void runSystemProbeRef.current(true);
+      }
       wasInstallingRef.current = running;
     };
     void poll();
@@ -180,6 +220,8 @@ export default function App() {
       setStorageState(await getStorageState());
     } catch {
       setStorageState(null);
+    } finally {
+      setStorageChecked(true);
     }
   };
 
@@ -187,6 +229,19 @@ export default function App() {
     void refreshStorageState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-probe as soon as probing is possible: immediately when there is no
+  // storage gate (web/dev or an already-chosen folder), otherwise right
+  // after the user picks where everything installs. Keyed by the chosen
+  // folder so a storage change re-probes against the new backend/data.
+  useEffect(() => {
+    if (!storageChecked) return;
+    if (storageState && !storageState.chosen) return;
+    const key = storageState?.currentDir ?? 'default';
+    if (autoProbeKeyRef.current === key) return;
+    autoProbeKeyRef.current = key;
+    void runSystemProbeRef.current(true);
+  }, [storageChecked, storageState]);
 
   const refreshVoiceProfiles = async () => {
     const receipt = await rvcBackendBridge.listProfiles();
@@ -266,6 +321,7 @@ export default function App() {
   useEffect(() => {
     if (activeSection !== 'system-dependencies') return;
     void refreshDependencyStatuses();
+    void runSystemProbeRef.current(false);
     // Poll while the section is open so long installs update the table live.
     const timer = window.setInterval(() => void refreshDependencyStatuses(), 5000);
     return () => window.clearInterval(timer);
@@ -281,9 +337,8 @@ export default function App() {
   }, [activeProfile, dependencyStatuses]);
 
   const handleTriggerSystemProbe = async () => {
-    const receipt = await rvcBackendBridge.probeSystemEnvironment();
-    handleBridgeReceipt(receipt);
     setActiveSection('system-dependencies');
+    await runSystemProbe(true);
   };
 
   return (
@@ -633,6 +688,9 @@ export default function App() {
             activeProfile={activeProfile}
             dependencyStatuses={dependencyStatuses}
             onBridgeReceipt={handleBridgeReceipt}
+            probeState={probeState}
+            probeError={probeError}
+            onProbe={() => runSystemProbe(true)}
           />
         )}
         {activeSection === 'global-settings' && (

@@ -826,6 +826,35 @@ class AdapterTests(unittest.TestCase):
             plain = server.system_profile()
         self.assertEqual(plain["gpuVendor"], "none")
         self.assertEqual(plain["acceleratorBackend"], "cpu")
+        # Every hardware field the page renders is present and non-empty, so
+        # the automatic probe can fill the whole grid in one answer.
+        for field in ("osVersion", "cpuModel", "cpuCapabilities", "ramTotal",
+                      "gpuModel", "vramTotal", "acceleratorVersion",
+                      "pythonVersion", "pytorchVersion", "ffmpegStatus",
+                      "ffprobeStatus", "pretrainedWeightsStatus"):
+            self.assertTrue(str(profile[field]).strip(), field)
+        self.assertTrue(profile["isProbed"])
+
+    def test_probe_finds_bundled_ffmpeg_and_survives_pretrained_scan_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"fake")
+            done = mock.Mock(returncode=0, stdout="ffmpeg version 7.0\n", stderr="")
+            with mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+                 mock.patch.object(server.shutil, "which", return_value=None), \
+                 mock.patch.object(server.subprocess, "run", return_value=done) as run:
+                status = server._command_version("ffmpeg")
+            self.assertIn("ffmpeg version 7.0", status)
+            self.assertEqual(run.call_args[0][0][0], str(binary))
+        # A broken pretrained scan must not kill the whole hardware probe;
+        # the failure is reported in that field instead.
+        with mock.patch.object(server, "pretrained_inventory",
+                               side_effect=RuntimeError("scan exploded")), \
+             mock.patch.object(server.shutil, "which", return_value=None):
+            profile = server.system_profile()
+        self.assertTrue(profile["isProbed"])
+        self.assertIn("scan exploded", profile["pretrainedWeightsStatus"])
 
     def test_cuda_verify_uses_disk_metadata_and_flags_stale_module(self):
         stale = types.SimpleNamespace(__version__="2.4.1+cpu", version=types.SimpleNamespace(cuda=None))

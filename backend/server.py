@@ -3916,9 +3916,12 @@ def models_download_cancel(body: dict):
 
 
 def _command_version(binary):
-    executable = shutil.which(binary)
+    # The app's own FFmpeg install lives in DATA_DIR/bin and is not on PATH;
+    # check there first so a correctly installed pack is not reported missing.
+    bundled = DATA_DIR / "bin" / (f"{binary}.exe" if os.name == "nt" else binary)
+    executable = str(bundled) if bundled.is_file() else shutil.which(binary)
     if not executable:
-        return "Missing from PATH"
+        return "Missing (not installed in the app folder and not on PATH)"
     try:
         result = subprocess.run([executable, "-version"], capture_output=True, text=True, timeout=5, check=False)
         first_line = (result.stdout or result.stderr).splitlines()[0]
@@ -3929,17 +3932,56 @@ def _command_version(binary):
 
 def _ram_total():
     try:
+        if os.name == "nt":
+            # Windows has no os.sysconf; ask the OS directly. Without this
+            # the probe always reported RAM as "Unavailable" on the only
+            # platform this app targets.
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return "Unavailable"
+            return f"{status.ullTotalPhys / 1024**3:.1f} GiB"
         if hasattr(os, "sysconf"):
             value = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         else:
             return "Unavailable"
         return f"{value / 1024**3:.1f} GiB"
-    except (OSError, ValueError, AttributeError):
+    except Exception:
         return "Unavailable"
 
 
 def _cpu_info():
     model = platform.processor() or platform.machine()
+    if os.name == "nt":
+        # platform.processor() on Windows is a family string, not the CPU
+        # name; the registry carries the real ProcessorNameString.
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+            if name:
+                model = name
+        except Exception:
+            pass
     flags = []
     if Path("/proc/cpuinfo").is_file():
         text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
@@ -3976,6 +4018,37 @@ def _nvidia_smi_gpu():
     except ValueError:
         vram = "Unavailable"
     return {"gpuModel": name, "vramTotal": vram, "gpuDriverVersion": driver or "Unavailable"}
+
+
+def _windows_gpu_info():
+    """Physical GPU on Windows via CIM, for AMD/Intel cards and machines
+    where neither CUDA nor nvidia-smi answers. Returns None when unknown."""
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-CimInstance Win32_VideoController | "
+             "Select-Object -First 1 Name,AdapterRAM,DriverVersion | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=10, check=False)
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        data = json.loads(result.stdout)
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        name = str(data.get("Name") or "").strip()
+        if not name:
+            return None
+        lowered = name.lower()
+        vendor = ("nvidia" if "nvidia" in lowered else
+                  "amd" if ("amd" in lowered or "radeon" in lowered) else
+                  "intel" if "intel" in lowered else "unprobed")
+        ram = data.get("AdapterRAM")
+        vram = f"{float(ram) / 1024**3:.1f} GiB" if isinstance(ram, (int, float)) and ram > 0 else "Unavailable"
+        return {"gpuVendor": vendor, "gpuModel": name, "vramTotal": vram,
+                "gpuDriverVersion": str(data.get("DriverVersion") or "Unavailable")}
+    except Exception:
+        return None
 
 
 def system_profile():
@@ -4036,13 +4109,25 @@ def system_profile():
                 "NVIDIA GPU detected via nvidia-smi, but the installed PyTorch runtime has no CUDA support; "
                 "install the CUDA PyTorch wheel (GPU Acceleration) to enable GPU inference and training"
             )
-    inventory = pretrained_inventory()
-    v2_f0_present = sum(
-        1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
-    profile["pretrainedWeightsStatus"] = (
-        f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
-        f"(v2 F0: {v2_f0_present} / 6)"
-    )
+    if profile["gpuVendor"] == "none":
+        windows_gpu = _windows_gpu_info()
+        if windows_gpu is not None:
+            profile.update(windows_gpu)
+            if profile["acceleratorBackend"] == "cpu":
+                profile["acceleratorCompatibility"] = (
+                    "GPU detected, but the installed PyTorch runtime uses the CPU; "
+                    "install the CUDA wheel (NVIDIA) or DirectML runtime to use it"
+                )
+    try:
+        inventory = pretrained_inventory()
+        v2_f0_present = sum(
+            1 for v in inventory["variants"] if v["version"] == "v2" and v["ifF0"] and v["present"])
+        profile["pretrainedWeightsStatus"] = (
+            f"{inventory['presentCount']} / {inventory['totalCount']} pretrained files recognised "
+            f"(v2 F0: {v2_f0_present} / 6)"
+        )
+    except Exception as error:
+        profile["pretrainedWeightsStatus"] = f"Unavailable: {type(error).__name__}: {error}"
     profile["label"] = f"{platform.system()} · {profile['gpuModel']} · {profile['acceleratorBackend'].upper()}"
     return profile
 
