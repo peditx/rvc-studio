@@ -187,6 +187,18 @@ export interface FeatureExtractionParams {
   gpuIndices: string;
 }
 
+export interface TrainingMemoryPlan {
+  mode: 'auto' | 'manual';
+  batchSize: number;
+  cacheDataInGpu: boolean;
+  halfPrecision: boolean;
+  gpuModel?: string;
+  vramTotalGiB?: number | null;
+  vramFreeGiB?: number | null;
+  messageEn: string;
+  messageFa: string;
+}
+
 export interface TrainingParams {
   expName: string;
   sampleRate: RvcSampleRate;
@@ -197,6 +209,8 @@ export interface TrainingParams {
   saveEveryEpoch: number;
   batchSize: number;
   cacheDataInGpu: boolean;
+  memoryMode: 'auto' | 'manual';
+  halfPrecision: boolean;
   saveOnlyLatest: boolean;
   saveEveryWeights: boolean;
   pretrainedGPath: string;
@@ -223,6 +237,8 @@ export interface OneClickTrainingParams {
   saveEveryEpoch: number;
   batchSize: number;
   cacheDataInGpu: boolean;
+  memoryMode: 'auto' | 'manual';
+  halfPrecision: boolean;
   saveOnlyLatest: boolean;
   saveEveryWeights: boolean;
   pretrainedGPath: string;
@@ -469,6 +485,10 @@ export interface TaskInfo {
   result?: Record<string, unknown> | null;
   messageEn?: string;
   messageFa?: string;
+  errorKind?: string;
+  currentBatchSize?: number | null;
+  suggestedBatchSize?: number | null;
+  trainingMemory?: TrainingMemoryPlan | null;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;

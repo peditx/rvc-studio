@@ -265,7 +265,8 @@ class AdapterTests(unittest.TestCase):
         params = {
             "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
             "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
-            "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+            "cacheDataInGpu": False, "memoryMode": "manual", "halfPrecision": True,
+            "saveOnlyLatest": True, "saveEveryWeights": True,
             "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
         }
         with mock.patch.object(server, "prepare_training", return_value=Path("/tmp/voice")):
@@ -276,6 +277,51 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(command[command.index("-c") + 1], "0")
         self.assertEqual(command[command.index("-l") + 1], "1")
         self.assertEqual(command[command.index("-g") + 1], "")
+
+    def test_training_memory_is_auto_detected_from_free_vram(self):
+        # Real Windows failure: fixed batch 8 died with CUDA OOM in epoch 1.
+        # The user must not guess: batch/cache/half come from measured VRAM.
+        small = {"gpuModel": "RTX Small", "vramTotalGiB": 8.0,
+                 "vramFreeGiB": 7.0, "computeCapability": "8.6", "source": "test"}
+        with mock.patch.object(server, "_gpu_memory_info", return_value=small):
+            plan = server.training_memory_plan("40k", "v2", "0")
+        self.assertEqual(plan["batchSize"], 3)
+        self.assertFalse(plan["cacheDataInGpu"])
+        self.assertTrue(plan["halfPrecision"])
+        self.assertIn("Detected automatically", plan["messageEn"])
+        self.assertIn("خودکار", plan["messageFa"])
+        large = dict(small, gpuModel="RTX Large", vramTotalGiB=24.0, vramFreeGiB=22.0)
+        with mock.patch.object(server, "_gpu_memory_info", return_value=large):
+            self.assertEqual(server.training_memory_plan("40k", "v2", "")["batchSize"], 12)
+            self.assertEqual(server.training_memory_plan("48k", "v2", "")["batchSize"], 9)
+        with mock.patch.object(server, "_gpu_memory_info", return_value=None):
+            cpu = server.training_memory_plan("40k", "v2", "")
+        self.assertEqual((cpu["batchSize"], cpu["cacheDataInGpu"], cpu["halfPrecision"]),
+                         (2, False, False))
+        # Auto mode overrides whatever stale manual values the UI sent.
+        params = {"sampleRate": "40k", "version": "v2", "gpus": "0",
+                  "batchSize": 8, "cacheDataInGpu": True, "halfPrecision": False,
+                  "memoryMode": "auto"}
+        with mock.patch.object(server, "_gpu_memory_info", return_value=small):
+            server._resolve_training_memory(params)
+        self.assertEqual((params["batchSize"], params["cacheDataInGpu"],
+                          params["halfPrecision"]), (3, False, True))
+
+    def test_cuda_oom_is_translated_with_retry_batch(self):
+        log = ("$ ['python', 'train/train.py', '-bs', '8']\n"
+               "Training epoch: 1 [0%]\n"
+               "Traceback (most recent call last):\n"
+               "  File \"train.py\", line 509, in train_and_evaluate\n"
+               "RuntimeError: CUDA error: out of memory\n")
+        messages = server._cuda_oom_messages(log, 8)
+        self.assertEqual(messages["errorKind"], "cuda_oom")
+        self.assertEqual(messages["suggestedBatchSize"], 4)
+        self.assertIn("Retry with batch size 4", messages["messageEn"])
+        self.assertIn("تلاش دوباره", messages["messageFa"])
+        tail = server._readable_task_log_tail(log, messages)
+        self.assertNotIn("Traceback", tail)
+        self.assertIsNone(server._cuda_oom_messages("Training epoch: 2 [10%]", 8))
+        self.assertEqual(server._cuda_oom_messages(log, 1)["suggestedBatchSize"], 1)
 
     def test_popen_never_uses_shell_and_uses_engine_cwd(self):
         process = mock.Mock()
@@ -1720,7 +1766,8 @@ class SyncRegressionTests(unittest.TestCase):
             params = {
                 "expName": "voice", "sampleRate": "40k", "version": "v2", "ifF0": True,
                 "speakerId": 0, "totalEpoch": 20, "saveEveryEpoch": 5, "batchSize": 4,
-                "cacheDataInGpu": False, "saveOnlyLatest": True, "saveEveryWeights": True,
+                "cacheDataInGpu": False, "memoryMode": "manual", "halfPrecision": True,
+            "saveOnlyLatest": True, "saveEveryWeights": True,
                 "pretrainedGPath": "", "pretrainedDPath": "", "gpus": "",
                 "baseModelPath": "", "resumeMode": "", "buildIndexAfterTraining": True,
             }
@@ -2003,6 +2050,7 @@ class SyncRegressionTests(unittest.TestCase):
                        "cpuProcesses": 1, "normalizeLoudness": True,
                        "maxSliceSeconds": 3.7, "speakerId": 0, "totalEpoch": 1,
                        "saveEveryEpoch": 1, "batchSize": 1, "cacheDataInGpu": False,
+                       "memoryMode": "auto", "halfPrecision": True,
                        "saveOnlyLatest": True, "saveEveryWeights": True,
                        "sampleRate": "40k"})
         with tempfile.TemporaryDirectory() as temporary:

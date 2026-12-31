@@ -66,7 +66,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 ## ✨ Studio features
 
-- **One-click training** — preprocessing → feature extraction → training → index as one chain with stage/epoch progress, log and Stop. **Multi-speaker training** follows upstream: one `Name_ID_Repeat` subfolder per speaker (ID 0–109), repeat weighting, and a separate retrieval index per speaker.
+- **One-click training** — preprocessing → feature extraction → training → index as one chain with stage/epoch progress, log and Stop. **GPU memory is detected automatically**: batch size, GPU dataset cache and half precision are chosen from the card's real free VRAM (shown with the reason on the training page), so the user never guesses a batch size; manual values exist only under Advanced. If a run still hits CUDA out-of-memory, the failure is explained in English/Persian with a one-click retry at half the batch size instead of a raw traceback. **Multi-speaker training** follows upstream: one `Name_ID_Repeat` subfolder per speaker (ID 0–109), repeat weighting, and a separate retrieval index per speaker.
 - **Model workshop** — inspect and edit a model's embedded info, check real A/B compatibility (version, sample rate, F0, config and tensor shapes) before merging, and import / rename / delete local models. ONNX export requires the optional `onnx-export` dependency and the result is verified with the ONNX checker.
 - **Conversion** — recursive batch conversion that preserves folder structure with per-file results, a chosen output folder for single conversion, real waveform and duration decoded from the actual files, and progress/cancel for single conversion and separation. Separation model config stem names (such as capitalised Vocals/Instrumental in BS Roformer) are normalised to the names the engine expects before running, so the vocal and instrumental stems really are produced and handed to Final Mix; user files are never modified and separation failures are readable in English/Persian.
 - **Final Mix** — the converted cloned vocal is laid over the instrumental stem inside the app (FFmpeg): both stems align to 48 kHz stereo, vocal/music loudness adjust in real dB, an optional gentle limiter prevents clipping, output lasts as long as the longer stem, and WAV/MP3/FLAC export never overwrites an existing file. The instrumental arrives prefilled from Audio Separation and the converted vocal from Voice Conversion, with preview playback and progress/cancel.
@@ -153,7 +153,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (109 tests)
+# Backend tests (111 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

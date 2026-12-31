@@ -588,6 +588,7 @@ EXTRACT_SCHEMA = {
 TRAIN_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "speakerId": int,
     "totalEpoch": int, "saveEveryEpoch": int, "batchSize": int, "cacheDataInGpu": bool,
+    "memoryMode": str, "halfPrecision": bool,
     "saveOnlyLatest": bool, "saveEveryWeights": bool, "pretrainedGPath": str,
     "pretrainedDPath": str, "gpus": str,
     # Clone-voice path: a downloaded voice model as the training base,
@@ -598,13 +599,15 @@ TRAIN_SCHEMA = {
 }
 INDEX_SCHEMA = {"expName": str, "version": str, "featureDir": str, "indexAlgorithm": str,
                 "trainingMode": str}
+MEMORY_PLAN_SCHEMA = {"sampleRate": str, "version": str, "gpus": str}
 # One-click training: every stage's fields in one request; the chain runs
 # preprocess -> extract -> train -> index in one cancellable task.
 ONE_CLICK_SCHEMA = {
     "expName": str, "sampleRate": str, "version": str, "ifF0": bool, "trainsetDir": str,
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
     "gpuIndices": str, "speakerId": int, "totalEpoch": int, "saveEveryEpoch": int,
-    "batchSize": int, "cacheDataInGpu": bool, "saveOnlyLatest": bool,
+    "batchSize": int, "cacheDataInGpu": bool, "memoryMode": str,
+    "halfPrecision": bool, "saveOnlyLatest": bool,
     "saveEveryWeights": bool, "pretrainedGPath": str, "pretrainedDPath": str,
     "gpus": str, "baseModelPath": str, "resumeMode": str, "trainingMode": str,
     "indexAlgorithm": str,
@@ -694,6 +697,69 @@ def _zero_preprocess_success_messages(log_text):
     }
 
 
+def _cuda_oom_messages(log_text, batch_size=None):
+    """Readable bilingual CUDA OOM explanation with a concrete retry size.
+
+    Training used to die in epoch 1 with a raw torch traceback when the
+    fixed default batch did not fit the card. The user should never have
+    to guess a batch size: memory settings are auto-detected from real
+    VRAM, and if a run still runs out, the retry size is computed here.
+    """
+    text = log_text or ""
+    if not re.search(r"CUDA error: out of memory|CUDA out of memory|OutOfMemoryError", text, re.I):
+        return None
+    try:
+        current = int(batch_size) if batch_size else None
+    except (TypeError, ValueError):
+        current = None
+    if current is None:
+        match = re.search(r"['\"]-bs['\"]\s*,\s*['\"](\d+)['\"]|batch_size['\"]?\s*[:=]\s*(\d+)", text)
+        if match:
+            current = int(match.group(1) or match.group(2))
+    suggested = max(1, current // 2) if current and current > 1 else 1
+    current_label_en = f" with batch size {current}" if current else ""
+    current_label_fa = f" با اندازه‌ی دسته‌ی {current}" if current else ""
+    return {
+        "errorKind": "cuda_oom",
+        "currentBatchSize": current,
+        "suggestedBatchSize": suggested,
+        "messageEn": (
+            f"Training ran out of GPU memory (CUDA out of memory){current_label_en}. "
+            f"Retry with batch size {suggested}, GPU dataset cache off and half precision on; "
+            "the retry button below applies that automatically. Memory settings are normally "
+            "detected automatically from your card's real free VRAM, so you do not need to guess."
+        ),
+        "messageFa": (
+            f"حافظه‌ی کارت گرافیک هنگام آموزش پر شد (CUDA out of memory){current_label_fa}. "
+            f"با اندازه‌ی دسته‌ی {suggested}، ذخیره‌ی دیتاست در حافظه‌ی گرافیک خاموش و دقت نیمه روشن "
+            "دوباره تلاش کنید؛ دکمه‌ی تلاش دوباره در پایین همین را خودکار اعمال می‌کند. تنظیمات حافظه "
+            "معمولاً خودکار از VRAM آزاد واقعی کارت شما شناسایی می‌شوند و نیازی به حدس‌زدن نیست."
+        ),
+    }
+
+
+def _readable_task_log_tail(log_text, messages):
+    """Log tail for the UI without the raw traceback of a translated error."""
+    if not messages:
+        return (log_text or "")[-4000:]
+    kept = []
+    skipping = False
+    for line in (log_text or "").splitlines():
+        if line.startswith("Traceback (most recent call last)"):
+            skipping = True
+            continue
+        if skipping:
+            if line.startswith(("RuntimeError:", "torch.", "CUDA kernel errors",
+                                 "For debugging", "Compile with")):
+                continue
+            if line.startswith((" ", "\t")) or re.match(r"^\s*\^+\s*$", line):
+                continue
+            skipping = False
+        kept.append(line)
+    return "\n".join(kept)[-4000:]
+
+
+
 def _popen(command, log_handle, extra_env=None):
     environment = os.environ.copy()
     environment.update(extra_env or {})
@@ -744,7 +810,11 @@ def _run_task(key, task):
             state = "failed"
         task_messages = {}
         if key.startswith("train:") and not task["cancelled"]:
-            task_messages = _zero_preprocess_success_messages(output) or {}
+            metadata = task.get("metadata") or {}
+            task_messages = (
+                _cuda_oom_messages(output, metadata.get("batchSize"))
+                or _zero_preprocess_success_messages(output) or {}
+            )
             if task_messages:
                 state = "failed"
                 if task_messages["messageEn"] not in output:
@@ -768,12 +838,17 @@ def _run_task(key, task):
                 TASKS.pop(key, None)
                 TASK_RESULTS[key] = {
                     "state": "cancelled" if task["cancelled"] else state, "exitCode": return_code,
-                    "logPath": str(task["logPath"]), "logTail": output[-4000:],
+                    "logPath": str(task["logPath"]),
+                    "logTail": _readable_task_log_tail(output, task_messages),
                     "outputs": outputs,
                     "progress": _task_progress(output),
                     "result": _task_result(output),
                     "messageEn": task_messages.get("messageEn", ""),
                     "messageFa": task_messages.get("messageFa", ""),
+                    "errorKind": task_messages.get("errorKind", ""),
+                    "currentBatchSize": task_messages.get("currentBatchSize"),
+                    "suggestedBatchSize": task_messages.get("suggestedBatchSize"),
+                    "trainingMemory": (task.get("metadata") or {}).get("trainingMemory"),
                 }
 
 
@@ -841,7 +916,7 @@ def _task_progress(log_text):
     return progress
 
 
-def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stages=None):
+def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stages=None, metadata=None):
     if not commands or any(not isinstance(command, list) for command in commands):
         raise ValueError("commands must be a non-empty list of argv lists")
     # The engine scripts append to preprocess.log etc. themselves, so the captured output needs its own file.
@@ -860,6 +935,7 @@ def launch_task(key, commands, log_path, extra_env=None, on_complete=None, stage
             "process": process, "commands": commands, "log": log_handle,
             "cancelled": False, "env": extra_env, "logPath": log_path,
             "onComplete": on_complete, "stages": stages or [],
+            "metadata": metadata or {},
         }
         TASKS[key] = task
         thread = threading.Thread(target=_run_task, args=(key, task), daemon=True, name=f"rvc-{key}")
@@ -2252,13 +2328,184 @@ def _training_paths(exp_dir, version, if_f0, speaker_id=0, manifest=None):
     return lines, mute
 
 
+
+def _gpu_memory_info(gpu_index=0):
+    """Real total/free VRAM for one card, from torch or nvidia-smi.
+
+    Free VRAM is what decides whether a batch fits, so the automatic
+    training-memory plan is built on it, never on a fixed default.
+    Returns None when no CUDA card can be measured.
+    """
+    try:
+        import torch
+        if torch.cuda.is_available() and gpu_index < torch.cuda.device_count():
+            free, total = torch.cuda.mem_get_info(gpu_index)
+            properties = torch.cuda.get_device_properties(gpu_index)
+            return {
+                "gpuModel": torch.cuda.get_device_name(gpu_index),
+                "vramTotalGiB": round(total / 1024**3, 2),
+                "vramFreeGiB": round(free / 1024**3, 2),
+                "computeCapability": f"{properties.major}.{properties.minor}",
+                "source": "torch.cuda",
+            }
+    except Exception:
+        pass
+    if shutil.which("nvidia-smi"):
+        try:
+            result = subprocess.run(
+                ["nvidia-smi",
+                 f"--id={gpu_index}",
+                 "--query-gpu=name,memory.total,memory.free,compute_cap",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, check=False)
+            if result.returncode == 0 and result.stdout.strip():
+                name, total_mib, free_mib, capability = [
+                    part.strip() for part in result.stdout.strip().splitlines()[0].split(",")]
+                return {
+                    "gpuModel": name,
+                    "vramTotalGiB": round(float(total_mib) / 1024, 2),
+                    "vramFreeGiB": round(float(free_mib) / 1024, 2),
+                    "computeCapability": capability,
+                    "source": "nvidia-smi",
+                }
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def _auto_batch_size(free_gib, sample_rate="40k", version="v2"):
+    """Conservative batch that fits the measured free VRAM.
+
+    The old fixed default of 8 died with CUDA OOM in epoch 1 on a card
+    it did not fit. These tiers leave headroom for the generator and
+    discriminator, optimizer state and fragmentation; a slightly small
+    batch only trains a little slower, an OOM trains not at all.
+    """
+    if free_gib is None:
+        return 2
+    if free_gib < 4:
+        batch = 1
+    elif free_gib < 6:
+        batch = 2
+    elif free_gib < 8:
+        batch = 3
+    elif free_gib < 10:
+        batch = 4
+    elif free_gib < 12:
+        batch = 6
+    elif free_gib < 16:
+        batch = 8
+    elif free_gib < 24:
+        batch = 12
+    else:
+        batch = 16
+    if sample_rate == "48k":
+        batch = max(1, int(batch * 0.75))
+    elif sample_rate == "32k":
+        batch = int(batch * 1.25)
+    if version == "v1":
+        batch = int(batch * 1.25)
+    return max(1, min(32, batch))
+
+
+def training_memory_plan(sample_rate="40k", version="v2", gpus="", exp_dir=None):
+    """Automatic training-memory settings from the card's real VRAM.
+
+    Batch size, GPU dataset cache and half precision are detected, not
+    guessed by the user; manual values exist only as an advanced option.
+    """
+    indices = gpu_list(gpus, "gpus") if gpus else []
+    gpu_index = int(indices[0]) if indices else 0
+    info = _gpu_memory_info(gpu_index)
+    if info is None:
+        plan = {
+            "mode": "auto", "batchSize": 2, "cacheDataInGpu": False,
+            "halfPrecision": False, "gpuModel": "CPU / no CUDA GPU measured",
+            "vramTotalGiB": None, "vramFreeGiB": None,
+            "computeCapability": "", "source": "fallback",
+        }
+        plan["messageEn"] = (
+            "No CUDA GPU memory could be measured, so a safe CPU plan is used: "
+            "batch size 2, GPU dataset cache off, half precision off.")
+        plan["messageFa"] = (
+            "حافظه‌ی کارت گرافیک CUDA قابل اندازه‌گیری نبود، پس برنامه‌ی امن پردازنده "
+            "استفاده می‌شود: اندازه‌ی دسته ۲، ذخیره‌ی دیتاست در حافظه‌ی گرافیک خاموش، دقت نیمه خاموش.")
+        return plan
+    free = info["vramFreeGiB"]
+    batch = _auto_batch_size(free, sample_rate, version)
+    try:
+        capability = float(info["computeCapability"])
+    except (TypeError, ValueError):
+        capability = 0
+    half = capability >= 6.0 or capability == 0
+    # Caching the dataset in VRAM only pays when there is clearly room
+    # after the model; on smaller cards it is exactly what tips a run
+    # into OOM, so it stays off unless free VRAM and dataset size allow.
+    cache = False
+    if exp_dir is not None and free >= 16:
+        gt_dir = Path(exp_dir) / "0_gt_wavs"
+        try:
+            dataset_bytes = sum(path.stat().st_size for path in gt_dir.glob("*.wav"))
+        except OSError:
+            dataset_bytes = 0
+        cache = 0 < dataset_bytes <= free * 1024**3 * 0.08
+    plan = {
+        "mode": "auto", "batchSize": batch, "cacheDataInGpu": cache,
+        "halfPrecision": half, **info,
+    }
+    cache_en = "on" if cache else "off"
+    cache_fa = "روشن" if cache else "خاموش"
+    half_en = "on" if half else "off"
+    half_fa = "روشن" if half else "خاموش"
+    plan["messageEn"] = (
+        f"Detected automatically from {info['gpuModel']}: {free:.1f} GiB free of "
+        f"{info['vramTotalGiB']:.1f} GiB VRAM, so batch size {batch}, GPU dataset "
+        f"cache {cache_en} and half precision {half_en} were chosen to fit this card. "
+        "You do not need to guess; manual values are under Advanced.")
+    plan["messageFa"] = (
+        f"خودکار از {info['gpuModel']} شناسایی شد: {free:.1f} گیگابایت از "
+        f"{info['vramTotalGiB']:.1f} گیگابایت VRAM آزاد است، پس اندازه‌ی دسته {batch}، "
+        f"ذخیره‌ی دیتاست در حافظه‌ی گرافیک {cache_fa} و دقت نیمه {half_fa} انتخاب شد تا "
+        "روی همین کارت جا شود. نیازی به حدس‌زدن نیست؛ مقادیر دستی در بخش پیشرفته‌اند.")
+    return plan
+
+
+def _resolve_training_memory(params, exp_dir=None):
+    """Apply auto (default) or advanced-manual memory settings in place."""
+    mode = str(params.get("memoryMode") or "auto").strip().lower()
+    if mode not in {"auto", "manual"}:
+        raise HTTPException(400, "memoryMode must be 'auto' or 'manual'")
+    params["memoryMode"] = mode
+    if mode == "manual":
+        if not 1 <= int(params.get("batchSize") or 0) <= 64:
+            raise HTTPException(400, "batchSize must be between 1 and 64")
+        params["cacheDataInGpu"] = bool(params.get("cacheDataInGpu"))
+        params["halfPrecision"] = bool(params.get("halfPrecision", True))
+        plan = {
+            "mode": "manual", "batchSize": int(params["batchSize"]),
+            "cacheDataInGpu": params["cacheDataInGpu"],
+            "halfPrecision": params["halfPrecision"],
+            "messageEn": "Advanced manual memory settings are in use.",
+            "messageFa": "تنظیمات دستی پیشرفته‌ی حافظه در حال استفاده است.",
+        }
+    else:
+        plan = training_memory_plan(
+            params.get("sampleRate", "40k"), params.get("version", "v2"),
+            params.get("gpus", ""), exp_dir)
+        params["batchSize"] = plan["batchSize"]
+        params["cacheDataInGpu"] = plan["cacheDataInGpu"]
+        params["halfPrecision"] = plan["halfPrecision"]
+    params["_trainingMemory"] = plan
+    return plan
+
+
 def prepare_training(params):
     exp_name = valid_name(params["expName"], "expName")
     if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
         raise HTTPException(400, "Unsupported sampleRate or version")
     if not 0 <= params["speakerId"] <= 109 or not 1 <= params["totalEpoch"] <= 1200:
         raise HTTPException(400, "speakerId must be 0..109 and totalEpoch must be 1..1200")
-    if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or params["batchSize"] < 1:
+    if not 1 <= params["saveEveryEpoch"] <= params["totalEpoch"] or not 1 <= params["batchSize"] <= 64:
         raise HTTPException(400, "Invalid saveEveryEpoch or batchSize")
     gpu_list(params["gpus"], "gpus")
     mode = _training_mode(params)
@@ -2308,6 +2555,11 @@ def prepare_training(params):
         training_config.setdefault("model", {})["spk_embed_dim"] = \
             template.get("model", {}).get("spk_embed_dim", 109)
     training_config["adapter"] = stamp
+    # Half precision is part of the automatic memory plan (or the advanced
+    # manual choice); upstream reads it as train.fp16_run.
+    training_config.setdefault("train", {})["fp16_run"] = bool(params.get("halfPrecision", True))
+    training_config["train"]["batch_size"] = int(params["batchSize"])
+    training_config["training_is_half"] = bool(params.get("halfPrecision", True))
     config_path.write_text(json.dumps(training_config, ensure_ascii=False, indent=2), encoding="utf-8")
     return exp_dir
 
@@ -2344,6 +2596,9 @@ def training_commands(params):
     else:
         generator, discriminator, info = _resolve_training_base(params, exp_dir)
         params["_cloneBase"] = info
+    # Memory settings are detected from real free VRAM by default; the
+    # user never has to guess a batch size that fits their card.
+    _resolve_training_memory(params, exp_dir)
     prepare_training(params)
     if checkpoints and resume_mode == "fresh":
         archive = _archive_training_checkpoints(exp_dir, checkpoints)
@@ -2418,6 +2673,15 @@ def training_extract(body: dict):
     return envelope("train.extract", "F0/HuBERT feature extraction started", payload)
 
 
+@app.post("/api/training/memory-plan")
+def training_memory_plan_endpoint(body: dict):
+    params = parse_body(MEMORY_PLAN_SCHEMA, body)
+    if params["sampleRate"] not in SAMPLE_RATES or params["version"] not in {"v1", "v2"}:
+        raise HTTPException(400, "Unsupported sampleRate or version")
+    plan = training_memory_plan(params["sampleRate"], params["version"], params["gpus"])
+    return envelope("train.memory_plan", plan["messageEn"], plan)
+
+
 @app.post("/api/training/start")
 def training_start(body: dict):
     params = parse_body(TRAIN_SCHEMA, body)
@@ -2434,7 +2698,10 @@ def training_start(body: dict):
         f"train:{params['expName']}", commands, log_path, {"RVC_CUDA_GRAPH": "0"},
         on_complete=lambda: _sync_training_outputs(params["expName"]),
         stages=["train", "index"][:len(commands)],
+        metadata={"batchSize": params["batchSize"],
+                  "trainingMemory": params.get("_trainingMemory")},
     )
+    payload["trainingMemory"] = params.get("_trainingMemory", {})
     payload["cloneBase"] = params.get("_cloneBase", {})
     payload["commandCount"] = len(commands)
     return envelope("train.start", "Model training started", payload)
@@ -2531,6 +2798,7 @@ def training_one_click(body: dict):
     # Validate the dataset shape now (multi-speaker folders, readable
     # trainset) instead of inside the worker.
     preprocess_command(params)
+    memory_plan = _resolve_training_memory(params, exp_dir)
     ensure_dirs()
     task_suffix = uuid.uuid4().hex
     request_path = DATA_DIR / "tasks" / f"one-click-{task_suffix}.json"
@@ -2542,7 +2810,9 @@ def training_one_click(body: dict):
         log_path, {"RVC_WORKER": "1"},
         on_complete=lambda: _sync_training_outputs(exp_name),
         stages=["one-click"],
+        metadata={"batchSize": params["batchSize"], "trainingMemory": memory_plan},
     )
+    payload["trainingMemory"] = memory_plan
     payload["commandCount"] = 4
     payload["dataset"] = dataset_summary
     return envelope("train.one_click",

@@ -19,6 +19,7 @@ import {
   ModelInventoryEntry,
   PretrainedVariant,
   RvcSampleRate,
+  TrainingMemoryPlan,
   TrainingMode,
   RvcVersion,
   VoiceProfile,
@@ -81,6 +82,11 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
   const [totalEpoch, setTotalEpoch] = useState(200);
   const [saveEveryEpoch, setSaveEveryEpoch] = useState(25);
   const [batchSize, setBatchSize] = useState(8);
+  // Memory settings are detected automatically from real free VRAM;
+  // manual batch/cache/half values live under Advanced only.
+  const [memoryMode, setMemoryMode] = useState<'auto' | 'manual'>('auto');
+  const [halfPrecision, setHalfPrecision] = useState(true);
+  const [memoryPlan, setMemoryPlan] = useState<TrainingMemoryPlan | null>(null);
   const [speakerId, setSpeakerId] = useState(0);
   const [cacheDataInGpu, setCacheDataInGpu] = useState(false);
   const [saveOnlyLatest, setSaveOnlyLatest] = useState(true);
@@ -156,6 +162,20 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
       setRecordingsRoot(payload.recordingsRoot ?? '');
     }
   };
+
+  useEffect(() => {
+    let active = true;
+    void rvcBackendBridge.trainingMemoryPlan(sampleRate, version, gpus).then((res) => {
+      if (!active || !res.accepted || !res.payloadPreview) return;
+      setMemoryPlan(res.payloadPreview);
+      if (memoryMode === 'auto') {
+        setBatchSize(res.payloadPreview.batchSize);
+        setCacheDataInGpu(res.payloadPreview.cacheDataInGpu);
+        setHalfPrecision(res.payloadPreview.halfPrecision);
+      }
+    });
+    return () => { active = false; };
+  }, [sampleRate, version, gpus, memoryMode]);
 
   useEffect(() => {
     void refreshVoiceProjects();
@@ -266,7 +286,10 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
     onBridgeReceipt(res);
   };
 
-  const handleStartTraining = async (modeOverride?: '' | 'resume' | 'fresh') => {
+  const handleStartTraining = async (
+    modeOverride?: '' | 'resume' | 'fresh',
+    memoryOverride?: {batchSize: number; cacheDataInGpu: boolean; halfPrecision: boolean},
+  ) => {
     const chosenResumeMode = modeOverride ?? resumeMode;
     const res = await rvcBackendBridge.startTraining({
       expName,
@@ -276,8 +299,10 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
       speakerId,
       totalEpoch,
       saveEveryEpoch,
-      batchSize,
-      cacheDataInGpu,
+      batchSize: memoryOverride?.batchSize ?? batchSize,
+      cacheDataInGpu: memoryOverride?.cacheDataInGpu ?? cacheDataInGpu,
+      memoryMode: memoryOverride ? 'manual' : memoryMode,
+      halfPrecision: memoryOverride?.halfPrecision ?? halfPrecision,
       saveOnlyLatest,
       saveEveryWeights,
       pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
@@ -310,6 +335,8 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
       saveEveryEpoch,
       batchSize,
       cacheDataInGpu,
+      memoryMode,
+      halfPrecision,
       saveOnlyLatest,
       saveEveryWeights,
       pretrainedGPath: baseMode === 'pretrained' ? pretrainedGPath : '',
@@ -661,6 +688,27 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
           {tr('Job Status & Log', 'وضعیت و گزارش کار')}
         </h2>
         <TaskStatus task={task} />
+        {task?.state === 'failed' && task.errorKind === 'cuda_oom' && task.suggestedBatchSize ? (
+          <button
+            type="button"
+            onClick={() => {
+              const suggested = task.suggestedBatchSize ?? 1;
+              setMemoryMode('manual');
+              setBatchSize(suggested);
+              setCacheDataInGpu(false);
+              setHalfPrecision(true);
+              void handleStartTraining(undefined, {
+                batchSize: suggested, cacheDataInGpu: false, halfPrecision: true,
+              });
+            }}
+            className="mt-3 h-9 px-4 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+          >
+            {tr(
+              `Retry automatically with batch size ${task.suggestedBatchSize}`,
+              `تلاش دوباره‌ی خودکار با اندازه‌ی دسته‌ی ${task.suggestedBatchSize}`,
+            )}
+          </button>
+        ) : null}
       </div>
 
       {stage === 'dataset' && (
@@ -911,18 +959,25 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <SliderParameter
-                id="tr-batch-size"
-                label={tr('Batch Size per GPU', 'اندازه دسته (Batch) به ازای GPU')}
-                value={batchSize}
-                min={1}
-                max={64}
-                step={1}
-                defaultValue={8}
-                onChange={setBatchSize}
-              />
+            <div className="rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 p-3 space-y-1">
+              <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                {tr('GPU memory: detected automatically', 'حافظه‌ی گرافیک: شناسایی خودکار')}
+              </p>
+              <p className="text-[11px] leading-relaxed text-emerald-700 dark:text-emerald-300">
+                {memoryPlan
+                  ? (locale === 'fa' ? memoryPlan.messageFa : memoryPlan.messageEn)
+                  : tr('Measuring your graphics card…', 'در حال اندازه‌گیری کارت گرافیک شما…')}
+              </p>
+              {memoryPlan ? (
+                <p dir="ltr" className="font-mono text-[11px] text-emerald-800 dark:text-emerald-200">
+                  batch={memoryMode === 'auto' ? memoryPlan.batchSize : batchSize}
+                  {' · '}cache={String(memoryMode === 'auto' ? memoryPlan.cacheDataInGpu : cacheDataInGpu)}
+                  {' · '}half={String(memoryMode === 'auto' ? memoryPlan.halfPrecision : halfPrecision)}
+                </p>
+              ) : null}
+            </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label
                   htmlFor="tr-speaker-id"
@@ -1071,17 +1126,59 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
               )}
             </div>
 
+            <details className="rounded-md border border-zinc-200 dark:border-[#242429] p-3">
+              <summary className="cursor-pointer text-xs font-semibold">
+                {tr('Advanced: manual GPU memory settings', 'پیشرفته: تنظیمات دستی حافظه‌ی گرافیک')}
+              </summary>
+              <div className="pt-3 space-y-4">
+                <ToggleParameter
+                  id="tr-memory-manual"
+                  label={tr('Set memory values manually', 'تنظیم دستی مقادیر حافظه')}
+                  description={tr(
+                    'Off is recommended: batch size, GPU cache and half precision are detected from real free VRAM.',
+                    'خاموش توصیه می‌شود: اندازه‌ی دسته، ذخیره در حافظه‌ی گرافیک و دقت نیمه از VRAM آزاد واقعی شناسایی می‌شوند.'
+                  )}
+                  checked={memoryMode === 'manual'}
+                  onChange={(checked) => setMemoryMode(checked ? 'manual' : 'auto')}
+                />
+                {memoryMode === 'manual' ? (
+                  <>
+                    <SliderParameter
+                      id="tr-batch-size"
+                      label={tr('Batch Size per GPU', 'اندازه دسته (Batch) به ازای GPU')}
+                      value={batchSize}
+                      min={1}
+                      max={64}
+                      step={1}
+                      defaultValue={memoryPlan?.batchSize ?? 8}
+                      onChange={setBatchSize}
+                    />
+                    <ToggleParameter
+                      id="tr-cache-gpu"
+                      label={tr('Cache Training Set in GPU VRAM', 'ذخیره دیتاست در حافظه گرافیک (VRAM)')}
+                      description={tr(
+                        'Speeds up small datasets by preloading wavs to VRAM; can cause out-of-memory on smaller cards.',
+                        'با بارگذاری پیش‌دستانه در VRAM دیتاست‌های کوتاه را سریع‌تر می‌کند؛ روی کارت‌های کوچک‌تر می‌تواند حافظه را پر کند.'
+                      )}
+                      checked={cacheDataInGpu}
+                      onChange={setCacheDataInGpu}
+                    />
+                    <ToggleParameter
+                      id="tr-half-precision"
+                      label={tr('Half precision (FP16)', 'دقت نیمه (FP16)')}
+                      description={tr(
+                        'Uses less VRAM on CUDA cards; keep on unless training becomes unstable.',
+                        'روی کارت‌های CUDA حافظه‌ی کمتری مصرف می‌کند؛ مگر هنگام ناپایداری آموزش روشن بماند.'
+                      )}
+                      checked={halfPrecision}
+                      onChange={setHalfPrecision}
+                    />
+                  </>
+                ) : null}
+              </div>
+            </details>
+
             <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] divide-y divide-zinc-100 dark:divide-[#1E1E24]">
-              <ToggleParameter
-                id="tr-cache-gpu"
-                label={tr('Cache Training Set in GPU VRAM', 'ذخیره دیتاست در حافظه گرافیک (VRAM)')}
-                description={tr(
-                  'Speeds up small datasets (<10 min) by preloading wavs to VRAM.',
-                  'سرعت آموزش دیتاست‌های کوتاه (کمتر از ۱۰ دقیقه) را با بارگذاری پیش‌دستانه در VRAM افزایش می‌دهد.'
-                )}
-                checked={cacheDataInGpu}
-                onChange={setCacheDataInGpu}
-              />
               <ToggleParameter
                 id="tr-save-latest"
                 label={tr('Save Only Latest Checkpoint (G/D)', 'ذخیره تنها آخرین چک‌پوینت (G/D)')}

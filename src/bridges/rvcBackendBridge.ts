@@ -19,6 +19,7 @@ import {
   RealtimeSessionStatus,
   SystemProfile,
   TaskInfo,
+  TrainingMemoryPlan,
   TrainingParams,
   Uvr5ModelStatus,
   Uvr5Params,
@@ -245,6 +246,8 @@ export const rvcBackendBridge = {
     dispatch('train.preprocess', '/api/training/preprocess', params),
   extractFeatures: (params: FeatureExtractionParams) =>
     dispatch('train.extract', '/api/training/extract', params),
+  trainingMemoryPlan: (sampleRate: string, version: string, gpus: string) =>
+    dispatch<TrainingMemoryPlan>('train.memory_plan', '/api/training/memory-plan', {sampleRate, version, gpus}),
   startTraining: (params: TrainingParams) =>
     dispatch('train.start', '/api/training/start', params),
   oneClickTraining: (params: OneClickTrainingParams) =>
