@@ -73,10 +73,12 @@ import server
 class AdapterTests(unittest.TestCase):
     def setUp(self):
         self.old_engine = server.ENGINE_DIR
+        self.old_data_dir = server.DATA_DIR
         self.old_config = server.CONFIG.copy()
 
     def tearDown(self):
         server.ENGINE_DIR = self.old_engine
+        server.DATA_DIR = self.old_data_dir
         server.CONFIG = self.old_config
         server.apply_config(server.CONFIG)
 
@@ -668,21 +670,21 @@ class AdapterTests(unittest.TestCase):
         # without touching the user's files.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            server.ENGINE_DIR = root
-            server.DATA_DIR = root / "data"
-            server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
-            weights = root / "assets/pymss_weights"
-            weights.mkdir(parents=True)
-            checkpoint = weights / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
-            checkpoint.write_bytes(b"checkpoint")
-            config_path = weights / "model_bs_roformer_ep_368_sdr_12.9628.yaml"
-            config_path.write_text(config, encoding="utf-8")
-            staging = server._pymss_staging_root("vocals-bs-roformer-368")
-            staged_config = (staging / config_path.name).read_text(encoding="utf-8")
-            self.assertIn("- vocals", staged_config)
-            self.assertEqual(
-                (staging / checkpoint.name).read_bytes(), b"checkpoint")
-            self.assertIn("Vocals", config_path.read_text(encoding="utf-8"))
+            with mock.patch.object(server, "ENGINE_DIR", root), \
+                 mock.patch.object(server, "DATA_DIR", root / "data"):
+                server.CONFIG["weightUvr5Root"] = "assets/pymss_weights"
+                weights = root / "assets/pymss_weights"
+                weights.mkdir(parents=True)
+                checkpoint = weights / "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
+                checkpoint.write_bytes(b"checkpoint")
+                config_path = weights / "model_bs_roformer_ep_368_sdr_12.9628.yaml"
+                config_path.write_text(config, encoding="utf-8")
+                staging = server._pymss_staging_root("vocals-bs-roformer-368")
+                staged_config = (staging / config_path.name).read_text(encoding="utf-8")
+                self.assertIn("- vocals", staged_config)
+                self.assertEqual(
+                    (staging / checkpoint.name).read_bytes(), b"checkpoint")
+                self.assertIn("Vocals", config_path.read_text(encoding="utf-8"))
         # The failure message is readable in both languages, with no
         # upstream traceback or Chinese text.
         message = server._separation_error_message(
@@ -979,8 +981,11 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(profile["gpuDriverVersion"], "560.94")
         self.assertEqual(profile["acceleratorBackend"], "cpu")
         self.assertIn("CUDA PyTorch wheel", profile["acceleratorCompatibility"])
-        # Without nvidia-smi the probe must stay exactly as before (no GPU).
-        with mock.patch.object(server.shutil, "which", return_value=None):
+        # Without nvidia-smi and without a Windows CIM adapter the probe
+        # must stay exactly as before (no GPU). CIM is mocked too: on a
+        # Windows runner it would otherwise report the runner's adapter.
+        with mock.patch.object(server.shutil, "which", return_value=None), \
+             mock.patch.object(server, "_windows_gpu_info", return_value=None):
             plain = server.system_profile()
         self.assertEqual(plain["gpuVendor"], "none")
         self.assertEqual(plain["acceleratorBackend"], "cpu")
@@ -1053,6 +1058,17 @@ class AdapterTests(unittest.TestCase):
 
 
 class SyncRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.old_engine = server.ENGINE_DIR
+        self.old_data_dir = server.DATA_DIR
+        self.old_config = server.CONFIG.copy()
+
+    def tearDown(self):
+        server.ENGINE_DIR = self.old_engine
+        server.DATA_DIR = self.old_data_dir
+        server.CONFIG = self.old_config
+        server.apply_config(server.CONFIG)
+
     def voice(self, **changes):
         value = {
             "modelPath": "model.pth", "speakerId": 0, "inputAudioPath": "in.wav",
@@ -2332,16 +2348,24 @@ class SyncRegressionTests(unittest.TestCase):
 
     def test_heavy_caches_and_temp_live_under_data_dir(self):
         import os
-        for key in ("PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME",
-                    "TORCH_HOME", "NUMBA_CACHE_DIR", "MPLCONFIGDIR",
-                    "CUDA_CACHE_PATH", "TORCHINDUCTOR_CACHE_DIR",
-                    "TRITON_CACHE_DIR", "PIP_CONFIG_FILE"):
-            value = os.environ.get(key, "")
+        # A stale inherited environment pointing at C: must be re-pinned
+        # under the chosen folder when a child environment is built.
+        stale = {key: "C:\\Users\\stale\\cache" for key in (
+            "PIP_CACHE_DIR", "TMP", "TEMP", "HF_HOME", "TORCH_HOME",
+            "NUMBA_CACHE_DIR", "MPLCONFIGDIR", "CUDA_CACHE_PATH",
+            "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "PIP_CONFIG_FILE",
+            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
+        stale["PIP_TARGET"] = "C:\\Users\\stale\\target"
+        stale["PIP_PREFIX"] = "C:\\Users\\stale\\prefix"
+        env = server.pin_heavy_paths_to_chosen_folder(dict(stale))
+        for key in stale:
+            if key in ("PIP_TARGET", "PIP_PREFIX"):
+                self.assertNotIn(key, env)
+                continue
+            value = env.get(key, "")
             self.assertTrue(
                 value.startswith(str(server.DATA_DIR)),
                 f"{key}={value} escapes the chosen data folder")
-        self.assertNotIn("PIP_TARGET", os.environ)
-        self.assertNotIn("PIP_PREFIX", os.environ)
 
     def test_stale_config_roots_on_old_drive_remap_to_chosen_folder(self):
         # Config written while data lived in the C: app-data folder, then

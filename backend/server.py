@@ -67,30 +67,50 @@ DATA_DIR = Path(os.getenv("RVC_DATA_DIR", BASE_DIR.parent / "data")).expanduser(
 # Hugging Face / torch / numba / matplotlib caches do the same. Pin them
 # all under DATA_DIR so child processes (pip, training, conversion)
 # inherit the chosen drive.
-for _env_key, _env_path in (
-        ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
-        ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
-        ("TMPDIR", DATA_DIR / "tmp"),
-        ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
-        ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
-        ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
-        ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
-        ("XDG_CACHE_HOME", DATA_DIR / "cache"),
-        ("CUDA_CACHE_PATH", DATA_DIR / "cache" / "cuda"),
-        ("TORCHINDUCTOR_CACHE_DIR", DATA_DIR / "cache" / "torchinductor"),
-        ("TRITON_CACHE_DIR", DATA_DIR / "cache" / "triton"),
-        ("HF_DATASETS_CACHE", DATA_DIR / "cache" / "huggingface" / "datasets"),
-        ("TRANSFORMERS_CACHE", DATA_DIR / "cache" / "huggingface" / "transformers"),
-        ("MODELSCOPE_CACHE", DATA_DIR / "cache" / "modelscope")):
-    _env_path.mkdir(parents=True, exist_ok=True)
-    os.environ[_env_key] = str(_env_path)
-# Our own empty pip config inside the chosen folder: a pip.ini in the
-# Windows profile must not redirect pip's cache/target back to C:.
-_PIP_INI = DATA_DIR / "cache" / "pip.ini"
-_PIP_INI.parent.mkdir(parents=True, exist_ok=True)
-if not _PIP_INI.exists():
-    _PIP_INI.write_text("", encoding="utf-8")
-os.environ["PIP_CONFIG_FILE"] = str(_PIP_INI)
+def pin_heavy_paths_to_chosen_folder(environ=None):
+    """Re-pin every heavy cache/temp/profile path under DATA_DIR.
+
+    Called at import and again whenever a child environment is built, so
+    a stale inherited value (or a DATA_DIR changed after import) can
+    never send pip/HF/torch caches back to the Windows profile on C:.
+    """
+    env = os.environ if environ is None else environ
+    for key, path in (
+            ("PIP_CACHE_DIR", DATA_DIR / "cache" / "pip"),
+            ("TMP", DATA_DIR / "tmp"), ("TEMP", DATA_DIR / "tmp"),
+            ("TMPDIR", DATA_DIR / "tmp"),
+            ("HF_HOME", DATA_DIR / "cache" / "huggingface"),
+            ("TORCH_HOME", DATA_DIR / "cache" / "torch"),
+            ("NUMBA_CACHE_DIR", DATA_DIR / "cache" / "numba"),
+            ("MPLCONFIGDIR", DATA_DIR / "cache" / "matplotlib"),
+            ("XDG_CACHE_HOME", DATA_DIR / "cache"),
+            ("CUDA_CACHE_PATH", DATA_DIR / "cache" / "cuda"),
+            ("TORCHINDUCTOR_CACHE_DIR", DATA_DIR / "cache" / "torchinductor"),
+            ("TRITON_CACHE_DIR", DATA_DIR / "cache" / "triton"),
+            ("HF_DATASETS_CACHE", DATA_DIR / "cache" / "huggingface" / "datasets"),
+            ("TRANSFORMERS_CACHE", DATA_DIR / "cache" / "huggingface" / "transformers"),
+            ("MODELSCOPE_CACHE", DATA_DIR / "cache" / "modelscope"),
+            ("HOME", DATA_DIR / "home"),
+            ("USERPROFILE", DATA_DIR / "home"),
+            ("APPDATA", DATA_DIR / "home" / "AppData" / "Roaming"),
+            ("LOCALAPPDATA", DATA_DIR / "home" / "AppData" / "Local"),
+            ("XDG_CONFIG_HOME", DATA_DIR / "home" / ".config"),
+            ("XDG_DATA_HOME", DATA_DIR / "home" / ".local" / "share")):
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
+    # Our own empty pip config inside the chosen folder: a pip.ini in the
+    # Windows profile must not redirect pip's cache/target back to C:.
+    pip_ini = DATA_DIR / "cache" / "pip.ini"
+    pip_ini.parent.mkdir(parents=True, exist_ok=True)
+    if not pip_ini.exists():
+        pip_ini.write_text("", encoding="utf-8")
+    env["PIP_CONFIG_FILE"] = str(pip_ini)
+    for key in ("PIP_TARGET", "PIP_PREFIX"):
+        env.pop(key, None)
+    return env
+
+
+pin_heavy_paths_to_chosen_folder()
 # The pre-choice default folder (C: app-data), handed over by the shell so
 # stale absolute config roots written before the user picked another drive
 # can be remapped onto the chosen folder at load (see load_config).
@@ -761,7 +781,7 @@ def _readable_task_log_tail(log_text, messages):
 
 
 def _popen(command, log_handle, extra_env=None):
-    environment = os.environ.copy()
+    environment = pin_heavy_paths_to_chosen_folder(os.environ.copy())
     environment.update(extra_env or {})
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
     # SAFEPATH keeps the script's folder off sys.path: train/train.py would shadow the `train` package.
@@ -2680,10 +2700,12 @@ def training_dataset_inspect(body: dict):
 @app.post("/api/training/preprocess")
 def training_preprocess(body: dict):
     params = parse_body(PREPROCESS_SCHEMA, body)
-    summary = require_usable_training_dataset(
-        params["trainsetDir"], _training_mode(params))
+    # Dependency gate first: a missing toolkit must be reported as such,
+    # not masked by a dataset complaint.
     # preprocess.py imports scipy.signal and librosa at module load.
     require_dependencies("dataset preprocessing", ["training-toolkit", "librosa-soundfile"])
+    summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     command = preprocess_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
     payload = launch_task(f"train:{params['expName']}", [command], log_path, stages=["preprocess"])
@@ -2745,7 +2767,7 @@ def _one_click_stage(label, index, total, commands):
     print(f"[stage {index}/{total} {label}]", flush=True)
     for command in commands:
         print(f"$ {command!r}", flush=True)
-        environment = os.environ.copy()
+        environment = pin_heavy_paths_to_chosen_folder(os.environ.copy())
         environment["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(ENGINE_DIR), environment.get("PYTHONPATH")]))
         environment.update({"PYTHONSAFEPATH": "1", "PYTHONUTF8": "1",
@@ -2802,13 +2824,13 @@ def training_one_click(body: dict):
     _training_mode(params)
     if params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
         raise HTTPException(400, "Unsupported indexAlgorithm")
-    dataset_summary = require_usable_training_dataset(
-        params["trainsetDir"], _training_mode(params))
     required = ["training-toolkit", "librosa-soundfile", "pytorch-core",
                 "fairseq-core", "hubert-base", "faiss-index"]
     if params["ifF0"]:
         required.append(ASTRAF0_DEPENDENCY_ID)
     require_dependencies("one-click training", required)
+    dataset_summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     # Fail fast on the choices that would otherwise surface after hours
     # of preprocessing: resume ambiguity and base-model mismatch.
     exp_dir = ENGINE_DIR / "logs" / exp_name
@@ -4736,7 +4758,7 @@ def _windows_gpu_info():
         lowered = name.lower()
         vendor = ("nvidia" if "nvidia" in lowered else
                   "amd" if ("amd" in lowered or "radeon" in lowered) else
-                  "intel" if "intel" in lowered else "unprobed")
+                  "intel" if "intel" in lowered else "unknown")
         ram = data.get("AdapterRAM")
         vram = f"{float(ram) / 1024**3:.1f} GiB" if isinstance(ram, (int, float)) and ram > 0 else "Unavailable"
         return {"gpuVendor": vendor, "gpuModel": name, "vramTotal": vram,
@@ -4784,7 +4806,7 @@ def system_profile():
             try:
                 import torch_directml
                 torch_directml.device(torch_directml.default_device())
-                profile.update({"gpuVendor": "unprobed", "gpuModel": "DirectML adapter", "vramTotal": "Unavailable", "acceleratorBackend": "directml", "acceleratorVersion": getattr(torch_directml, "__version__", "Unknown"), "acceleratorCompatibility": "DirectML device created successfully"})
+                profile.update({"gpuVendor": "unknown", "gpuModel": "DirectML adapter", "vramTotal": "Unavailable", "acceleratorBackend": "directml", "acceleratorVersion": getattr(torch_directml, "__version__", "Unknown"), "acceleratorCompatibility": "DirectML device created successfully"})
             except Exception:
                 pass
     except Exception as error:
