@@ -1301,7 +1301,10 @@ class SyncRegressionTests(unittest.TestCase):
                 if dest.endswith(".yaml"):
                     target.write_text("model: {}\n", encoding="utf-8")
                 else:
-                    target.write_bytes(b"ckpt")
+                    # A real PyMSS checkpoint is a zip archive; the
+                    # completeness check rightly rejects raw bytes as a
+                    # truncated download, so write an intact archive.
+                    self._write_zip(target)
             (assets / "uvr5_weights").mkdir(parents=True)
             (assets / "uvr5_weights" / "HP2_all_vocals.pth").write_bytes(b"old")
             mute = server.ENGINE_DIR / "logs" / "mute"
