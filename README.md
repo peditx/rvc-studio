@@ -11,7 +11,9 @@
 
 **License: MIT** — [LICENSE](LICENSE) · the upstream RVC engine is also MIT (© 2023 liujing04)
 
-**Native Tauri 2 Desktop App for Windows — Retrieval-based Voice Conversion (RVC)**
+**Version 0.1.18 · Windows only · English by default, Persian included**
+
+**A native Tauri 2 desktop studio that trains a downloaded voice model on your own voice, builds your voice clone, and rebuilds other music and voice material with it**
 
 [📥 Download (Windows)](https://github.com/peditx/rvc-studio/releases/latest) • [📖 Persian Documentation](README-fa.md) • [🐛 Report Issue](https://github.com/peditx/rvc-studio/issues)
 
@@ -21,15 +23,16 @@
 
 ## 🎯 What is this?
 
-**PeDitX RVC Studio** is a **native desktop app for Windows** that converts **one person's voice into another person's voice** (Voice Conversion).
+**PeDitX RVC Studio** is a **native desktop app for Windows** built around one complete journey: **take a downloaded voice model, train it with your own recorded voice so your voice replaces it, and use the resulting clone to rebuild other music or voice material** — then mix the converted vocal back onto the instrumental and export the finished song, all inside the app.
 
 > **Important distinction:** RVC converts **recorded speech** into the target model's voice — it is **not** a text-to-speech engine. For dubbing and narration, you convert the spoken input audio.
 
 ### 🔧 What is it actually used for?
-- **Voice dubbing**: recreate game / anime / movie voices with different actors' voices
-- **Music & covers**: simulate singing in the style of famous singers
-- **Content dubbing**: produce YouTube / educational videos with different voices
-- **Local processing**: conversion and training run on your own machine. The Python runtime, packages, and model weights download on first use; after that, your audio does not leave your PC
+- **Your own singing clone**: record categorized singing takes, train a downloaded model on them, separate a song with BS Roformer, convert its vocal to your clone, and finish with the in-app Final Mix
+- **Your own speaking clone**: a separate speaking model for dubbing, narration and character work — singing and speaking datasets are never mixed
+- **Many people, one studio**: generic voice profiles for one person, ten people, a hundred people or a whole studio; the app author's name is never stamped on a user's voice or model
+- **Local processing**: training and conversion run on your own machine. The Python runtime, packages and model weights download on first use; after that, your audio does not leave your PC
+- **Your storage, your choice**: the storage folder is chosen before anything heavy installs, and the runtime, dependencies, models, datasets, checkpoints, clone weights, indices, caches and outputs all live in that chosen folder
 
 ### ⚙️ Technology under the hood
 - **Engine**: [RVC (Retrieval-based Voice Conversion)](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) — official upstream
@@ -37,7 +40,13 @@
 - **Backend**: FastAPI + Python 3.12 (token-secured, RESTful)
 - **No Gradio** — everything inside the native app, light and fast
 
-![PeDitX RVC Studio](docs/screenshot.png)
+## 📸 Screenshots
+
+![Install what the app needs — automatic hardware detection and dependency installation](docs/screenshots/install-dependencies.png)
+
+![Train My Clone — one-click training pipeline](docs/screenshots/train-my-clone.png)
+
+![Convert Vocal — rebuild a vocal with your trained clone](docs/screenshots/voice-conversion.png)
 
 ---
 
@@ -47,14 +56,16 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 
 ### The workflow inside the app
 
-1. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
-2. **Dataset Prep** (Training Pipeline) — before anything starts, the chosen folder is checked and the training page shows how many usable audio files and how much measured duration were found; an empty folder (or audio only in subfolders, which single-speaker preprocessing does not read) stops up front with a readable English/Persian message telling you to build the dataset from approved takes or choose the folder that directly contains the audio, instead of failing later as `Success: 0`. Then it slices, resamples and normalizes the recordings into training segments.
-3. **Feature Extraction** — HuBERT features and AstraF0 pitch (f0) are extracted from the prepared dataset. Pitch extraction is automatic — there is no method to choose — and re-running this step regenerates stale pre-AstraF0 pitch in old experiments before training.
-4. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
-5. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
-6. **Convert & sing** — finished clone weights and the fresh index are copied from the experiment folder into your chosen model/index folders and verified on disk (Voice Conversion also auto-selects the newest ready clone with its index); **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
+1. **Choose storage and a profile** — on first run, pick where everything heavy will live before any runtime, dependency or model download starts, then create or select a voice profile. Dependencies install automatically with visible progress, and an existing official RVC `assets` folder can be registered in place instead of re-downloading its weights.
+2. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
+3. **Dataset Prep** (Training Pipeline) — before anything starts, the chosen folder is checked and the training page shows how many usable audio files and how much measured duration were found; an empty folder (or audio only in subfolders, which single-speaker preprocessing does not read) stops up front with a readable English/Persian message telling you to build the dataset from approved takes or choose the folder that directly contains the audio, instead of failing later as `Success: 0`. Then it slices, resamples and normalizes the recordings into training segments.
+4. **Feature Extraction** — HuBERT features and AstraF0 pitch (f0) are extracted from the prepared dataset. Pitch extraction is automatic — there is no method to choose — and re-running this step regenerates stale pre-AstraF0 pitch in old experiments before training.
+5. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
+6. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
+7. **Convert & sing** — finished clone weights and the fresh index are copied from the experiment folder into your chosen model/index folders and verified on disk (Voice Conversion also auto-selects the newest ready clone with its index); **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
    - **Pitch** (semitones): `0` keeps the register; `+12`/`-12` shift an octave; small adjustments match different vocal ranges.
    - **Index rate** fine-tunes the timbre; formant shift is available in Real-Time mode.
+8. **Separate and finish the song** — **Separate a Song** splits a track into vocal and instrumental with BS Roformer (PyMSS), the vocal is converted with your clone, and **Final Mix** lays it back over the instrumental and exports the finished song. **Real-Time Voice** converts a live microphone with the same clone.
 
 ### Tips for better singing results
 
@@ -101,12 +112,12 @@ This is a Windows-only app. Linux and macOS are not supported.
 
 | Feature | Status |
 |---------|--------|
-| **Single Inference** | Implemented (AstraF0 pitch extraction, automatic); end-to-end verification on a real Windows GPU is still pending |
+| **Single Inference** | Implemented (AstraF0 pitch extraction, automatic, fully automatic VRAM sizing); single conversion produced output on the author’s Windows GPU during 0.1.17 testing, and the 0.1.18 in-app playback/download fix still awaits its retest |
 | **Batch Conversion** | Implemented; end-to-end verification pending |
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
-| **PyMSS (UVR5) Separation** | Implemented (only the selected model's weights are required; download per model, or use your own); end-to-end verification pending |
+| **PyMSS (UVR5) Separation** | Implemented with BS Roformer via PyMSS (only the selected model's weights are required; download per model, or use your own); the stem-name fix still awaits a clean end-to-end retest |
 | **Faiss Index Build** | Implemented; end-to-end verification pending |
-| **Clone-Voice Training** | Implemented (downloaded model as base with format adaptation, official discriminator pairing, explicit resume/fresh choice, WAV dataset handoff, automatic fresh index, outputs synced to the chosen model folder); a full clone run on real Windows hardware is not yet verified end-to-end |
+| **Clone-Voice Training** | Implemented (downloaded model as base with format adaptation, official discriminator pairing, explicit resume/fresh choice, WAV dataset handoff, automatic fresh index, outputs synced to the chosen model folder); training and index building were exercised on the author’s Windows machine in December 2026, but a complete first-run-to-finished-song run on a clean machine is not yet verified end-to-end |
 | **Model Training** | Implemented; hand-placed v1/v2 F0 and no-F0 pretrained weights in `assets/pretrained` / `assets/pretrained_v2` (including subfolders) and a registered official package's assets folder are recognised and reused in place, all 24 variants have an in-app downloader, and a full training run is not yet verified end-to-end |
 | **Model Inventory Scan** | Implemented (recursive `.pth` / `.index` detection, model folders paired with their same-folder index; files are identified even before PyTorch is installed, with metadata marked unknown) |
 | **System Probe** | Implemented (hardware is detected automatically when the app opens and after installs finish — CPU, RAM, GPU/VRAM, accelerator, Python/PyTorch, FFmpeg and pretrained weights; NVIDIA cards detected via nvidia-smi even before CUDA is active, other Windows GPUs via CIM; a probe failure is shown on the dependencies page with its cause) |
@@ -117,6 +128,14 @@ This is a Windows-only app. Linux and macOS are not supported.
 | **ONNX Export** | Implemented (generator traced to ONNX, opset 16/17); exported graphs are not yet runtime-validated |
 
 ---
+
+## ⚠️ Honest limitations
+
+- **Windows only.** Linux and macOS are not supported.
+- **The upstream VST plugin is not integrated yet** — it is a separate Windows C++ project that needs its own build, packaging and engine bridge.
+- **Real-time conversion has no virtual-microphone output yet**, so other apps cannot pick the converted voice as a microphone device.
+- **The installer is not code-signed and there is no auto-updater yet**; Windows may warn about an unknown publisher, and updates are downloaded from GitHub Releases.
+- Several paths (batch conversion, model merge/extract, ONNX runtime validation, realtime live audio, and a clean-machine first-run-to-finished-song run) are implemented but **not yet verified end-to-end on real Windows hardware**; the feature table above says exactly which.
 
 ## 🛠 Development
 
@@ -169,7 +188,7 @@ rustfmt --edition 2021 --check src-tauri/src/*.rs
 
 | Component | Source | Commit |
 |-----------|--------|--------|
-| **RVC Engine** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | adapter targets `18fe9fc8e820b9845cdfdb3b20409f5f4b17113c`; submodule pin bump pending (still `81eed5e8f68b6bed1789f682fe78cdd324495afc`) |
+| **RVC Engine** | [RVC-Project/Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) | submodule pinned to `18fe9fc8e820b9845cdfdb3b20409f5f4b17113c` |
 | **License** | MIT (RVC upstream + PeDitX wrapper) | Root LICENSE · submodule LICENSE |
 
 ---
