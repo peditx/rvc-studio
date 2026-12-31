@@ -48,7 +48,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 ### The workflow inside the app
 
 1. **Get clean vocals** — record the singer a cappella (10+ minutes, 30–60 recommended; no music, noise or reverb), or use **Audio Separation (PyMSS)** to isolate the dry vocal stem from an existing song.
-2. **Dataset Prep** (Training Pipeline) — slices, resamples and normalizes the recordings into training segments.
+2. **Dataset Prep** (Training Pipeline) — before anything starts, the chosen folder is checked and the training page shows how many usable audio files and how much measured duration were found; an empty folder (or audio only in subfolders, which single-speaker preprocessing does not read) stops up front with a readable English/Persian message telling you to build the dataset from approved takes or choose the folder that directly contains the audio, instead of failing later as `Success: 0`. Then it slices, resamples and normalizes the recordings into training segments.
 3. **Feature Extraction** — HuBERT features and AstraF0 pitch (f0) are extracted from the prepared dataset. Pitch extraction is automatic — there is no method to choose — and re-running this step regenerates stale pre-AstraF0 pitch in old experiments before training.
 4. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
 5. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
@@ -153,7 +153,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (107 tests)
+# Backend tests (109 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

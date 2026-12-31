@@ -153,6 +153,21 @@ export interface Uvr5ModelStatus {
 
 export type TrainingMode = 'single' | 'multi';
 
+export interface DatasetInspection {
+  trainsetDir: string;
+  trainingMode: TrainingMode;
+  ready: boolean;
+  fileCount: number;
+  totalSeconds: number;
+  durationKnownCount: number;
+  unknownDurationCount: number;
+  nestedAudioCount: number;
+  ignoredFileCount: number;
+  emptyAudioCount: number;
+  messageEn: string;
+  messageFa: string;
+}
+
 export interface DatasetPrepParams {
   expName: string;
   sampleRate: RvcSampleRate;
@@ -452,6 +467,8 @@ export interface TaskInfo {
   outputs?: string[];
   progress?: TaskProgress;
   result?: Record<string, unknown> | null;
+  messageEn?: string;
+  messageFa?: string;
 }
 
 export type DependencyStatusMap = Record<string, DependencyStatusEntry>;

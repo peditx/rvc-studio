@@ -2,6 +2,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {getGlobalLocaleSnapshot} from '../i18n/translations';
 import {
   BatchConversionParams,
+  DatasetInspection,
   DatasetPrepParams,
   DependencyProgressPayload,
   DependencyStatusMap,
@@ -234,6 +235,12 @@ export const rvcBackendBridge = {
   runFinalMix: (params: FinalMixParams) => dispatch('mix.final', '/api/mix', params),
   cancelFinalMix: () => dispatch('mix.final.cancel', '/api/mix/cancel', {}),
 
+  inspectTrainingDataset: (trainsetDir: string, trainingMode: string) =>
+    dispatch<DatasetInspection>(
+      'train.dataset_inspect',
+      '/api/training/dataset-inspect',
+      {trainsetDir, trainingMode},
+    ),
   preprocessDataset: (params: DatasetPrepParams) =>
     dispatch('train.preprocess', '/api/training/preprocess', params),
   extractFeatures: (params: FeatureExtractionParams) =>

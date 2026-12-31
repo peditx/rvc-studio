@@ -165,6 +165,7 @@ class AdapterTests(unittest.TestCase):
             root = Path(temporary)
             trainset = root / "dataset"
             trainset.mkdir()
+            (trainset / "take.wav").write_bytes(b"wav")
             server.ENGINE_DIR = root / "engine"
             params = {
                 "expName": "voice", "sampleRate": "48k", "version": "v2", "ifF0": True,
@@ -178,6 +179,60 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("shell=True", " ".join(command))
             with self.assertRaises(server.HTTPException):
                 server.preprocess_command(dict(params, normalizeLoudness=False))
+
+    def test_empty_or_nested_dataset_fails_before_preprocess(self):
+        # Real Windows failure: E:\AI\Model\test had no top-level audio,
+        # upstream reported Pending: 0 / Success: 0 and the job failed
+        # ambiguously. The exact folder set is now checked up front.
+        import wave as wave_module
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            trainset = root / "test"
+            nested = trainset / "singing"
+            nested.mkdir(parents=True)
+            with wave_module.open(str(nested / "take.wav"), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(48000)
+                handle.writeframes(b"\x01\x00" * 48000)
+            summary = server.inspect_training_dataset(str(trainset), "single")
+            self.assertFalse(summary["ready"])
+            self.assertEqual(summary["fileCount"], 0)
+            self.assertEqual(summary["nestedAudioCount"], 1)
+            self.assertIn("Dataset is empty", summary["messageEn"])
+            self.assertIn("دیتاست برای آماده‌سازی خالی است", summary["messageFa"])
+            params = {
+                "expName": "my-voice-singing", "sampleRate": "40k",
+                "version": "v2", "ifF0": True, "trainsetDir": str(trainset),
+                "cpuProcesses": 8, "normalizeLoudness": True,
+                "maxSliceSeconds": 3.7, "trainingMode": "single",
+            }
+            with self.assertRaises(server.HTTPException) as caught:
+                server.preprocess_command(params)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("approved takes", caught.exception.detail)
+            self.assertIn("برداشت‌های تأییدشده", caught.exception.detail)
+            self.assertFalse((server.ENGINE_DIR / "logs/my-voice-singing").exists())
+
+            # The inner folder is the correct manual choice and reports
+            # its real file count and measured duration before starting.
+            ready = server.inspect_training_dataset(str(nested), "single")
+            self.assertTrue(ready["ready"])
+            self.assertEqual(ready["fileCount"], 1)
+            self.assertEqual(ready["totalSeconds"], 1.0)
+            self.assertEqual(ready["durationKnownCount"], 1)
+
+    def test_zero_preprocess_success_is_translated_readably(self):
+        log = ("[Data slicing] Started\n"
+               "[Data slicing] Pending: 0 | Processes: 1\n"
+               "[Data slicing] Worker completed | Success: 0 | Failed: 0\n"
+               "[Data slicing] Completed\n")
+        messages = server._zero_preprocess_success_messages(log)
+        self.assertIn("no usable slices (Success: 0)", messages["messageEn"])
+        self.assertIn("هیچ برش قابل استفاده‌ای نساخت", messages["messageFa"])
+        self.assertIsNone(server._zero_preprocess_success_messages(
+            "[Data slicing] Worker completed | Success: 2 | Failed: 0"))
 
     def test_feature_commands_use_astraf0_exp_dir_form(self):
         with tempfile.TemporaryDirectory() as temporary:

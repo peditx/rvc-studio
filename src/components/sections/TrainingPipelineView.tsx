@@ -9,6 +9,7 @@ import {
   Square,
 } from 'lucide-react';
 import {
+  DatasetInspection,
   DatasetPrepParams,
   FeatureExtractionParams,
   IndexBuildParams,
@@ -105,6 +106,9 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
   const [buildIndexAfterTraining, setBuildIndexAfterTraining] = useState(true);
   const [customFeatureDir, setCustomFeatureDir] = useState('');
   const [indices, setIndices] = useState<IndexFileEntry[]>([]);
+  const [datasetInspection, setDatasetInspection] = useState<DatasetInspection | null>(null);
+  const [datasetInspecting, setDatasetInspecting] = useState(false);
+  const [datasetInspectionError, setDatasetInspectionError] = useState('');
 
   const task = useTask(`train:${expName}`);
 
@@ -158,6 +162,38 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
     void handleScanInventory(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A manually chosen folder is checked before anything starts: the user
+  // sees how many usable audio files and how much measured duration the
+  // backend found, or the readable empty-dataset reason.
+  useEffect(() => {
+    const trainsetDir = dataset.trainsetDir.trim();
+    if (!trainsetDir) {
+      setDatasetInspection(null);
+      setDatasetInspecting(false);
+      setDatasetInspectionError('');
+      return;
+    }
+    let active = true;
+    setDatasetInspecting(true);
+    const timer = window.setTimeout(() => {
+      void rvcBackendBridge.inspectTrainingDataset(trainsetDir, trainingMode).then((res) => {
+        if (!active) return;
+        setDatasetInspecting(false);
+        if (res.accepted && res.payloadPreview) {
+          setDatasetInspection(res.payloadPreview);
+          setDatasetInspectionError('');
+        } else {
+          setDatasetInspection(null);
+          setDatasetInspectionError(res.summary);
+        }
+      });
+    }, 500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [dataset.trainsetDir, trainingMode]);
 
   const selectedBaseModel = models.find((model) => model.filePath === baseModelPath);
   const baseMismatch = Boolean(
@@ -316,6 +352,16 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
     ? ['Natural','Low Register','Mid Register','High Register','Sustained Notes','Vibrato','Melisma & Runs','Falsetto','Chest Voice','Head Voice','Belt','Soft Singing','Breathiness','Vocal Fry','Rap','Emotional','Rock / Metal']
     : ['Natural Speech','Narration','Documentary','Storytelling','Commercial','Neutral Dubbing','Emotional Dubbing','Angry','Sad','Happy','Whispering','Shouting','Deep Voice','Soft Voice','Character Voices','Laughing','Crying','Breathing'];
   const fmtMin = (seconds?: number) => `${Math.round((seconds ?? 0) / 60)} ${tr('min','دقیقه')}`;
+  const fmtDuration = (seconds: number) => {
+    const rounded = Math.round(seconds);
+    if (rounded < 60) return `${rounded} ${tr('sec','ثانیه')}`;
+    const minutes = Math.floor(rounded / 60);
+    const rest = rounded % 60;
+    return rest
+      ? `${minutes} ${tr('min','دقیقه')} ${rest} ${tr('sec','ثانیه')}`
+      : `${minutes} ${tr('min','دقیقه')}`;
+  };
+  const datasetBlocked = datasetInspecting || Boolean(datasetInspection && !datasetInspection.ready);
   const selectVoiceProject = (next: 'singing' | 'speaking') => {
     setProject(next);
     setExpName(next === 'singing' ? (voiceProfile?.singingExpName ?? 'my-voice-singing') : (voiceProfile?.speakingExpName ?? 'my-voice-speaking'));
@@ -336,8 +382,10 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
      detail: `${fmtMin(activeVoiceProject?.totalSeconds)} / ${tr('30-45 useful min','۳۰ تا ۴۵ دقیقه‌ی مفید')}`},
     {label: tr('2. Approved takes','۲. برداشت‌های تأییدشده'), done: (activeVoiceProject?.selectedSeconds ?? 0) > 0,
      detail: fmtMin(activeVoiceProject?.selectedSeconds)},
-    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: Boolean(dataset.trainsetDir),
-     detail: dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
+    {label: tr('3. One combined dataset','۳. دیتاست واحد ترکیبی'), done: datasetInspection?.ready ?? false,
+     detail: datasetInspection?.ready
+       ? `${datasetInspection.fileCount} ${tr('audio files','فایل صوتی')} · ${fmtDuration(datasetInspection.totalSeconds)}`
+       : dataset.trainsetDir || tr('Press “Build dataset” below','دکمه‌ی «ساخت دیتاست» پایین را بزن')},
     {label: tr('4. Preprocess (slice/resample)','۴. آماده‌سازی (برش/نمونه‌برداری)'), done: task?.state === 'succeeded' ? true : null,
      detail: task?.progress?.stageLabel ?? tr('Runs in one-click training','در آموزش یک‌کلیکه اجرا می‌شود')},
     {label: tr('5. Pitch (AstraF0) + HuBERT features','۵. گام (AstraF0) + ویژگی HuBERT'), done: task?.state === 'succeeded' ? true : null,
@@ -567,8 +615,9 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
           <div className="flex gap-2">
             <button
               type="button"
+              disabled={datasetBlocked}
               onClick={() => void handleOneClick()}
-              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold"
+              className="h-10 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] disabled:cursor-not-allowed disabled:opacity-50 text-white text-xs font-semibold"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{tr('One-click training', 'آموزش یک‌کلیکه')}</span>
@@ -642,6 +691,28 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
               }}
             />
 
+            {dataset.trainsetDir.trim() ? (
+              <div
+                aria-live="polite"
+                className={`rounded-md border px-3 py-2 text-[11px] leading-relaxed ${
+                  datasetInspection?.ready
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                }`}
+              >
+                {datasetInspecting
+                  ? tr('Checking this dataset folder…', 'در حال بررسی این پوشه‌ی دیتاست…')
+                  : datasetInspection?.ready
+                    ? tr(
+                        `Found ${datasetInspection.fileCount} usable audio file(s) · ${datasetInspection.unknownDurationCount ? 'at least ' : ''}${fmtDuration(datasetInspection.totalSeconds)} measured${datasetInspection.unknownDurationCount ? ` (${datasetInspection.unknownDurationCount} duration(s) could not be measured)` : ''}.`,
+                        `${datasetInspection.fileCount} فایل صوتی قابل استفاده پیدا شد · ${datasetInspection.unknownDurationCount ? 'دست‌کم ' : ''}${fmtDuration(datasetInspection.totalSeconds)} اندازه‌گیری‌شده${datasetInspection.unknownDurationCount ? ` (مدت ${datasetInspection.unknownDurationCount} فایل قابل اندازه‌گیری نبود)` : ''}.`
+                      )
+                    : datasetInspection
+                      ? (locale === 'fa' ? datasetInspection.messageFa : datasetInspection.messageEn)
+                      : datasetInspectionError}
+              </div>
+            ) : null}
+
             <SliderParameter
               id="ds-cpu-proc"
               label={tr('CPU Preprocessing Threads (np)', 'تعداد پردازش‌های موازی CPU (np)')}
@@ -706,8 +777,9 @@ export function TrainingPipelineView({voiceProfile, onBridgeReceipt, initialExpN
 
             <button
               type="button"
+              disabled={datasetBlocked}
               onClick={handleProcessData}
-              className="w-full h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold transition-colors"
+              className="w-full h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] disabled:cursor-not-allowed disabled:opacity-50 text-white text-xs font-semibold transition-colors"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{tr('Process Dataset', 'پردازش دیتاست')}</span>

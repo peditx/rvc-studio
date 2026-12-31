@@ -581,6 +581,7 @@ PREPROCESS_SCHEMA = {
     "cpuProcesses": int, "normalizeLoudness": bool, "maxSliceSeconds": (int, float),
     "trainingMode": str,
 }
+DATASET_INSPECT_SCHEMA = {"trainsetDir": str, "trainingMode": str}
 EXTRACT_SCHEMA = {
     "expName": str, "version": str, "ifF0": bool, "gpuIndices": str,
 }
@@ -664,6 +665,35 @@ TASK_RESULTS = {}
 TASKS_LOCK = threading.RLock()
 
 
+def _zero_preprocess_success_messages(log_text):
+    """Readable bilingual explanation for upstream's Success: 0 outcome.
+
+    Upstream preprocess exits non-zero when it wrote no slices, but the
+    raw log only says Success: 0 / Failed: 0. That usually means the
+    chosen folder had no usable audio directly inside it (or only
+    unreadable/silent files), so translate it instead of leaving the
+    user with an ambiguous Failed job.
+    """
+    if not re.search(r"(?:Success|成功|موفقیت)\s*[:：]\s*0(?:\D|$)", log_text or ""):
+        return None
+    return {
+        "messageEn": (
+            "Dataset preprocessing produced no usable slices (Success: 0). "
+            "The dataset folder may be empty, contain audio only in subfolders, "
+            "or contain unreadable or silent files. Build the dataset from "
+            "approved takes, or choose the folder that directly contains the "
+            "usable audio, then try again."
+        ),
+        "messageFa": (
+            "آماده‌سازی دیتاست هیچ برش قابل استفاده‌ای نساخت (Success: 0). "
+            "ممکن است پوشه‌ی دیتاست خالی باشد، فایل‌های صوتی فقط در زیرپوشه‌ها "
+            "باشند، یا فایل‌ها خوانا نباشند یا سکوت باشند. دیتاست را از "
+            "برداشت‌های تأییدشده بسازید یا پوشه‌ای را انتخاب کنید که فایل‌های "
+            "صوتی قابل استفاده مستقیم داخل آن هستند، بعد دوباره تلاش کنید."
+        ),
+    }
+
+
 def _popen(command, log_handle, extra_env=None):
     environment = os.environ.copy()
     environment.update(extra_env or {})
@@ -712,6 +742,16 @@ def _run_task(key, task):
         # train.py exits 0 even when its worker process crashed.
         if key.startswith("train:") and state == "succeeded" and "Traceback (most recent call last)" in output:
             state = "failed"
+        task_messages = {}
+        if key.startswith("train:") and not task["cancelled"]:
+            task_messages = _zero_preprocess_success_messages(output) or {}
+            if task_messages:
+                state = "failed"
+                if task_messages["messageEn"] not in output:
+                    log_handle.write(
+                        f"\n{task_messages['messageEn']}\n{task_messages['messageFa']}\n".encode())
+                    log_handle.flush()
+                    output = _log_tail(task["logPath"])
         outputs = []
         if state == "succeeded" and not task["cancelled"] and task.get("onComplete"):
             try:
@@ -732,6 +772,8 @@ def _run_task(key, task):
                     "outputs": outputs,
                     "progress": _task_progress(output),
                     "result": _task_result(output),
+                    "messageEn": task_messages.get("messageEn", ""),
+                    "messageFa": task_messages.get("messageFa", ""),
                 }
 
 
@@ -1787,6 +1829,182 @@ def build_multispeaker_manifest(root):
     }
 
 
+def _dataset_inspection(path, mode, files, *, nested_audio_count=0,
+                        ignored_file_count=0, empty_audio_count=0,
+                        message_en="", message_fa=""):
+    durations = [_recording_duration_seconds(path) for path in files]
+    known_durations = [duration for duration in durations
+                       if duration is not None and duration > 0]
+    total_seconds = round(sum(known_durations), 1)
+    ready = bool(files)
+    if ready and not message_en:
+        message_en = (
+            f"Dataset ready: {len(files)} usable audio file(s), "
+            f"{total_seconds:.1f} seconds measured."
+        )
+        message_fa = (
+            f"دیتاست آماده است: {len(files)} فایل صوتی قابل استفاده، "
+            f"{total_seconds:.1f} ثانیه اندازه‌گیری‌شده."
+        )
+    return {
+        "trainsetDir": str(path),
+        "trainingMode": mode,
+        "ready": ready,
+        "fileCount": len(files),
+        "totalSeconds": total_seconds,
+        "durationKnownCount": len(known_durations),
+        "unknownDurationCount": len(files) - len(known_durations),
+        "nestedAudioCount": nested_audio_count,
+        "ignoredFileCount": ignored_file_count,
+        "emptyAudioCount": empty_audio_count,
+        "messageEn": message_en,
+        "messageFa": message_fa,
+    }
+
+
+def inspect_training_dataset(value, training_mode="single"):
+    """Count the audio preprocessing would actually consume.
+
+    Single-speaker upstream preprocess reads only files directly inside
+    the chosen folder; it does not recurse. Checking that exact set up
+    front turns an empty/nested manual folder into a readable message
+    before a job starts, instead of a Success: 0 failure afterwards.
+    """
+    mode = str(training_mode or "single").strip()
+    if mode not in {"single", "multi"}:
+        raise HTTPException(400, "trainingMode must be 'single' or 'multi'")
+    if not str(value or "").strip():
+        return _dataset_inspection(
+            value or "", mode, [],
+            message_en=(
+                "Dataset is empty: no dataset folder is selected. Build the "
+                "dataset from approved takes, or choose the folder that "
+                "directly contains the usable audio."
+            ),
+            message_fa=(
+                "دیتاست خالی است: هیچ پوشه‌ی دیتاستی انتخاب نشده است. دیتاست "
+                "را از برداشت‌های تأییدشده بسازید یا پوشه‌ای را انتخاب کنید "
+                "که فایل‌های صوتی قابل استفاده مستقیم داخل آن هستند."
+            ),
+        )
+    try:
+        root = existing_dir(value)
+    except HTTPException:
+        return _dataset_inspection(
+            value, mode, [],
+            message_en=(
+                f"Dataset folder was not found: {value}. Build the dataset "
+                "from approved takes, or choose an existing folder that "
+                "directly contains the usable audio."
+            ),
+            message_fa=(
+                f"پوشه‌ی دیتاست پیدا نشد: {value}. دیتاست را از برداشت‌های "
+                "تأییدشده بسازید یا پوشه‌ی موجودی را انتخاب کنید که فایل‌های "
+                "صوتی قابل استفاده مستقیم داخل آن هستند."
+            ),
+        )
+
+    if mode == "multi":
+        try:
+            manifest = build_multispeaker_manifest(root)
+        except HTTPException as error:
+            try:
+                found = [path for path in sorted(root.rglob("*"))
+                         if path.is_file() and path.stat().st_size > 0
+                         and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS]
+            except OSError:
+                found = []
+            return _dataset_inspection(
+                root, mode, [],
+                nested_audio_count=len(found),
+                message_en=(
+                    f"Dataset is not ready: {error.detail} Build the dataset "
+                    "from approved takes, or choose a folder with one "
+                    "Name_ID_Repeat subfolder per speaker containing audio."
+                ),
+                message_fa=(
+                    "دیتاست آماده نیست: برای آموزش چندگوینده هر گوینده باید یک "
+                    "زیرپوشه به شکل Name_ID_Repeat داشته باشد و فایل صوتی داخل "
+                    "آن باشد. دیتاست را از برداشت‌های تأییدشده بسازید یا "
+                    "پوشه‌ی درست را انتخاب کنید."
+                ),
+            )
+        files = [Path(entry["path"]) for entry in manifest["entries"]]
+        return _dataset_inspection(root, mode, files)
+
+    usable, ignored_count, empty_count = [], 0, 0
+    for path in sorted(root.iterdir()):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in MANIFEST_AUDIO_EXTENSIONS:
+            ignored_count += 1
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if not size:
+            empty_count += 1
+            continue
+        duration = _recording_duration_seconds(path)
+        if duration is not None and duration <= 0:
+            empty_count += 1
+            continue
+        usable.append(path)
+    try:
+        nested_count = sum(
+            1 for path in root.rglob("*")
+            if path.is_file() and path.parent != root
+            and path.suffix.lower() in MANIFEST_AUDIO_EXTENSIONS
+            and path.stat().st_size > 0
+        )
+    except OSError:
+        nested_count = 0
+    if usable:
+        return _dataset_inspection(
+            root, mode, usable, nested_audio_count=nested_count,
+            ignored_file_count=ignored_count, empty_audio_count=empty_count)
+    if nested_count:
+        message_en = (
+            f"Dataset is empty for preprocessing: no usable audio files are "
+            f"directly in {root}; {nested_count} audio file(s) are in "
+            "subfolders, which single-speaker preprocessing does not read. "
+            "Build the dataset from approved takes, or choose the inner "
+            "folder that directly contains the audio."
+        )
+        message_fa = (
+            f"دیتاست برای آماده‌سازی خالی است: هیچ فایل صوتی قابل استفاده‌ای "
+            f"مستقیم داخل {root} نیست؛ {nested_count} فایل صوتی در زیرپوشه‌ها "
+            "هستند و آماده‌سازی تک‌گوینده آن‌ها را نمی‌خواند. دیتاست را از "
+            "برداشت‌های تأییدشده بسازید یا پوشه‌ی داخلی‌ای را انتخاب کنید که "
+            "فایل‌های صوتی مستقیم داخل آن هستند."
+        )
+    else:
+        message_en = (
+            f"Dataset is empty: no usable audio files were found directly "
+            f"in {root}. Build the dataset from approved takes, or choose "
+            "the folder that directly contains the usable audio."
+        )
+        message_fa = (
+            f"دیتاست خالی است: هیچ فایل صوتی قابل استفاده‌ای مستقیم داخل "
+            f"{root} پیدا نشد. دیتاست را از برداشت‌های تأییدشده بسازید یا "
+            "پوشه‌ای را انتخاب کنید که فایل‌های صوتی قابل استفاده مستقیم "
+            "داخل آن هستند."
+        )
+    return _dataset_inspection(
+        root, mode, [], nested_audio_count=nested_count,
+        ignored_file_count=ignored_count, empty_audio_count=empty_count,
+        message_en=message_en, message_fa=message_fa)
+
+
+def require_usable_training_dataset(value, training_mode="single"):
+    summary = inspect_training_dataset(value, training_mode)
+    if not summary["ready"]:
+        raise HTTPException(
+            409, f"{summary['messageEn']}\n{summary['messageFa']}")
+    return summary
+
+
 def _load_multispeaker_manifest(exp_dir):
     path = Path(exp_dir) / "multispeaker_manifest.json"
     if not path.is_file():
@@ -1850,6 +2068,11 @@ def preprocess_command(params):
     if not params["normalizeLoudness"]:
         raise HTTPException(400, "normalizeLoudness=false is unsupported: upstream preprocess always normalizes slices")
     trainset = existing_dir(params["trainsetDir"])
+    # Validate the exact audio set before creating experiment folders or
+    # launching upstream: an empty manual folder must fail here with a
+    # readable bilingual message, not later as Success: 0.
+    params["_datasetSummary"] = require_usable_training_dataset(
+        trainset, _training_mode(params))
     exp_dir = ENGINE_DIR / "logs" / exp_name
     exp_dir.mkdir(parents=True, exist_ok=True)
     if _training_mode(params) == "multi":
@@ -2158,14 +2381,25 @@ def training_command(params):
     return training_commands(params)[0]
 
 
+@app.post("/api/training/dataset-inspect")
+def training_dataset_inspect(body: dict):
+    params = parse_body(DATASET_INSPECT_SCHEMA, body)
+    summary = inspect_training_dataset(
+        params["trainsetDir"], params["trainingMode"])
+    return envelope("train.dataset_inspect", summary["messageEn"], summary)
+
+
 @app.post("/api/training/preprocess")
 def training_preprocess(body: dict):
     params = parse_body(PREPROCESS_SCHEMA, body)
+    summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     # preprocess.py imports scipy.signal and librosa at module load.
     require_dependencies("dataset preprocessing", ["training-toolkit", "librosa-soundfile"])
     command = preprocess_command(params)
     log_path = ENGINE_DIR / "logs" / params["expName"] / "preprocess.log"
     payload = launch_task(f"train:{params['expName']}", [command], log_path, stages=["preprocess"])
+    payload["dataset"] = summary
     return envelope("train.preprocess", "Dataset preprocessing started", payload)
 
 
@@ -2267,6 +2501,8 @@ def training_one_click(body: dict):
     _training_mode(params)
     if params["indexAlgorithm"] not in {"IndexIVFFlat", "IndexFlatL2"}:
         raise HTTPException(400, "Unsupported indexAlgorithm")
+    dataset_summary = require_usable_training_dataset(
+        params["trainsetDir"], _training_mode(params))
     required = ["training-toolkit", "librosa-soundfile", "pytorch-core",
                 "fairseq-core", "hubert-base", "faiss-index"]
     if params["ifF0"]:
@@ -2308,6 +2544,7 @@ def training_one_click(body: dict):
         stages=["one-click"],
     )
     payload["commandCount"] = 4
+    payload["dataset"] = dataset_summary
     return envelope("train.one_click",
                     "One-click training started (preprocess, extract, train, index); "
                     "stage and epoch progress arrive via /api/tasks", payload)
