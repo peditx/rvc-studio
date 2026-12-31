@@ -1794,12 +1794,16 @@ def _resolve_training_base(params, exp_dir):
     }
 
 
-def _sync_training_outputs(exp_name=None):
+def _sync_training_outputs(exp_name=None, require_index=False):
     """Copy finished clone weights/index into the user's chosen folders.
 
-    Upstream training writes small weights to assets/weights and indices to
-    assets/indices; when weightRoot/indexRoot are custom the clone must still
-    land where the user chose and where conversion looks.
+    Upstream train_index.py writes the real index inside the experiment
+    folder (logs/<exp>/added_IVF..._<exp>_v2.index) and only hard-links it
+    into assets/indices as <exp>_added_IVF...index. That link is not
+    guaranteed (it silently stays in logs/ when linking fails), so the
+    experiment folder is a first-class source here: the index is copied
+    into assets/indices, the chosen weight folder and the chosen index
+    folder, and every copy is verified on disk afterwards.
     """
     copied = []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
@@ -1807,26 +1811,55 @@ def _sync_training_outputs(exp_name=None):
     engine_weights = ENGINE_DIR / "assets/weights"
     engine_indices = ENGINE_DIR / "assets/indices"
     weight_pattern = f"{exp_name}_e*_s*.pth" if exp_name else "*_e*_s*.pth"
-    index_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
     jobs = []
     if engine_weights.is_dir():
         jobs += [(path, weight_root / path.name)
                  for path in sorted(engine_weights.glob(weight_pattern))
                  if re.search(r"_e\d+_s\d+\.pth$", path.name)]
+    # Index sources: the linked copy in assets/indices and the real file
+    # upstream wrote in the experiment folder.
+    index_sources = {}
+    linked_pattern = f"{exp_name}_added_*.index" if exp_name else "*_added_*.index"
     if engine_indices.is_dir():
-        for path in sorted(engine_indices.glob(index_pattern)):
-            jobs.append((path, weight_root / path.name))
-            if index_root != weight_root:
-                jobs.append((path, index_root / path.name))
+        for path in sorted(engine_indices.glob(linked_pattern)):
+            index_sources[path.name] = path
+    logs_root = ENGINE_DIR / "logs"
+    exp_dirs = ([logs_root / exp_name] if exp_name else
+                sorted(path for path in logs_root.iterdir() if path.is_dir())
+                if logs_root.is_dir() else [])
+    for exp_dir in exp_dirs:
+        if not exp_dir.is_dir():
+            continue
+        for path in sorted(exp_dir.glob("added_*.index")):
+            name = path.name if path.name.startswith(f"{exp_dir.name}_") \
+                else f"{exp_dir.name}_{path.name}"
+            index_sources.setdefault(name, path)
+    if require_index and not index_sources:
+        raise RuntimeError(
+            "Index build finished but no .index file was found in the "
+            f"experiment folder or {engine_indices}. ایندکس ساخته شد ولی "
+            "فایل .index در پوشه‌ی آزمایش یا پوشه‌ی ایندکس پیدا نشد؛ "
+            "دوباره ساخت ایندکس را اجرا کنید.")
+    for name, source in sorted(index_sources.items()):
+        for folder in (engine_indices, weight_root, index_root):
+            jobs.append((source, folder / name))
+    seen_targets = set()
     for source, target in jobs:
-        if source.resolve() == target.resolve():
+        if target in seen_targets:
             continue
-        if target.is_file() and target.stat().st_size == source.stat().st_size \
-                and target.stat().st_mtime >= source.stat().st_mtime:
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        copied.append(str(target))
+        seen_targets.add(target)
+        if source.resolve() != target.resolve() and not (
+                target.is_file() and target.stat().st_size == source.stat().st_size
+                and target.stat().st_mtime >= source.stat().st_mtime):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            copied.append(str(target))
+        if not target.is_file() or target.stat().st_size != source.stat().st_size \
+                or target.stat().st_size == 0:
+            raise RuntimeError(
+                f"Training output could not be placed at {target}. "
+                f"خروجی آموزش در {target} قرار نگرفت؛ فضای دیسک و "
+                "دسترسی پوشه‌ی انتخابی را بررسی کنید.")
     if copied:
         LOGGER.info("Synced training outputs to user folders: %s", copied)
     return copied
@@ -2696,7 +2729,8 @@ def training_start(body: dict):
     log_path = ENGINE_DIR / "logs" / params["expName"] / "train.log"
     payload = launch_task(
         f"train:{params['expName']}", commands, log_path, {"RVC_CUDA_GRAPH": "0"},
-        on_complete=lambda: _sync_training_outputs(params["expName"]),
+        on_complete=lambda: _sync_training_outputs(
+            params["expName"], require_index=bool(params.get("buildIndexAfterTraining"))),
         stages=["train", "index"][:len(commands)],
         metadata={"batchSize": params["batchSize"],
                   "trainingMemory": params.get("_trainingMemory")},
@@ -2808,7 +2842,7 @@ def training_one_click(body: dict):
         f"train:{exp_name}",
         [[sys.executable, str(Path(__file__).resolve()), "--one-click-worker", str(request_path)]],
         log_path, {"RVC_WORKER": "1"},
-        on_complete=lambda: _sync_training_outputs(exp_name),
+        on_complete=lambda: _sync_training_outputs(exp_name, require_index=True),
         stages=["one-click"],
         metadata={"batchSize": params["batchSize"], "trainingMemory": memory_plan},
     )
@@ -2902,7 +2936,7 @@ def training_index(body: dict):
         extra_env = None
     payload = launch_task(
         f"train:{exp_name}", [command], log_path, extra_env,
-        on_complete=lambda: _sync_training_outputs(exp_name), stages=["index"],
+        on_complete=lambda: _sync_training_outputs(exp_name, require_index=True), stages=["index"],
     )
     payload["featureDir"] = str(feature_dir)
     return envelope("train.index", f"{params['indexAlgorithm']} index build started", payload)
@@ -4332,7 +4366,10 @@ def model_inventory():
             except Exception as error:
                 errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
                 continue
-            exp_name = path.name.split("_added_")[0] if "_added_" in path.name else path.parent.name
+            added_match = re.search(r"added_(?:IVF\d+_Flat_nprobe_\d+|FlatL2)_(.+?)_v[12](?:_spkid\d+)?\.index$", path.name)
+            exp_name = (added_match.group(1) if added_match else
+                        path.name.split("_added_")[0] if "_added_" in path.name
+                        else path.parent.name)
             indices.append({
                 "id": hashlib.sha1(str(resolved).encode()).hexdigest()[:16], "fileName": path.name,
                 "filePath": str(resolved), "expName": exp_name, "version": version,
@@ -4352,6 +4389,9 @@ def model_inventory():
         matches = [item for item in indices if model_stem in item["fileName"] or item["expName"] == re.sub(r"_e\d+_s\d+$", "", model_stem)]
         if matches:
             model["associatedIndexPath"] = matches[0]["filePath"]
+    # Newest clone first, so conversion can auto-select the fresh model.
+    models.sort(key=lambda item: Path(item["filePath"]).stat().st_mtime, reverse=True)
+    indices.sort(key=lambda item: Path(item["filePath"]).stat().st_mtime, reverse=True)
     pretrained = pretrained_inventory()
     LOGGER.info(
         "Model scan: %d models, %d checkpoints, %d indices, %d errors, "

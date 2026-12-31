@@ -52,7 +52,7 @@ A **voice profile** is an RVC model trained on one specific singer or speaker �
 3. **Feature Extraction** — HuBERT features and AstraF0 pitch (f0) are extracted from the prepared dataset. Pitch extraction is automatic — there is no method to choose — and re-running this step regenerates stale pre-AstraF0 pitch in old experiments before training.
 4. **Train / clone your voice** — in the Training Pipeline choose **Downloaded voice model → train with my voice (clone)** and pick a downloaded model as the base: its version/sample-rate/F0 are applied automatically, its inference weights are adapted to a training checkpoint, and the matching official pretrained discriminator is paired automatically (downloaded models carry none). Recordings sent from the Recording Studio arrive with the experiment name and dataset folder prefilled and are converted to WAV. If the experiment already has checkpoints you must explicitly choose resume (the new base is ignored) or archive-and-start-fresh. **A GPU is strongly recommended** — CPU training works but is slow.
 5. **Build Index** — by default a fresh retrieval index is built right after training from your own extracted voice features (the downloaded model's index is never reused for your clone); it can also be built manually in step 4.
-6. **Convert & sing** — finished clone weights and the fresh index are copied into your chosen model folder; **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
+6. **Convert & sing** — finished clone weights and the fresh index are copied from the experiment folder into your chosen model/index folders and verified on disk (Voice Conversion also auto-selects the newest ready clone with its index); **Use my finished clone in Voice Conversion** selects them for you. In **Voice Conversion** (single file / batch) or **Real-Time** (live microphone), tune it:
    - **Pitch** (semitones): `0` keeps the register; `+12`/`-12` shift an octave; small adjustments match different vocal ranges.
    - **Index rate** fine-tunes the timbre; formant shift is available in Real-Time mode.
 
@@ -153,7 +153,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (112 tests)
+# Backend tests (113 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

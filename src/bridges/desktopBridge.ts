@@ -8,7 +8,9 @@ export async function pickFile(extensions?: string[]): Promise<string | null> {
   return open({
     multiple: false,
     directory: false,
-    filters: extensions?.length ? [{name: 'Supported files', extensions}] : undefined,
+    filters: extensions?.length
+      ? [{name: 'Supported files', extensions}, {name: 'All files', extensions: ['*']}]
+      : undefined,
   });
 }
 
@@ -17,7 +19,9 @@ export async function pickFiles(extensions?: string[]): Promise<string[]> {
   const chosen = await open({
     multiple: true,
     directory: false,
-    filters: extensions?.length ? [{name: 'Supported files', extensions}] : undefined,
+    filters: extensions?.length
+      ? [{name: 'Supported files', extensions}, {name: 'All files', extensions: ['*']}]
+      : undefined,
   });
   return Array.isArray(chosen) ? chosen : chosen ? [chosen] : [];
 }

@@ -1857,6 +1857,29 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertTrue(models["my-voice_e200_s1000"]["associatedIndexPath"].endswith(".index"))
 
 
+    def test_index_left_in_experiment_folder_is_copied_and_verified(self):
+        # Upstream writes added_IVF..._<exp>_v2.index in logs/<exp> and only
+        # hard-links it into assets/indices; when that link is missing the
+        # chosen indices folder looked empty although the log said success.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            weights = root / "chosen" / "weights"
+            indices = root / "chosen" / "indices"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(weights), indexRoot=str(indices))
+            exp_dir = server.ENGINE_DIR / "logs" / "my-voice-singing"
+            exp_dir.mkdir(parents=True)
+            (exp_dir / "added_IVF61_Flat_nprobe_1_my-voice-singing_v2.index").write_bytes(b"idx-data")
+            copied = server._sync_training_outputs("my-voice-singing", require_index=True)
+            name = "my-voice-singing_added_IVF61_Flat_nprobe_1_my-voice-singing_v2.index"
+            for folder in (server.ENGINE_DIR / "assets/indices", weights, indices):
+                target = folder / name
+                self.assertTrue(target.is_file(), target)
+                self.assertEqual(target.read_bytes(), b"idx-data")
+            self.assertTrue(copied)
+            with self.assertRaises(RuntimeError):
+                server._sync_training_outputs("no-such-exp", require_index=True)
+
     def _write_checkpoint(self, path, with_pitch):
         import zipfile as zip_module
         keys = b"weight enc_g.weight " + (b"enc_p.emb_pitch.weight" if with_pitch else b"")
