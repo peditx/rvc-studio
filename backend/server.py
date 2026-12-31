@@ -147,7 +147,11 @@ if PRODUCTION and os.getenv("RVC_WORKER") != "1":
         ENGINE_DIR,
         dirs_exist_ok=True,
         copy_function=_copy_newer,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".model-downloads"),
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".model-downloads",
+            # Asset folders may be junctions to the user's official RVC
+            # package; never copy upstream placeholders through them.
+            "hubert_base", "pretrained", "pretrained_v2", "weights",
+            "indices", "pymss_weights", "uvr5_weights"),
     )
 
 if not ENGINE_DIR.is_dir():
@@ -187,6 +191,10 @@ def default_config():
         # Empty means DATA_DIR/recordings; the user may point samples and
         # recordings at any folder (see /api/recordings/root).
         "recordingsRoot": "",
+        # Folder of an existing official RVC package's assets/ tree,
+        # registered in place (never copied): pretrained[_v2],
+        # hubert_base, weights, indices, pymss_weights, uvr5_weights.
+        "assetsRoot": "",
         "ffmpegBinaryPath": "ffmpeg", "language": "en_US",
     }
 
@@ -194,7 +202,7 @@ def default_config():
 CONFIG_SCHEMA = {
     "device": str, "isHalf": bool, "xPad": int, "xQuery": int, "xCenter": int, "xMax": int,
     "weightRoot": str, "weightUvr5Root": str, "indexRoot": str,
-    "downloadRoot": str, "recordingsRoot": str,
+    "downloadRoot": str, "recordingsRoot": str, "assetsRoot": str,
     "ffmpegBinaryPath": str, "language": str,
 }
 
@@ -276,7 +284,8 @@ def load_config(path=None):
         result.update(saved)
         healed = False
         for key in ("weightRoot", "weightUvr5Root", "indexRoot",
-                    "downloadRoot", "recordingsRoot", "ffmpegBinaryPath"):
+                    "downloadRoot", "recordingsRoot", "assetsRoot",
+                    "ffmpegBinaryPath"):
             remapped = _remap_legacy_path(result.get(key, ""))
             if remapped != result.get(key, ""):
                 result[key] = remapped
@@ -298,11 +307,95 @@ def load_config(path=None):
     return result
 
 
+ASSETS_SUBDIRS = ("pretrained", "pretrained_v2", "hubert_base", "weights",
+                  "indices", "pymss_weights", "uvr5_weights", "rmvpe")
+
+
+def external_assets_root():
+    """The registered official-RVC assets folder, or None.
+
+    Stored values may point at the assets folder itself, at the package
+    root containing it, or at one known subfolder (pretrained, weights,
+    ...); all normalise to the assets folder so every consumer agrees.
+    """
+    raw = str(CONFIG.get("assetsRoot") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = DATA_DIR / path
+    path = path.resolve()
+    if path.name.lower() in ASSETS_SUBDIRS:
+        path = path.parent
+    elif (path / "assets").is_dir() and not any(
+            (path / name).is_dir() for name in ASSETS_SUBDIRS):
+        path = path / "assets"
+    return path
+
+
+def _link_hubert_assets():
+    """Point the engine's fixed assets/hubert_base at the registered copy.
+
+    Upstream loads HuBERT from that fixed folder, so an external
+    hubert_base is used in place through a junction/symlink instead of
+    copying ~200 MB. Returns a short status string; never deletes user
+    files (an incomplete engine folder is renamed aside, not removed).
+    """
+    root = external_assets_root()
+    if root is None:
+        return ""
+    source = root / "hubert_base"
+    names = ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+    if not all((source / name).is_file() for name in names):
+        return ""
+    link = ENGINE_DIR / "assets" / "hubert_base"
+    try:
+        if link.resolve() == source.resolve():
+            return "linked"
+    except OSError:
+        pass
+    if all((link / name).is_file() for name in names) and not link.is_symlink():
+        return "already present in the engine folder"
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or os.path.islink(link):
+            link.unlink()
+        elif link.is_dir():
+            leftovers = [item for item in link.iterdir()
+                         if item.name not in {".gitkeep", ".keep"}]
+            if leftovers:
+                aside = link.with_name(
+                    "hubert_base.incomplete-" + time.strftime("%Y%m%d%H%M%S"))
+                link.rename(aside)
+            else:
+                shutil.rmtree(link)
+        elif link.exists():
+            return f"could not link HuBERT: {link} is a file, not a folder"
+        try:
+            link.symlink_to(source, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            # Directory junctions need no admin rights on Windows.
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(source)],
+                           check=True, capture_output=True, text=True)
+        LOGGER.info("HuBERT linked in place: %s -> %s", link, source)
+        return "linked"
+    except Exception as error:
+        LOGGER.warning("Could not link external HuBERT %s: %s", source, error)
+        return f"could not link HuBERT ({error}); the files are recognised " \
+               "but the engine folder could not be pointed at them"
+
+
 def apply_config(value):
     os.environ["weight_root"] = value["weightRoot"]
     os.environ["weight_pymss_root"] = value["weightUvr5Root"]
     os.environ["index_root"] = value["indexRoot"]
     os.environ["outside_index_root"] = str(ENGINE_DIR / "assets/indices")
+    assets_root = external_assets_root()
+    os.environ["assets_root"] = str(assets_root) if assets_root else ""
+    if assets_root:
+        _link_hubert_assets()
     binary = Path(value["ffmpegBinaryPath"]).expanduser()
     extra_paths = [str(DATA_DIR / "bin")]
     if binary.parent != Path("."):
@@ -2371,6 +2464,13 @@ UVR_MODEL_DOWNLOAD_SCHEMA = {"modelId": str}
 
 
 def pymss_root():
+    # A registered official package's pymss_weights are used in place;
+    # downloads then also land there, where the user chose to keep them.
+    root = external_assets_root()
+    if root is not None:
+        external = root / "pymss_weights"
+        if external.is_dir() and any(external.iterdir()):
+            return external.resolve()
     return (ENGINE_DIR / Path(CONFIG["weightUvr5Root"]).expanduser()).resolve()
 
 
@@ -2968,11 +3068,184 @@ def model_rename(body: dict):
                     {"modelPath": str(target), "previousPath": str(model_path)})
 
 
+
+def _assets_summary(root):
+    """What a registered assets folder actually provides, counted on disk."""
+    inventory = pretrained_inventory()
+    hubert_names = ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+    hubert_present = sum(1 for name in hubert_names
+                         if _file_looks_complete(root / "hubert_base" / name))
+    weights = _model_files(root / "weights") if (root / "weights").is_dir() else []
+    indices = (sorted((root / "indices").rglob("*.index"))
+               if (root / "indices").is_dir() else [])
+    pymss_ready = []
+    for model_id, entries in PYMSS_MODEL_DOWNLOADS.items():
+        if all(_file_looks_complete(root / "pymss_weights" / dest)
+               for _rel, dest, _size in entries):
+            pymss_ready.append(model_id)
+    uvr5_files = (sorted(path.name for path in (root / "uvr5_weights").iterdir()
+                         if path.is_file())
+                  if (root / "uvr5_weights").is_dir() else [])
+    return {
+        "assetsRoot": str(root),
+        "pretrainedPresent": inventory["presentCount"],
+        "pretrainedTotal": inventory["totalCount"],
+        "pretrainedVariants": inventory["variants"],
+        "hubertPresent": hubert_present, "hubertTotal": len(hubert_names),
+        "voiceModels": len(weights), "indices": len(indices),
+        "pymssReadyModels": pymss_ready,
+        "uvr5Files": uvr5_files,
+        # Legacy UVR5 .pth weights are recognised and reported, but the
+        # separation engine here is PyMSS; claiming they separate would
+        # be a fake green. pymss_weights in the same folder do work.
+        "uvr5Note": ("Legacy UVR5 weights found; this app separates with "
+                     "PyMSS, so use pymss_weights from the same folder."
+                     if uvr5_files else ""),
+    }
+
+
+def register_assets(paths):
+    """Register an existing official RVC assets tree for in-place use.
+
+    Accepts the assets folder, the package root containing it, a known
+    subfolder (pretrained, pretrained_v2, hubert_base, weights, indices,
+    pymss_weights, uvr5_weights), or pretrained .pth files inside a
+    pretrained/pretrained_v2 folder. Nothing is copied or downloaded.
+    Anything else is rejected with the reason and what to select instead.
+    """
+    if type(paths) is not list or not paths or not all(
+            type(item) is str and item.strip() for item in paths):
+        raise HTTPException(
+            400,
+            "Select your official RVC assets folder (or its pretrained / "
+            "pretrained_v2 folder, or pretrained .pth files inside one). / "
+            "پوشه‌ی assets پکیج رسمی RVC را انتخاب کن (یا پوشه‌ی pretrained / "
+            "pretrained_v2 آن، یا فایل‌های .pth وزن آماده داخل یکی از آن‌ها).")
+    roots, rejected = [], []
+    for raw in paths:
+        path = Path(raw.strip()).expanduser()
+        if not path.is_absolute():
+            path = (ENGINE_DIR / path)
+        path = path.resolve()
+        if path.is_file():
+            if not PRETRAINED_NAME.match(path.name):
+                rejected.append({
+                    "path": str(path),
+                    "reason": "not a standard pretrained weight name "
+                              "(expected e.g. D32k.pth or f0G40k.pth); "
+                              "voice models go through Import model"})
+                continue
+            if path.parent.name.lower() not in {"pretrained", "pretrained_v2"}:
+                rejected.append({
+                    "path": str(path),
+                    "reason": f"{path.name} exists in both v1 and v2, so its "
+                              "version cannot be told from the file alone; "
+                              "select the pretrained (v1) or pretrained_v2 "
+                              "(v2) folder, or the whole assets folder"})
+                continue
+            if not _file_looks_complete(path):
+                rejected.append({
+                    "path": str(path),
+                    "reason": "file looks incomplete/truncated (not a whole "
+                              "checkpoint archive); re-extract or re-download it"})
+                continue
+            roots.append(path.parent.parent)
+        elif path.is_dir():
+            if path.name.lower() in ASSETS_SUBDIRS:
+                roots.append(path.parent)
+            elif any((path / name).is_dir() for name in ASSETS_SUBDIRS):
+                roots.append(path)
+            elif (path / "assets").is_dir() and any(
+                    (path / "assets" / name).is_dir() for name in ASSETS_SUBDIRS):
+                roots.append(path / "assets")
+            else:
+                rejected.append({
+                    "path": str(path),
+                    "reason": "no RVC asset folders inside (expected "
+                              "pretrained, pretrained_v2, hubert_base, "
+                              "weights, indices or pymss_weights); select "
+                              "the assets folder of the official package"})
+        else:
+            rejected.append({"path": str(path), "reason": "path does not exist"})
+    unique = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    if not unique:
+        reasons = "; ".join(f"{item['path']}: {item['reason']}" for item in rejected)
+        raise HTTPException(
+            400,
+            "Nothing was registered. " + reasons +
+            " / چیزی ثبت نشد؛ پوشه‌ی assets پکیج رسمی RVC یا پوشه‌ی "
+            "pretrained/pretrained_v2 آن را انتخاب کن.")
+    if len(unique) > 1:
+        raise HTTPException(
+            400,
+            "The selection spans several assets folders "
+            f"({[str(root) for root in unique]}); register one official "
+            "package at a time so versions are never mixed.")
+    root = unique[0]
+    value = dict(CONFIG, assetsRoot=str(root))
+    # Older saved configs may lack newer keys; fill from defaults so the
+    # strict schema save cannot fail on a missing field.
+    for key, fallback in default_config().items():
+        value.setdefault(key, fallback)
+    save_config(value)
+    summary = _assets_summary(root)
+    summary["hubertLink"] = _link_hubert_assets()
+    summary["rejected"] = rejected
+    LOGGER.info(
+        "Official assets registered in place: %s (pretrained %d/%d, "
+        "hubert %d/%d, voice models %d, indices %d, pymss ready %s)",
+        root, summary["pretrainedPresent"], summary["pretrainedTotal"],
+        summary["hubertPresent"], summary["hubertTotal"],
+        summary["voiceModels"], summary["indices"],
+        summary["pymssReadyModels"])
+    return summary
+
+
+@app.post("/api/assets/register")
+def assets_register(body: dict):
+    params = parse_body({"paths": list}, body)
+    summary = register_assets(params["paths"])
+    return envelope(
+        "assets.register",
+        f"Official RVC assets recognised in place: pretrained "
+        f"{summary['pretrainedPresent']}/{summary['pretrainedTotal']}, "
+        f"HuBERT {summary['hubertPresent']}/{summary['hubertTotal']}, "
+        f"{summary['voiceModels']} voice models, {summary['indices']} indices",
+        summary)
+
+
+@app.get("/api/assets/status")
+def assets_status():
+    root = external_assets_root()
+    if root is None:
+        return envelope("assets.status", "No official assets folder registered",
+                        {"assetsRoot": "", "registered": False})
+    summary = _assets_summary(root)
+    summary["registered"] = True
+    return envelope("assets.status", "Official assets folder registered", summary)
+
+
 @app.post("/api/models/import")
 def model_import(body: dict):
     """Copy a local .pth (and optional .index) into the model root."""
     params = parse_body({"sourcePath": str, "name": str, "indexPath": str}, body)
     source = existing_file(params["sourcePath"], ".pth")
+    if PRETRAINED_NAME.match(source.name):
+        # A pretrained weight is not a voice model: copying it into the
+        # model root made it vanish (the model scan excludes pretrained
+        # names and pretrained recognition never looked there). Register
+        # its official assets folder in place instead, so all 24 variants
+        # and the dependency status recognise it immediately.
+        summary = register_assets([str(source)])
+        return envelope(
+            "ckpt.import",
+            f"Pretrained weights recognised in place "
+            f"({summary['pretrainedPresent']}/{summary['pretrainedTotal']} "
+            f"variants from {summary['assetsRoot']}); nothing was copied",
+            {"pretrained": True, "modelPath": str(source), **summary})
     name = valid_name(params["name"].strip() or source.stem, "model name")
     destination_dir = Path(CONFIG["weightRoot"]).expanduser().resolve() / name
     destination_dir.mkdir(parents=True, exist_ok=True)
@@ -3180,9 +3453,13 @@ def pretrained_inventory():
     """
     found = {}
     legacy_roots = _legacy_data_roots() if "_legacy_data_roots" in globals() else []
+    assets_root = external_assets_root()
     for version, relative in PRETRAINED_DIRS.items():
         roots = [ENGINE_DIR / relative] + [
             legacy / "engine" / relative for legacy in legacy_roots]
+        if assets_root is not None:
+            # Registered official package, used in place, never copied.
+            roots.append(assets_root / Path(relative).name)
         for root in roots:
             for path in _walk_limited(root, 3):
                 match = PRETRAINED_NAME.match(path.name)
@@ -3220,7 +3497,8 @@ def pretrained_inventory():
         "variants": variants, "presentCount": present, "totalCount": len(variants),
         "downloadable": "all 24 variants (v1/v2, F0/no-F0) from the official "
                         "lj1995/VoiceConversionWebUI repository; hand-placed "
-                        "files are recognised and never re-downloaded",
+                        "files and a registered official assets folder are "
+                        "recognised in place and never re-downloaded",
     }
 
 
@@ -3287,13 +3565,25 @@ def model_inventory():
     synced_outputs = _sync_training_outputs()
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
-    model_files = _model_files(weight_root)
+    model_roots = [weight_root]
+    assets_root = external_assets_root()
+    if assets_root is not None and (assets_root / "weights").is_dir():
+        external_weights = (assets_root / "weights").resolve()
+        if external_weights not in model_roots:
+            model_roots.append(external_weights)
+    model_files = []
+    seen_models = set()
+    for root in model_roots:
+        for path in _model_files(root):
+            if path.resolve() not in seen_models:
+                seen_models.add(path.resolve())
+                model_files.append((path, root))
     per_folder = {}
-    for path in model_files:
+    for path, _root in model_files:
         per_folder[path.parent] = per_folder.get(path.parent, 0) + 1
-    for path in model_files:
-        relative = path.relative_to(weight_root)
-        if path.parent == weight_root:
+    for path, root in model_files:
+        relative = path.relative_to(root)
+        if path.parent == root:
             name = path.stem
         elif per_folder[path.parent] == 1:
             name = str(relative.parent)
@@ -3368,7 +3658,10 @@ def model_inventory():
         except Exception as error:
             errors.append({"filePath": str(exp_dir), "error": f"{type(error).__name__}: {error}"})
     index_roots = []
-    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root):
+    extra_index_roots = []
+    if assets_root is not None:
+        extra_index_roots = [assets_root / "indices", assets_root / "weights"]
+    for root in (Path(CONFIG["indexRoot"]).expanduser(), ENGINE_DIR / "assets/indices", logs_root, weight_root, *extra_index_roots):
         root = root.resolve()
         if root.is_dir() and root not in index_roots:
             index_roots.append(root)
@@ -4794,12 +5087,26 @@ def verify_dependency(dependency_id, load=True):
     checks = {}
     if dependency_id == "hubert-base":
         # Same destination list the downloader writes to: download and
-        # verification can never point at different folders.
+        # verification can never point at different folders. A registered
+        # official assets folder's hubert_base counts in place too.
         destinations = [dest for _url, dest in _dependency_files("hubert-base")]
-        checks["files"] = _require_files(destinations)
-        for path in destinations:
-            if path.suffix == ".json":
-                json.loads(path.read_text(encoding="utf-8"))
+        candidates = [destinations]
+        root = external_assets_root()
+        if root is not None:
+            candidates.append([root / "hubert_base" / dest.name
+                               for dest in destinations])
+        last_error = None
+        for candidate in candidates:
+            try:
+                checks["files"] = _require_files(candidate)
+                for path in candidate:
+                    if path.suffix == ".json":
+                        json.loads(path.read_text(encoding="utf-8"))
+                break
+            except Exception as error:
+                last_error = error
+        else:
+            raise last_error
     elif dependency_id == ASTRAF0_DEPENDENCY_ID:
         path = astraf0_path()
         checks["astraf0"] = f"AstraF0 0.1.0 checkpoint ({ASTRAF0_SIZE} bytes)"
@@ -4822,8 +5129,10 @@ def verify_dependency(dependency_id, load=True):
         missing = [f"{v['version']}/{v['fileName']}" for v in wanted if not v["present"]]
         if missing:
             raise RuntimeError(
-                f"Missing pretrained files: {missing}; download this dependency or place "
-                "them by hand in assets/pretrained or assets/pretrained_v2/"
+                f"Missing pretrained files: {missing}; download this dependency, "
+                "place them by hand in assets/pretrained or assets/pretrained_v2/, "
+                "or register your official RVC assets folder in Model Workshop "
+                "(Use existing RVC assets) so they are recognised in place"
             )
         mute = ENGINE_DIR / "logs/mute"
         checks["files"] = _require_files([

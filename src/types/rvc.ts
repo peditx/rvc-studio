@@ -324,6 +324,7 @@ export interface GlobalConfigParams {
   indexRoot: string;
   downloadRoot: string;
   recordingsRoot: string;
+  assetsRoot: string;
   ffmpegBinaryPath: string;
   language: 'en_US' | 'fa_IR';
 }

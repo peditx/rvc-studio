@@ -184,6 +184,8 @@ export const rvcBackendBridge = {
     dispatch('ckpt.rename', '/api/models/rename', {modelPath, newName}),
   importModel: (sourcePath: string, name: string, indexPath: string) =>
     dispatch('ckpt.import', '/api/models/import', {sourcePath, name, indexPath}),
+  registerAssets: (paths: string[]) =>
+    dispatch('assets.register', '/api/assets/register', {paths}),
   runSingleVoiceConversion: (params: VoiceConversionParams) =>
     dispatch('inference.single', '/api/inference/convert', params),
   runBatchVoiceConversion: (params: BatchConversionParams) =>

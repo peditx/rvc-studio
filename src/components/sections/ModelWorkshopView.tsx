@@ -18,7 +18,7 @@ import {
 } from '../../types/rvc';
 import {RVC_VERSIONS, SAMPLE_RATES} from '../../data/rvcOptions';
 import {BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
-import {pickFile, pickSaveFile} from '../../bridges/desktopBridge';
+import {pickFile, pickFiles, pickFolder, pickSaveFile} from '../../bridges/desktopBridge';
 import {
   PathInputField,
   Phase1ReadinessNote,
@@ -466,6 +466,42 @@ export function ModelWorkshopView({onBridgeReceipt}: ModelWorkshopViewProps) {
                 className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-40">
                 {tr('Import model', 'وارد کردن مدل')}
               </button>
+            </div>
+
+            <div className="pt-2 border-t border-zinc-100 dark:border-[#1E1E24] space-y-2">
+              <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                {tr('Use existing RVC assets', 'استفاده از assets موجود RVC')}
+              </p>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {tr(
+                  'Already have the official RVC package? Select its assets folder (or the pretrained / pretrained_v2 folder, or pretrained .pth files such as D32k.pth and f0G40k.pth). All 24 pretrained weights, HuBERT, voice models, indices and PyMSS weights are recognised and used in place — nothing is copied or downloaded again.',
+                  'پکیج رسمی RVC را داری؟ پوشه‌ی assets آن را انتخاب کن (یا پوشه‌ی pretrained / pretrained_v2، یا فایل‌های .pth وزن آماده مثل D32k.pth و f0G40k.pth). هر ۲۴ وزن آماده، HuBERT، مدل‌های صدا، ایندکس‌ها و وزن‌های PyMSS درجا شناخته و استفاده می‌شوند؛ چیزی کپی یا دوباره دانلود نمی‌شود.'
+                )}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button"
+                  onClick={async () => {
+                    const path = await pickFolder();
+                    if (!path) return;
+                    const res = await rvcBackendBridge.registerAssets([path]);
+                    onBridgeReceipt(res);
+                    if (res.accepted) await handleScan(false);
+                  }}
+                  className="h-9 px-4 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold">
+                  {tr('Select assets folder', 'انتخاب پوشه‌ی assets')}
+                </button>
+                <button type="button"
+                  onClick={async () => {
+                    const paths = await pickFiles(['pth']);
+                    if (!paths.length) return;
+                    const res = await rvcBackendBridge.registerAssets(paths);
+                    onBridgeReceipt(res);
+                    if (res.accepted) await handleScan(false);
+                  }}
+                  className="h-9 px-4 rounded-md border border-zinc-200 dark:border-[#26262D] text-xs font-semibold">
+                  {tr('Select pretrained .pth files', 'انتخاب فایل‌های .pth وزن آماده')}
+                </button>
+              </div>
             </div>
           </div>
         </div>

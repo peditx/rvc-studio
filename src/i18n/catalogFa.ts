@@ -76,13 +76,13 @@ export const DEPENDENCY_CATALOG_FA: Record<string, DependencyFaText> = {
   },
   'pretrained-v2-f0': {
     name: 'وزن‌های پایه پیش‌آموزش‌دیده RVC v2 (با F0)',
-    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k. فایل‌های دستی شناسایی می‌شوند و دوباره دانلود نمی‌شوند؛ برای دانلود همه‌ی واریانت‌های v1/v2 با F0 و بدون F0 از ریپوی رسمی upstream از بسته‌ی pretrained-all استفاده کنید.',
+    shortDescription: 'چک‌پوینت‌های پایه Generator و Discriminator در نرخ‌های 32k، 40k و 48k. فایل‌های دستی و پوشه‌ی assets ثبت‌شده‌ی پکیج رسمی RVC (کارگاه مدل ← استفاده از assets موجود RVC) درجا شناسایی می‌شوند و دوباره دانلود نمی‌شوند؛ برای دانلود همه‌ی واریانت‌های v1/v2 با F0 و بدون F0 از ریپوی رسمی upstream از بسته‌ی pretrained-all استفاده کنید.',
     whyRequired: 'وزن‌های شروع ضروری برای تنظیم دقیق (Fine-Tuning) مدل‌های جدید RVC v2.',
     downloadSourceLabel: 'HuggingFace · pretrained_v2',
   },
   'pretrained-all': {
     name: 'همه‌ی واریانت‌های پیش‌آموزش‌دیده (v1/v2، با F0 و بدون F0)',
-    shortDescription: 'هر ۲۴ واریانت رسمی G/D (نسخه‌های v1 و v2، با F0 و بدون F0، در نرخ‌های 32k/40k/48k) به‌همراه بسته‌ی mute از ریپوی رسمی upstream در Hugging Face. فایل‌هایی که دستی گذاشته شده‌اند شناسایی می‌شوند و دوباره دانلود نمی‌شوند.',
+    shortDescription: 'هر ۲۴ واریانت رسمی G/D (نسخه‌های v1 و v2، با F0 و بدون F0، در نرخ‌های 32k/40k/48k) به‌همراه بسته‌ی mute از ریپوی رسمی upstream در Hugging Face. فایل‌های دستی و پوشه‌ی assets ثبت‌شده‌ی پکیج رسمی RVC (کارگاه مدل ← استفاده از assets موجود RVC) درجا شناسایی می‌شوند و دوباره دانلود نمی‌شوند.',
     whyRequired: 'تنظیم دقیق هر ترکیب نسخه/گام از جفت پیش‌آموزش‌دیده‌ی متناظرش شروع می‌شود.',
     downloadSourceLabel: 'HuggingFace · lj1995/VoiceConversionWebUI',
   },

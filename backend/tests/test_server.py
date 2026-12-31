@@ -1271,6 +1271,104 @@ class SyncRegressionTests(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, 409)
             self.assertIn("pretrained-all", caught.exception.detail)
 
+    def test_register_official_assets_recognises_everything_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.default_config(),
+                                 weightRoot=str(root / "weights"))
+            assets = root / "RVC-Standalone" / "assets"
+            for folder in ("pretrained", "pretrained_v2"):
+                for f0 in ("f0", ""):
+                    for kind in ("G", "D"):
+                        for rate in ("32k", "40k", "48k"):
+                            self._write_zip(
+                                assets / folder / f"{f0}{kind}{rate}.pth")
+            hubert = assets / "hubert_base"
+            hubert.mkdir(parents=True)
+            (hubert / "config.json").write_text("{}", encoding="utf-8")
+            (hubert / "preprocessor_config.json").write_text(
+                "{}", encoding="utf-8")
+            (hubert / "pytorch_model.bin").write_bytes(b"weights")
+            self._write_zip(assets / "weights" / "singer.pth")
+            (assets / "indices").mkdir(parents=True)
+            (assets / "indices" / "singer_added.index").write_bytes(b"index")
+            pymss = assets / "pymss_weights"
+            pymss.mkdir(parents=True)
+            for _rel, dest, _size in server.PYMSS_MODEL_DOWNLOADS[
+                    "vocals-bs-roformer-368"]:
+                target = pymss / dest
+                if dest.endswith(".yaml"):
+                    target.write_text("model: {}\n", encoding="utf-8")
+                else:
+                    target.write_bytes(b"ckpt")
+            (assets / "uvr5_weights").mkdir(parents=True)
+            (assets / "uvr5_weights" / "HP2_all_vocals.pth").write_bytes(b"old")
+            mute = server.ENGINE_DIR / "logs" / "mute"
+            for relative in ("0_gt_wavs/mute40k.wav", "3_feature768/mute.npy",
+                             "2a_f0/mute.wav.npy", "2b-f0nsf/mute.wav.npy"):
+                target = mute / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+            with mock.patch.object(server, "CONFIG_PATH", root / "config.json"):
+                # Selecting the pretrained folder, the assets folder and
+                # the package root all register the same tree in place.
+                summary = server.register_assets([str(assets / "pretrained")])
+                self.assertEqual(summary["assetsRoot"], str(assets.resolve()))
+                self.assertEqual(summary["pretrainedPresent"], 24)
+                self.assertEqual(summary["hubertPresent"], 3)
+                self.assertEqual(summary["voiceModels"], 1)
+                self.assertEqual(summary["indices"], 1)
+                self.assertIn("vocals-bs-roformer-368",
+                              summary["pymssReadyModels"])
+                self.assertEqual(summary["uvr5Files"], ["HP2_all_vocals.pth"])
+                # Dependency status goes green from the external files.
+                server.verify_dependency("pretrained-all", load=False)
+                server.verify_dependency("hubert-base", load=False)
+                models = server.uvr5_models()["payload"]["models"]
+                self.assertTrue(models["vocals-bs-roformer-368"]["ready"])
+                self.assertEqual(server.pymss_root(), pymss.resolve())
+                with mock.patch.object(
+                        server, "_torch_load",
+                        side_effect=ModuleNotFoundError("torch")):
+                    inventory = server.model_inventory()
+                self.assertIn("singer",
+                              [model["name"] for model in inventory["models"]])
+                self.assertEqual(inventory["pretrained"]["presentCount"], 24)
+                # Nothing was copied into the engine or model root.
+                self.assertFalse(
+                    (server.ENGINE_DIR / "assets/pretrained/D32k.pth").exists())
+                self.assertFalse((root / "weights" / "singer.pth").exists())
+
+    def test_pretrained_import_registers_instead_of_vanishing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.default_config(),
+                                 weightRoot=str(root / "weights"))
+            assets = root / "assets"
+            self._write_zip(assets / "pretrained" / "D32k.pth")
+            self._write_zip(assets / "pretrained_v2" / "f0G40k.pth")
+            with mock.patch.object(server, "CONFIG_PATH", root / "config.json"):
+                result = server.model_import(
+                    {"sourcePath": str(assets / "pretrained" / "D32k.pth"),
+                     "name": "", "indexPath": ""})
+                self.assertTrue(result["payload"]["pretrained"])
+                self.assertEqual(result["payload"]["pretrainedPresent"], 2)
+                self.assertFalse((root / "weights").exists())
+                # A bare pretrained file with no version folder, and a
+                # folder with no asset tree, are rejected readably.
+                loose = root / "loose" / "D32k.pth"
+                self._write_zip(loose)
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.register_assets([str(loose)])
+                self.assertIn("pretrained_v2", caught.exception.detail)
+                empty = root / "empty"
+                empty.mkdir()
+                with self.assertRaises(server.HTTPException) as caught:
+                    server.register_assets([str(empty)])
+                self.assertIn("assets", caught.exception.detail)
+
     def test_heavy_endpoints_gate_missing_torch_readably(self):
         def fake_verify(dependency_id, load=True):
             if dependency_id == "pytorch-core":
