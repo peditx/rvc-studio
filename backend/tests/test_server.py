@@ -138,6 +138,21 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(server.HTTPException):
                 server.resolve_audio_path("relative.wav")
 
+    def test_local_audio_serves_playable_downloadable_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            audio = Path(temporary) / "vocal_rvc.wav"
+            audio.write_bytes(b"RIFF....WAVE")
+            response = server.local_audio(str(audio))
+            self.assertEqual(response.media_type, "audio/wav")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertIn("vocal_rvc.wav",
+                          response.headers["content-disposition"])
+            with self.assertRaises(server.HTTPException) as caught:
+                server.local_audio(str(Path(temporary) / "gone.wav"))
+            self.assertEqual(caught.exception.status_code, 404)
+            self.assertIn("Audio file not found", caught.exception.detail)
+            self.assertIn("فایل صوتی پیدا نشد", caught.exception.detail)
+
     def test_config_roundtrip(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "config.json"

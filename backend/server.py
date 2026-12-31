@@ -492,15 +492,25 @@ def existing_dir(value, base=ENGINE_DIR):
 
 def resolve_audio_path(value):
     if not value or "\x00" in value:
-        raise HTTPException(400, "An audio path is required")
+        raise HTTPException(
+            400, "An audio path is required. / مسیر فایل صوتی لازم است.")
     raw = Path(value).expanduser()
     if not raw.is_absolute() or ".." in raw.parts:
-        raise HTTPException(403, "Only absolute audio paths without traversal are allowed")
+        raise HTTPException(
+            403, "Only absolute audio paths without traversal are allowed. / "
+                 "فقط مسیر مطلق بدون عبور از پوشه مجاز است.")
     path = raw.resolve()
     if path.suffix.lower() not in AUDIO_EXTENSIONS:
-        raise HTTPException(415, "Unsupported audio extension")
+        raise HTTPException(
+            415, f"Unsupported audio extension: {path.suffix or '(none)'}. / "
+                 "پسوند این فایل صوتی پشتیبانی نمی‌شود.")
     if not path.is_file():
-        raise HTTPException(404, "Audio file not found")
+        raise HTTPException(
+            404, f"Audio file not found: {path}. It may have been moved or "
+                 "deleted; run the conversion again or pick the file from "
+                 "its new location. / فایل صوتی پیدا نشد؛ ممکن است جابه‌جا "
+                 "یا حذف شده باشد. تبدیل را دوباره انجام دهید یا فایل را "
+                 "از محل تازه‌اش انتخاب کنید.")
     return path
 
 
@@ -7485,10 +7495,26 @@ def put_global_config(body: dict):
     return envelope("config.save", "Global configuration saved", save_config(body))
 
 
+AUDIO_MEDIA_TYPES = {
+    ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/ogg",
+    ".aac": "audio/aac", ".wma": "audio/x-ms-wma", ".webm": "audio/webm",
+}
+
+
 @app.get("/api/audio")
 def local_audio(path: str):
     audio_path = resolve_audio_path(path)
-    return FileResponse(audio_path)
+    # Inline with the real name/type so playback and download both work;
+    # no-store so a re-conversion at the same path is never served stale.
+    return FileResponse(
+        audio_path,
+        media_type=AUDIO_MEDIA_TYPES.get(audio_path.suffix.lower(),
+                                         "application/octet-stream"),
+        filename=audio_path.name,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _worker_main(argv):

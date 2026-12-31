@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {FolderSync, Play, RefreshCw, Sliders, Square} from 'lucide-react';
+import {Download, FolderSync, Play, RefreshCw, Sliders, Square} from 'lucide-react';
 import {
   AudioOutputFormat,
   BatchConversionParams,
@@ -7,7 +7,7 @@ import {
   VoiceConversionParams,
 } from '../../types/rvc';
 import {OUTPUT_FORMATS, RESAMPLE_RATES} from '../../data/rvcOptions';
-import {audioObjectUrl, BridgeDispatchResult, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
+import {audioObjectUrl, BridgeDispatchResult, downloadAudioFile, fetchAudioBlob, rvcBackendBridge} from '../../bridges/rvcBackendBridge';
 import {pickFile, pickFolder} from '../../bridges/desktopBridge';
 import {
   PathInputField,
@@ -59,9 +59,7 @@ function RealWaveform({title, path, emptyReason, onTransportAction}: {
     if (!path) return;
     void (async () => {
       try {
-        const url = await audioObjectUrl(path);
-        const buffer = await (await fetch(url)).arrayBuffer();
-        URL.revokeObjectURL(url);
+        const buffer = await (await fetchAudioBlob(path)).arrayBuffer();
         const context = new AudioContext();
         const decoded = await context.decodeAudioData(buffer);
         await context.close();
@@ -277,11 +275,42 @@ export function VoiceConversionView({
       audioUrlRef.current = url;
       await audio.play();
     } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const summary = /failed to fetch|networkerror|load failed|notsupportederror|no supported source/i.test(raw)
+        ? tr(
+            'Playback could not start. The converted file is safe on disk; wait a few seconds and press play again, or use Download converted vocal.',
+            'پخش شروع نشد. فایل تبدیل‌شده روی دیسک سالم است؛ چند ثانیه صبر کنید و دوباره پخش را بزنید، یا از دانلود وکال تبدیل‌شده استفاده کنید.',
+          )
+        : raw;
       onBridgeReceipt({
         accepted: false,
         implementedInPhase: 1,
         actionId: 'transport.play',
         endpointContract: `Audio Transport (${locale === 'fa' ? deckFa : deckEn})`,
+        summary,
+        timestampIso: new Date().toISOString(),
+      });
+    }
+  };
+
+  const handleDownloadOutput = async () => {
+    if (!outputPath) return;
+    try {
+      const fileName = await downloadAudioFile(outputPath);
+      onBridgeReceipt({
+        accepted: true,
+        implementedInPhase: 1,
+        actionId: 'transport.download',
+        endpointContract: 'Audio Transport (Master Output)',
+        summary: tr(`Downloaded ${fileName}`, `${fileName} دانلود شد`),
+        timestampIso: new Date().toISOString(),
+      });
+    } catch (error) {
+      onBridgeReceipt({
+        accepted: false,
+        implementedInPhase: 1,
+        actionId: 'transport.download',
+        endpointContract: 'Audio Transport (Master Output)',
         summary: error instanceof Error ? error.message : String(error),
         timestampIso: new Date().toISOString(),
       });
@@ -498,14 +527,26 @@ export function VoiceConversionView({
                   }
                 />
               </div>
-              {onSendToMix && outputPath && (
-                <button
-                  type="button"
-                  onClick={() => onSendToMix(outputPath)}
-                  className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
-                >
-                  <span>{tr('Send converted vocal to Final Mix', 'ارسال وکال تبدیل‌شده به میکس نهایی')}</span>
-                </button>
+              {outputPath && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadOutput()}
+                    className="h-9 px-4 inline-flex items-center gap-2 rounded-md border border-zinc-200 dark:border-[#26262D] bg-white dark:bg-[#131317] text-xs font-semibold text-zinc-800 dark:text-zinc-100 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{tr('Download converted vocal', 'دانلود وکال تبدیل‌شده')}</span>
+                  </button>
+                  {onSendToMix && (
+                    <button
+                      type="button"
+                      onClick={() => onSendToMix(outputPath)}
+                      className="h-9 px-4 inline-flex items-center gap-2 rounded-md bg-[#DC4433] hover:bg-[#C63A2A] text-white text-xs font-semibold whitespace-nowrap"
+                    >
+                      <span>{tr('Send converted vocal to Final Mix', 'ارسال وکال تبدیل‌شده به میکس نهایی')}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
