@@ -54,7 +54,19 @@ function backendConnection(): Promise<BackendConnection> {
 }
 
 // Waits with a harmless GET, so every real request is sent exactly once.
-async function readyConnection(): Promise<BackendConnection> {
+// Single-flight: polls fire every 1.5 s whether or not the previous one
+// finished, and without sharing, a busy backend accumulated dozens of
+// queued readiness pings in the webview that starved real fetches
+// (in-app playback) behind them.
+let readyConnectionInFlight: Promise<BackendConnection> | null = null;
+function readyConnection(): Promise<BackendConnection> {
+  readyConnectionInFlight ??= waitForReadyConnection().finally(() => {
+    readyConnectionInFlight = null;
+  });
+  return readyConnectionInFlight;
+}
+
+async function waitForReadyConnection(): Promise<BackendConnection> {
   let unresponsive = 0;
   for (;;) {
     const connection = await backendConnection();
@@ -68,12 +80,21 @@ async function readyConnection(): Promise<BackendConnection> {
     }
     if (connection.url) {
       try {
-        const ping = await fetch(`${connection.url}/api/config`, {
-          headers: connection.token ? {'X-RVC-Token': connection.token} : {},
-        });
-        if (ping.status !== 401) return connection;
+        // Lightweight async health endpoint with its own timeout: a ping
+        // that hangs forever on a busy backend must not hang every caller.
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        try {
+          const ping = await fetch(`${connection.url}/api/health`, {
+            headers: connection.token ? {'X-RVC-Token': connection.token} : {},
+            signal: controller.signal,
+          });
+          if (ping.status !== 401) return connection;
+        } finally {
+          clearTimeout(timer);
+        }
       } catch {
-        // not listening yet
+        // not listening yet, or too busy to answer within 3 s
       }
     }
     // The first launch downloads Python for minutes ('starting'); do not time that out.
@@ -308,7 +329,9 @@ export async function fetchAudioBlob(path: string): Promise<Blob> {
     try {
       const connection = await readyConnection();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 30000);
+      // A finished song is tens of MB of WAV; on a CPU busy with mixing
+      // or separation 30 s was tight enough to abort healthy downloads.
+      const timer = setTimeout(() => controller.abort(), 120000);
       let response: Response;
       let blob: Blob | null = null;
       try {
@@ -338,10 +361,16 @@ export async function fetchAudioBlob(path: string): Promise<Blob> {
     } catch (error) {
       if (error instanceof Error && /HTTP 4(00|03|04|15)|backend stopped|متوقف شده/.test(error.message)) throw error;
       lastCause = error instanceof Error ? error.message : String(error);
-      if (/failed to fetch|networkerror|load failed/i.test(lastCause)) {
+      if (error instanceof Error && error.name === 'AbortError') {
         lastCause = isFa
-          ? 'Backend لحظه‌ای پاسخ نداد (ممکن است در حال راه‌اندازی دوباره باشد).'
-          : 'The backend did not answer for a moment (it may be restarting).';
+          ? 'دریافت فایل بیش از ۱۲۰ ثانیه طول کشید و متوقف شد؛ سیستم زیر بار کار سنگین است.'
+          : 'Downloading the file took over 120 seconds and was stopped; the system is under heavy load.';
+      } else if (/failed to fetch|networkerror|load failed/i.test(lastCause)) {
+        // The health ping answered just before this fetch, so the backend
+        // process was up; the connection itself dropped mid-transfer.
+        lastCause = isFa
+          ? 'اتصال به Backend محلی وسط دریافت فایل قطع شد، با اینکه Backend پاسخ‌گو بود.'
+          : 'The connection to the local backend dropped while the file was downloading, even though the backend itself was answering.';
       }
     }
     if (attempt < attempts) {

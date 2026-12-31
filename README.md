@@ -11,7 +11,7 @@
 
 **License: MIT** — [LICENSE](LICENSE) · the upstream RVC engine is also MIT (© 2023 liujing04)
 
-**Version 0.1.18 · Windows only · English by default, Persian included**
+**Version 0.1.19 · Windows only · English by default, Persian included**
 
 **A native Tauri 2 desktop studio that trains a downloaded voice model on your own voice, builds your voice clone, and rebuilds other music and voice material with it**
 
@@ -112,7 +112,7 @@ This is a Windows-only app. Linux and macOS are not supported.
 
 | Feature | Status |
 |---------|--------|
-| **Single Inference** | Implemented (AstraF0 pitch extraction, automatic, fully automatic VRAM sizing); single conversion produced output on the author’s Windows GPU during 0.1.17 testing, and the 0.1.18 in-app playback/download fix still awaits its retest |
+| **Single Inference** | Implemented (AstraF0 pitch extraction, automatic, fully automatic VRAM sizing); single conversion produced output on the author’s Windows GPU during 0.1.17 testing, and the 0.1.19 in-app playback reliability fix (async audio/health endpoints, pure-ASGI auth, long keep-alive) still awaits its retest |
 | **Batch Conversion** | Implemented; end-to-end verification pending |
 | **Model Merge / Extract** | Implemented; end-to-end verification pending |
 | **PyMSS (UVR5) Separation** | Implemented with BS Roformer via PyMSS (only the selected model's weights are required; download per model, or use your own); the stem-name fix still awaits a clean end-to-end retest |
@@ -172,7 +172,7 @@ npm run lint
 # Production build
 npm run build
 
-# Backend tests (116 tests)
+# Backend tests (117 tests)
 cd backend && python3 -m unittest discover -s tests -v
 
 # Rust formatting

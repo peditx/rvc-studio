@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -142,16 +143,31 @@ class AdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             audio = Path(temporary) / "vocal_rvc.wav"
             audio.write_bytes(b"RIFF....WAVE")
-            response = server.local_audio(str(audio))
+            response = asyncio.run(server.local_audio(str(audio)))
             self.assertEqual(response.media_type, "audio/wav")
             self.assertEqual(response.headers["cache-control"], "no-store")
             self.assertIn("vocal_rvc.wav",
                           response.headers["content-disposition"])
             with self.assertRaises(server.HTTPException) as caught:
-                server.local_audio(str(Path(temporary) / "gone.wav"))
+                asyncio.run(server.local_audio(str(Path(temporary) / "gone.wav")))
             self.assertEqual(caught.exception.status_code, 404)
             self.assertIn("Audio file not found", caught.exception.detail)
             self.assertIn("فایل صوتی پیدا نشد", caught.exception.detail)
+
+    def test_health_and_audio_bypass_sync_threadpool(self):
+        # Playback failed intermittently while the readiness ping kept
+        # succeeding: /api/audio and the ping must be async (never queued
+        # behind sync heavy endpoints), auth must be pure ASGI (no
+        # BaseHTTPMiddleware re-streaming the file), and uvicorn must not
+        # close pooled webview connections after 5 idle seconds.
+        self.assertTrue(asyncio.iscoroutinefunction(server.local_audio))
+        self.assertTrue(asyncio.iscoroutinefunction(server.backend_health))
+        health = asyncio.run(server.backend_health())
+        self.assertTrue(health["payload"]["ok"])
+        self.assertGreaterEqual(server.BACKEND_KEEP_ALIVE_SECONDS, 60)
+        source = Path(server.__file__).read_text(encoding="utf-8")
+        self.assertIn("class AuthenticateMiddleware", source)
+        self.assertNotIn('@app.middleware("http")', source)
 
     def test_config_roundtrip(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -537,19 +537,50 @@ def is_authorized(headers):
 
 
 app = FastAPI(title="PeDitX RVC Local Adapter", docs_url=None, redoc_url=None, openapi_url=None)
-@app.middleware("http")
-async def authenticate(request: Request, call_next):
-    if request.method != "OPTIONS" and not is_authorized(request.headers):
-        LOGGER.warning("Rejected unauthenticated %s %s", request.method, request.url.path)
-        return JSONResponse(status_code=401, content={"detail": "Missing or invalid RVC token"})
-    try:
-        return await call_next(request)
-    except Exception as error:
-        # Handled here, inside CORS: a 500 without CORS headers is unreadable by the webview.
-        while getattr(error, "exceptions", None):
-            error = error.exceptions[0]
-        LOGGER.exception("Unhandled error during %s %s", request.method, request.url.path)
-        return JSONResponse(status_code=500, content={"detail": f"{type(error).__name__}: {error}"})
+
+
+class AuthenticateMiddleware:
+    """Pure ASGI auth gate, deliberately not BaseHTTPMiddleware.
+
+    Starlette's BaseHTTPMiddleware re-streams every response through an
+    in-memory pipe, which is exactly the wrong place for the multi-megabyte
+    FileResponse behind in-app playback: under load the webview saw
+    intermittent "Failed to fetch" for /api/audio while small JSON calls
+    (the readiness ping) kept succeeding. A pure ASGI middleware passes
+    scope/receive/send straight through, so audio streams untouched.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {key.decode("latin-1").lower(): value.decode("latin-1")
+                   for key, value in scope.get("headers", [])}
+        if scope.get("method") != "OPTIONS" and not is_authorized(headers):
+            LOGGER.warning("Rejected unauthenticated %s %s",
+                           scope.get("method"), scope.get("path"))
+            await JSONResponse(status_code=401,
+                               content={"detail": "Missing or invalid RVC token"})(
+                                   scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        except Exception as error:
+            # Handled here, inside CORS: a 500 without CORS headers is
+            # unreadable by the webview.
+            while getattr(error, "exceptions", None):
+                error = error.exceptions[0]
+            LOGGER.exception("Unhandled error during %s %s",
+                             scope.get("method"), scope.get("path"))
+            await JSONResponse(status_code=500,
+                               content={"detail": f"{type(error).__name__}: {error}"})(
+                                   scope, receive, send)
+
+
+app.add_middleware(AuthenticateMiddleware)
 
 
 @app.exception_handler(HTTPException)
@@ -7502,8 +7533,20 @@ AUDIO_MEDIA_TYPES = {
 }
 
 
+@app.get("/api/health")
+async def backend_health():
+    # Async on purpose: the readiness ping must answer even when every
+    # sync-endpoint worker thread is busy with heavy work (model scans,
+    # dependency verification, imports). Pinging /api/config instead made
+    # a busy backend look dead and piled up queued polls in the webview.
+    return envelope("backend.health", "Backend is answering", {"ok": True})
+
+
 @app.get("/api/audio")
-def local_audio(path: str):
+async def local_audio(path: str):
+    # Async on purpose: serving a finished song must not queue behind the
+    # shared threadpool that runs the sync heavy endpoints. FileResponse
+    # streams from disk without holding a worker thread.
     audio_path = resolve_audio_path(path)
     # Inline with the real name/type so playback and download both work;
     # no-store so a re-conversion at the same path is never served stale.
@@ -7515,6 +7558,9 @@ def local_audio(path: str):
         content_disposition_type="inline",
         headers={"Cache-Control": "no-store"},
     )
+
+
+BACKEND_KEEP_ALIVE_SECONDS = 75
 
 
 def _worker_main(argv):
@@ -7541,6 +7587,12 @@ if __name__ == "__main__":
     if not 1 <= port <= 65535:
         raise ValueError("RVC_API_PORT must be 1..65535")
     try:
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+        # Long keep-alive: uvicorn's 5 s default closes idle pooled
+        # connections that the webview then reuses for the next preview
+        # fetch, which surfaces as an intermittent "Failed to fetch"
+        # even though the backend is up. The app is local and single
+        # user, so holding idle loopback sockets is harmless.
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info",
+                    timeout_keep_alive=BACKEND_KEEP_ALIVE_SECONDS)
     finally:
         cleanup_tasks()

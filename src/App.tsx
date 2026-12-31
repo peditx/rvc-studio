@@ -187,7 +187,13 @@ export default function App() {
   // backend's real plan/operation state; nothing is estimated here.
   useEffect(() => {
     let stopped = false;
+    let pollInFlight = false;
     const poll = async () => {
+      // Never stack polls: on a busy backend each queued poll held a
+      // webview connection that real fetches (playback) then waited on.
+      if (pollInFlight) return;
+      pollInFlight = true;
+      try {
       const receipt = await rvcBackendBridge.dependencyProgress();
       if (stopped || !receipt.accepted || !receipt.payloadPreview) return;
       const payload = receipt.payloadPreview;
@@ -201,6 +207,9 @@ export default function App() {
         void runSystemProbeRef.current(true);
       }
       wasInstallingRef.current = running;
+      } finally {
+        pollInFlight = false;
+      }
     };
     void poll();
     const timer = window.setInterval(() => void poll(), 1500);
