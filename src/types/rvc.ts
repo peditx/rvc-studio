@@ -364,7 +364,7 @@ export interface GlobalConfigParams {
 
 export type OperatingSystem = 'windows' | 'unprobed';
 export type CpuArch = 'x86_64' | 'arm64' | 'unprobed';
-export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unprobed';
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'none' | 'unknown' | 'unprobed';
 export type AcceleratorBackend = 'cuda' | 'directml' | 'cpu' | 'unprobed';
 
 export interface SystemProfile {
