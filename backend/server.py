@@ -4245,7 +4245,13 @@ def model_inventory():
     synced_outputs = _sync_training_outputs()
     models, checkpoints, indices, errors = [], [], [], []
     weight_root = Path(CONFIG["weightRoot"]).expanduser().resolve()
+    # The engine's own weights folder is always scanned too: training
+    # writes the finished clone there first, and a custom/stale weightRoot
+    # must never make the user's own clone invisible in conversion.
     model_roots = [weight_root]
+    engine_weights = (ENGINE_DIR / "assets/weights").resolve()
+    if engine_weights not in model_roots:
+        model_roots.append(engine_weights)
     assets_root = external_assets_root()
     if assets_root is not None and (assets_root / "weights").is_dir():
         external_weights = (assets_root / "weights").resolve()
@@ -4300,8 +4306,10 @@ def model_inventory():
             # honestly unknown instead of the model vanishing from the list.
             model["note"] = "Metadata unread: PyTorch Core is not installed (System & Dependencies)"
         except Exception as error:
+            # A model whose metadata cannot be read still exists; dropping
+            # it made the scanned list empty although the clone was there.
             errors.append({"filePath": str(path), "error": f"{type(error).__name__}: {error}"})
-            continue
+            model["note"] = f"Metadata unread: {type(error).__name__}: {error}"
         models.append(model)
     logs_root = ENGINE_DIR / "logs"
     for exp_dir in sorted(path for path in logs_root.iterdir() if path.is_dir()) if logs_root.is_dir() else []:

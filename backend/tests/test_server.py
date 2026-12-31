@@ -1880,6 +1880,23 @@ class SyncRegressionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server._sync_training_outputs("no-such-exp", require_index=True)
 
+    def test_clone_in_engine_weights_is_scanned_even_with_custom_root(self):
+        # Training writes <exp>_e<epoch>_s<step>.pth into the engine weights
+        # folder; with a custom weightRoot the conversion scan must still
+        # list the user's own clone, even if its metadata cannot be read.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server.ENGINE_DIR = root / "engine"
+            server.CONFIG = dict(server.CONFIG, weightRoot=str(root / "elsewhere"),
+                                 indexRoot=str(root / "indices"))
+            engine_weights = server.ENGINE_DIR / "assets/weights"
+            engine_weights.mkdir(parents=True)
+            (engine_weights / "my-voice-singing_e200_s1000.pth").write_bytes(b"not-a-checkpoint")
+            with mock.patch.object(server, "_torch_load", side_effect=RuntimeError("bad zip")):
+                inventory = server.model_inventory()
+            names = [model["name"] for model in inventory["models"]]
+            self.assertIn("my-voice-singing_e200_s1000", names)
+
     def _write_checkpoint(self, path, with_pitch):
         import zipfile as zip_module
         keys = b"weight enc_g.weight " + (b"enc_p.emb_pitch.weight" if with_pitch else b"")
